@@ -10,7 +10,7 @@ double-differences (``ms_intensity_pairs.py``) share identical semantics.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import math
 from typing import Any
@@ -758,111 +758,6 @@ def extract_sample_biology_by_id(
         }
         sig_by_s[sid] = sig
     return bio_by_s, sig_by_s
-
-
-# ---------------------------------------------------------------------------
-# Host APM/HLA perturbation token parsing (merged from modular_context.py)
-# ---------------------------------------------------------------------------
-
-PERTURBATION_KINDS = (
-    "knockout",
-    "knockdown",
-    "inhibitor",
-    "overexpression",
-    "transduction",
-    "transfection",
-)
-
-HLA_LOCUS_GENES = frozenset({"HLA-A", "HLA-B", "HLA-C", "HLA-E", "HLA-F", "HLA-G"})
-
-APM_HOST_GENES = HLA_LOCUS_GENES | frozenset(
-    {
-        "B2M",
-        "BATF3",
-        "CALR",
-        "CANX",
-        "CD74",
-        "CIITA",
-        "CTSB",
-        "CTSL",
-        "CTSS",
-        "CYBB",
-        "ERAP1",
-        "ERAP2",
-        "GANAB",
-        "HLA-DM",
-        "HLA-DO",
-        "HLA-DPA1",
-        "HLA-DPB1",
-        "HLA-DQA1",
-        "HLA-DQB1",
-        "HLA-DRA",
-        "HLA-DRB1",
-        "IFI30",
-        "IRF2",
-        "LGMN",
-        "NLRC5",
-        "PDIA3",
-        "PSMB5",
-        "PSMB8",
-        "PSMB9",
-        "PSMB10",
-        "PSME1",
-        "PSME2",
-        "SEC22B",
-        "SEC61",
-        "SPPL3",
-        "TAP1",
-        "TAP2",
-        "TAPBP",
-        "TAPBPL",
-        "TAX1BP1",
-    }
-)
-
-
-def canonical_perturbation_gene(raw_gene: str) -> str | None:
-    """Return canonical host APM/HLA gene token, or None for non-host constructs."""
-    token = raw_gene.strip()
-    if not token:
-        return None
-    upper_hyphen = token.upper().replace("_", "-")
-    alias = {
-        "TAPBPR": "TAPBPL",
-        "ERAAP": "ERAP1",
-        "GILT": "IFI30",
-    }.get(upper_hyphen, upper_hyphen)
-    return alias if alias in APM_HOST_GENES else None
-
-
-def parse_gene_perturbation(claim_name: str) -> tuple[str, str] | None:
-    """Parse ``<kind>:<gene>`` into ``(kind, canonical_gene)`` if it names a host APM/HLA gene."""
-    if ":" not in claim_name:
-        return None
-    kind, rest = claim_name.split(":", 1)
-    if kind not in PERTURBATION_KINDS:
-        return None
-    gene = canonical_perturbation_gene(rest)
-    if gene is None:
-        return None
-    return kind, gene
-
-
-def supported_perturbation_genes(interventions: Sequence[str]) -> tuple[str, ...]:
-    """Return sorted canonical host APM/HLA genes backed by configured interventions."""
-    genes = set()
-    for item in interventions:
-        parsed = parse_gene_perturbation(item)
-        if parsed is not None:
-            genes.add(parsed[1])
-    return tuple(sorted(genes))
-
-
-def is_supported_gene_perturbation(
-    claim_name: str, supported_genes: Sequence[str] | set[str] | frozenset[str]
-) -> bool:
-    parsed = parse_gene_perturbation(claim_name)
-    return parsed is not None and parsed[1] in supported_genes
 
 
 # ---------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-"""Tests for cross-class MHC swap negatives, biological KO/OE counterfactuals, and APM polarity."""
+"""Tests for cross-class MHC swap negatives and PrestoV8 end-to-end training."""
 
 from __future__ import annotations
 
@@ -6,24 +6,14 @@ import random
 
 import torch
 
-from presto.data.assay_measurement import AssayMethod, AssayTrack
-from presto.data.biological_prior_negatives import (
-    BIOLOGICAL_PERTURBATION_PRIORS,
-    NON_ABLATION_REPERTOIRE_SHIFT_GENES,
+from presto.data.assay_measurement import AssayMethod
+from presto.data.modular import Context, MHCInput, Observation, TCellTrack
+from presto.models.presto_v8 import PrestoV8, PrestoV8Config
+from presto.training.batch_negatives import (
     CrossClassSwapConfig,
-    generate_apc_perturbation_counterfactuals,
     generate_cross_class_mhc_swaps,
 )
-from presto.data.modular import (
-    Context,
-    Exposure,
-    MHCInput,
-    Observation,
-)
-from presto.data.modular import TCellTrack
-from presto.models.presto_v8 import PrestoV8, PrestoV8Config
 from presto.training.train_v8 import train_step_v8
-from presto.training.v8_helpers import apm_gene_direction
 
 _G1_A02 = (
     "GSHSMRYFFTSVSRPGRGEPRFIAVGYVDDTQFVRFDSDAASQRMEPRAPWIEQEGPEYWDGETRKVKAHSQTHRVDLGTLRGYYNQSEA"
@@ -48,24 +38,6 @@ _MHC_A02 = MHCInput(
     mhc_class="I",
     provenance={"catalog_alleles": ["HLA-A*02:01"]},
 )
-_MHC_B07 = MHCInput(
-    groove1=_G1_B07,
-    groove2=_G2_B07,
-    mhc_class="I",
-    provenance={"catalog_alleles": ["HLA-B*07:02"]},
-)
-_MHC_HLA_E = MHCInput(
-    groove1=_G1_A02,
-    groove2=_G2_A02,
-    mhc_class="I",
-    provenance={"catalog_alleles": ["HLA-E*01:01"]},
-)
-_MHC_HLA_F = MHCInput(
-    groove1=_G1_A02,
-    groove2=_G2_A02,
-    mhc_class="I",
-    provenance={"catalog_alleles": ["HLA-F*01:01"]},
-)
 _MHC_DR1 = MHCInput(
     groove1=_G1_DR1,
     groove2=_G2_DR1,
@@ -75,12 +47,6 @@ _MHC_DR1 = MHCInput(
 
 _TCELL_TRACK = TCellTrack(
     family="soluble_factor_release", response="ifng_release", method="elispot"
-)
-_IC50_TRACK = AssayTrack(
-    endpoint="ic50",
-    preparation="purified",
-    mechanism="competitive",
-    detector="fluorescence",
 )
 _IC50_METHOD = AssayMethod(
     preparation="purified",
@@ -241,149 +207,7 @@ def test_cross_class_mhc_swaps_avoid_known_positive_collisions():
     assert stats["skipped_collision"] == 2
 
 
-def test_biological_ko_priors_and_exception_guards():
-    rows = [
-        # Canonical cytosolic Class I (HLA-A*02:01) & HLA-B*07:02 elution + CD8+ T-cell
-        _elut("e_a02", "GILGFVFTL", _MHC_A02, prov={"source_offset": 120}),
-        _elut("e_b07", "TPRVTGGGAM", _MHC_B07, prov={"source_offset": 85}),
-        _tcell("tc_cd8", "NLVPMVATV", _MHC_A02, "CD8", delivery="endogenous", tcell_intensity=2),
-        # Exogenous preformed pMHC (must be spared by B2M/CIITA/TAP/HLA KO!)
-        _tcell("tc_preformed", "SLLQHLIGL", _MHC_A02, "CD8", delivery="preformed_pmhc"),
-        # Exogenous peptide-pulsed CD8+ (ablated by B2M KO, SPARED by TAP1/2 KO!)
-        _tcell("tc_pulsed", "YLQPRTFLL", _MHC_A02, "CD8", delivery="peptide"),
-        # HLA-F open conformer (must be spared by B2M KO!)
-        _elut("e_hlaf", "KVAELVHFL", _MHC_HLA_F, prov={"source_offset": 90}),
-        # TEIPP / ER signal-peptide & HLA-E (must be spared by TAP1/2 KO!)
-        _elut(
-            "e_sig_nterm",
-            "KLMNPQRST",
-            _MHC_A02,
-            ctx=Context(source_n="", source_c="TVPSERGL", n_terminus=True),
-        ),
-        _elut("e_sig_off", "KLMNPQRSW", _MHC_A02, prov={"source_offset": 12}),
-        _elut("e_sig_hyd", "VLLVLLVLA", _MHC_A02, prov={"source_offset": 100}),
-        _elut("e_hlae", "VMAPRTLVL", _MHC_HLA_E, prov={"source_offset": 30}),
-        # IFNG-stimulated Class I (must be spared by NLRC5 KO!)
-        _elut(
-            "e_ifng",
-            "GLCTLVAML",
-            _MHC_A02,
-            ctx=Context(cytokines={"IFNG": Exposure("present")}),
-            prov={"source_offset": 150},
-        ),
-        # Canonical Class II elution & CD4+ T-cell
-        _elut("e_dr1", "PKYVKQNTLKLAT", _MHC_DR1, prov={"source_offset": 200}),
-        _tcell("tc_cd4", "GELIGILNAAKVPAD", _MHC_DR1, "CD4", delivery="endogenous"),
-        # CLIP peptide (must be spared by CD74 KO, HLA-DM KO, HLA-DO OE!)
-        _elut("e_clip", "PVSKMRMATPLLMQA", _MHC_DR1, prov={"gene_name": "CD74"}),
-        # Validation row (never touched)
-        _elut("e_val", "KLGGALQAK", _MHC_A02, split="validation"),
-    ]
-
-    cfs, stats = generate_apc_perturbation_counterfactuals(
-        rows,
-        random.Random(13),
-        include_conditional=True,
-        include_invariance=True,
-    )
-    assert stats["skipped_non_train"] == 1
-
-    by_prior: dict[str, dict[str, Observation]] = {}
-    for cf in cfs:
-        pname = cf.provenance["negative_prior"].split(":", 1)[1]
-        by_prior.setdefault(pname, {})[cf.provenance["parent_observation_id"]] = cf
-
-    # 1. B2M KO ablates Class I / CD8+ (including peptide-pulsed), skips HLA-F & preformed_pmhc
-    b2m_abl = by_prior["b2m_ko_class_i_ablation"]
-    assert {"e_a02", "e_b07", "tc_cd8", "tc_pulsed"} <= set(b2m_abl)
-    assert "e_hlaf" not in b2m_abl
-    assert "tc_preformed" not in b2m_abl
-    assert all(r.value == 0.0 for r in b2m_abl.values())
-    assert all(r.context.interventions["knockout:B2M"].state == "present" for r in b2m_abl.values())
-
-    # 2. B2M KO SPARES Class II / CD4+ (value == 1.0 invariance control!)
-    b2m_spared = by_prior["b2m_ko_class_ii_spared"]
-    assert {"e_dr1", "tc_cd4", "e_clip"} <= set(b2m_spared)
-    assert all(r.value == 1.0 for r in b2m_spared.values())
-
-    # 3. CIITA KO ablates Class II / CD4+ and SPARES Class I / CD8+
-    assert {"e_dr1", "tc_cd4"} <= set(by_prior["ciita_ko_class_ii_ablation"])
-    assert all(r.value == 0.0 for r in by_prior["ciita_ko_class_ii_ablation"].values())
-    assert {"e_a02", "tc_cd8"} <= set(by_prior["ciita_ko_class_i_spared"])
-    assert all(r.value == 1.0 for r in by_prior["ciita_ko_class_i_spared"].values())
-
-    # 4. HLA-A KO ablates HLA-A*02:01 (0.0) and SPARES HLA-B*07:02 (1.0)
-    assert "e_a02" in by_prior["hla_a_ko_matched_ablation"]
-    assert "e_b07" not in by_prior["hla_a_ko_matched_ablation"]
-    assert "e_b07" in by_prior["hla_a_ko_unmatched_spared"]
-    assert "e_a02" not in by_prior["hla_a_ko_unmatched_spared"]
-
-    # 5. TAP1 / TAP2 KO ablates cytosolic Class I, skips ALL TEIPP/signal/HLA-E/peptide-pulsed!
-    for key in ("tap1_ko_cytosolic_class_i_ablation", "tap2_ko_cytosolic_class_i_ablation"):
-        tap_abl = by_prior[key]
-        assert {"e_a02", "e_b07", "tc_cd8"} <= set(tap_abl)
-        for guarded in (
-            "e_sig_nterm",
-            "e_sig_off",
-            "e_sig_hyd",
-            "e_hlae",
-            "tc_pulsed",
-            "tc_preformed",
-        ):
-            assert guarded not in tap_abl, f"{guarded} should be guarded in {key}"
-
-    # 6. NLRC5 KO skips IFNG-present row
-    assert "e_a02" in by_prior["nlrc5_ko_class_i_ablation"]
-    assert "e_ifng" not in by_prior["nlrc5_ko_class_i_ablation"]
-
-    # 7. CD74 KO, HLA-DM KO, and inhibitory HLA-DO OE ablate endogenous Class II and skip CLIP!
-    for key in (
-        "cd74_ko_class_ii_ablation",
-        "hla_dm_ko_class_ii_editing_ablation",
-        "hla_do_oe_class_ii_editing_ablation",
-    ):
-        assert {"e_dr1", "tc_cd4"} <= set(by_prior[key])
-        assert "e_clip" not in by_prior[key]
-    assert (
-        by_prior["hla_do_oe_class_ii_editing_ablation"]["e_dr1"]
-        .context.interventions["overexpression:HLA-DO"]
-        .state
-        == "present"
-    )
-
-    # Confirm non-ablation repertoire-shift genes are documented and NOT hard ablation priors
-    assert "ERAP1" in NON_ABLATION_REPERTOIRE_SHIFT_GENES
-    assert "USP7" in NON_ABLATION_REPERTOIRE_SHIFT_GENES
-    assert "CALR" in NON_ABLATION_REPERTOIRE_SHIFT_GENES
-    for spec in BIOLOGICAL_PERTURBATION_PRIORS.values():
-        for k in spec.interventions:
-            gene = k.split(":", 1)[-1]
-            assert gene not in ("ERAP1", "CALR", "CANX", "USP7")
-
-
-def test_checkpoint_vocabulary_gating_and_inhibitory_apm_polarity():
-    assert apm_gene_direction("B2M") == 1.0
-    assert apm_gene_direction("HLA-DM") == 1.0
-    assert apm_gene_direction("HLA-DO") == -1.0
-    assert apm_gene_direction("HLA_DOB") == -1.0
-    assert apm_gene_direction("USP7") == -1.0
-
-    # Allowed vocabulary only includes knockout:B2M -> CIITA/HLA-A/etc. are cleanly skipped
-    rows = [_elut("e_i", "GILGFVFTL", _MHC_A02), _elut("e_ii", "PKYVKQNTLKLAT", _MHC_DR1)]
-    cfs, stats = generate_apc_perturbation_counterfactuals(
-        rows,
-        random.Random(1),
-        allowed_interventions=("knockout:B2M",),
-    )
-    assert len(cfs) == 2
-    assert {r.provenance["negative_prior"] for r in cfs} == {
-        "apc_perturbation:b2m_ko_class_i_ablation",
-        "apc_perturbation:b2m_ko_class_ii_spared",
-    }
-    assert stats["unsupported_vocab:ciita_ko_class_ii_ablation"] == 1
-
-
-def test_end_to_end_presto_v8_training_with_cross_class_and_b2m_ko_counterfactuals():
+def test_end_to_end_presto_v8_training_with_cross_class_swaps():
     torch.manual_seed(17)
     cfg = PrestoV8Config(
         d_model=24,
@@ -402,15 +226,9 @@ def test_end_to_end_presto_v8_training_with_cross_class_and_b2m_ko_counterfactua
         _tcell("tc_ii", "PKYVKQNTLKLAT", _MHC_DR1, "CD4"),
     ]
     swaps, _ = generate_cross_class_mhc_swaps(base_rows, random.Random(3))
-    ko_cfs, _ = generate_apc_perturbation_counterfactuals(
-        base_rows,
-        random.Random(3),
-        allowed_interventions=("knockout:B2M", "knockout:CIITA"),
-    )
     assert len(swaps) == 4
-    assert len(ko_cfs) == 8  # 4 B2M (2 I=0, 2 II=1) + 4 CIITA (2 II=0, 2 I=1)
 
-    batch = [*base_rows, *swaps, *ko_cfs]
+    batch = [*base_rows, *swaps]
     opt_full = torch.optim.AdamW(model.parameters(), lr=0.01)
     for _ in range(5):
         out = train_step_v8(model, opt_full, batch)

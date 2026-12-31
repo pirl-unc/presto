@@ -40,11 +40,11 @@ from presto.data.modular_sources import write_observations_parquet
 from presto.models.presto_v8 import PrestoV8, PrestoV8Config
 from presto.scripts.runplz_presto_v6 import _REPO_EXCLUDES, resolve_pool_cap_limits
 from presto.training.allele_swap import AlleleSwapPool
-from presto.training.causal_negatives import (
+from presto.training.batch_negatives import (
     CausalCrossEndpointNegativeGenerator,
     CausalNegativeConfig,
+    SyntheticNegativeLayerer,
 )
-from presto.training.synthetic_negatives import SyntheticNegativeLayerer
 
 
 _AA20 = "ACDEFGHIKLMNPQRSTVWY"
@@ -377,8 +377,6 @@ def test_wave2_negative_generators_full_catalog_balanced_and_exclusion() -> None
     layerer = SyntheticNegativeLayerer(
         mhc_catalog=[m1_a, m1_b, m1_c, m2_a, m2_b],
         avg_fraction=0.20,
-        include_tier2_ko=False,
-        include_invariance=False,
         seed=42,
     )
     assert len(layerer.mhc_pools["I"]) == 3

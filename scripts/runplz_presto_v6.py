@@ -638,9 +638,10 @@ def run_presto_v6(
         initialize_v8_structural_priors,
     )
     from presto.training.allele_swap import AlleleSwapPool
-    from presto.training.causal_negatives import (
+    from presto.training.batch_negatives import (
         CausalCrossEndpointNegativeGenerator,
         CausalNegativeConfig,
+        SyntheticNegativeLayerer,
     )
     from presto.training.class2_core_bootstrap import (
         load_crystal_register_observations,
@@ -654,7 +655,6 @@ def run_presto_v6(
         compute_stage_interference_report,
         format_sota_summary_line,
     )
-    from presto.training.synthetic_negatives import SyntheticNegativeLayerer
     from presto.training.teacher_distill import TeacherDistillPool, TeacherDistillRecord
     from presto.training.train_v8 import (
         UNIFIED_FAMO_FAMILIES_SPLIT_AFFINITY,
@@ -3243,11 +3243,8 @@ def run_presto_v6(
     full_mhc_catalog: list[MHCInput] = list(_full_mhc_seen.values())
     synth_layerer = SyntheticNegativeLayerer(
         mhc_catalog=full_mhc_catalog,
-        supported_interventions=(),
         avg_fraction=0.05 if protected_core_famo else 0.10,
         schedule="cosine_decay",
-        include_tier2_ko=False,
-        include_invariance=False,
         seed=seed,
     )
     # 3. Cross-allele MS-eluted binding InfoNCE pool with full-corpus false-negative exclusion

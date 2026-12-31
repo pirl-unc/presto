@@ -29,7 +29,7 @@ from presto.data.modular_sources import (
     write_observations_parquet,
 )
 from presto.models.presto_v8 import PrestoV8, PrestoV8Config
-from presto.training.causal_negatives import CausalCrossEndpointNegativeGenerator
+from presto.training.batch_negatives import CausalCrossEndpointNegativeGenerator
 from presto.training.train_v8 import train_step_v8
 
 _HLA_A2_G1 = (

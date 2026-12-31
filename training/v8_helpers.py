@@ -56,16 +56,6 @@ UNIFIED_FAMO_FAMILIES: tuple[str, ...] = (
     "apc_contrast",
 )
 
-# Canonical inhibitory / negative-regulator APM genes whose overexpression suppresses
-# canonical antigen presentation and whose knockout relieves suppression (HLA-DO, USP7).
-INHIBITORY_APM_GENES = frozenset({"HLA-DO", "HLA-DOA", "HLA-DOB", "USP7"})
-
-
-def apm_gene_direction(gene: str) -> float:
-    """Return +1.0 for presentation-supporting APM genes, -1.0 for inhibitory regulators."""
-    norm = gene.strip().upper().replace("_", "-")
-    return -1.0 if norm in INHIBITORY_APM_GENES else 1.0
-
 
 def _canonical_param_name(name: str) -> str:
     return str(name).replace("._orig_mod.", ".").removeprefix("_orig_mod.")
@@ -606,7 +596,6 @@ class AdaptiveMicrobatchController:
 
 
 __all__ = [
-    "INHIBITORY_APM_GENES",
     "QUANT_CONTRAST_KEY",
     "UNIFIED_FAMO_FAMILIES",
     "AdaptiveMicrobatchController",
@@ -634,7 +623,6 @@ __all__ = [
     "_row_host_species",
     "_study_scope_key",
     "_weighted_sum_over",
-    "apm_gene_direction",
     "is_unit_suspect_stability_row",
     "observation_target",
 ]

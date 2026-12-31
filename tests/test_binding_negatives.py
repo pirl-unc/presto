@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from presto.data.assay_measurement import AssayMethod
-from presto.data.binding_negatives import (
+from presto.training.batch_negatives import (
     BindingNegativeConfig,
     build_empirical_pocket_distributions,
     generate_binding_negatives,
