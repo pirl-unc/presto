@@ -4318,3 +4318,25 @@ The fixed ridge controls fit exact-as-stored IC50 training residuals on 26,504 u
   2. **Promote `D_B2` (`d=384` shared pure-RoPE peptide stem → MS adapter, all grads)** over dedicated `D_B1` (`+4.0 pp` Mean `96.3% vs 92.3%`, **`+10.0 pp` Elut-4 `76.6% vs 66.6%`**, **`150.4%` Td50 `#1`**). Note trade-off vs. `D_B3` (flyability-detached hits `#1` Codex-676 WA `0.5071` and preserves `flank_missingness_no_shortcut` `10/11` vs `8/11`).
   3. **Keep `D_C1a` (`--groove-3d-contact-bias`, `1L`) as synthesis candidate**: `+0.6 pp` Mean, `#1` SA-II (`91.7%`, `+11.2 pp`), only arm passing `11/11` Causality. Drop `D_C1b` (`2L`), `D_A1/A2`, and `D_D1/D2` as standalone promotions.
 
+
+
+## 2026-12-31 07:50 · Wave F — Unified-Harness Frontrunner Verification & Synthesis on Hitlist `v19` (`8` Arms × `1,000` Steps)
+
+**Antigravity** · [README](./2026-12-30_1800_antigravity_v9-wave-f-v19-frontrunners-gcp/README.md) · [Launch](./2026-12-30_1800_antigravity_v9-wave-f-v19-frontrunners-gcp/reproduce/launch.json) · [Results Dir](./2026-12-30_1800_antigravity_v9-wave-f-v19-frontrunners-gcp/results/arms/)
+
+- **Code & Hardware:** Clean git commit `3e4aa9d1` (`-85k LOC` unified Stage 1→3 kernels, `tcr_pep_proj std=0.05` init, Arrhenius `4–37°C` kinetics, Boltzmann thermal survival), `8×` `1× NVIDIA H100 80GB HBM3` (`a3-highgpu-1g`, GCP `FLEX_START`, `us-central1-a/c`), BF16, `torch.compile`, `--disable-cudnn-sdpa`. All `8/8` arms completed `1,000` steps + remote H100 14-panel + Codex 676 eval (`4.43h–6.06h`, `14.25–19.48 s/step`; all 8 VMs deleted, **0 stray VMs**). Full checkpoints archived in `gs://pirl-presto/runs/2026-12-30_1800_antigravity_v9-wave-f-v19-frontrunners-gcp/arms/`.
+- **Dataset & Training Contract:** Hitlist `v19` (`schema_version = 12`, `gs://pirl-presto/shared/inputs/2026-12-30_v19-schema12/inputs.tar`, `sha256 = c15575cd5f86...`), `test_accessed = False` (`TEST`, `zero_shot_ptm_holdout`, UNC NUT strictly sealed). Frozen anchor `F0` = pure `M1a` (`G1 + RoPE + P3 + P4`, `M`, `bs=4096`, `lr=5.5e-4`, `wsd=0.35`, `aux_every_k=1`, `50:1` Shared-Bank, no `M0b`).
+- **Results (`12` Mutually-Disjoint Panels `% of External SoTA` + Canonical Matched-6 + Timings):**
+
+| Arm | Variant vs. `F0` | Params | `s/st` | VRAM | **Mean-14** | **Med-14** | `M6` | `SA-I / MA-I` | `SA-II / MA-II` | `BA2` Rad/Fl | `Td50` | `C676` WA/Pool | `#289` ρ | `RT / IM` | Caus |
+|---|---|---:|---:|---:|---:|---:|---:|---|---|---|---|---|---:|---|---:|
+| `F0` | `M1a` anchor (no `M0b`) | 16.2M | 14.96s | 76.7G | 88.64% | 89.82% | 93.1% | 84.7 / 67.8% | 61.1 / 11.1% | 99.5 / 142.6% | 140.4% | 119.5 / 137.4% | .4643 | .9567 / .9871 | **10/11** |
+| `F1` | `F0 + M3b` (`exp_decay_hbond`) | 16.8M | **14.25s** | 77.8G | 94.19% | 96.03% | 89.1% | 91.3 / 67.8% | 75.0 / 38.9% | 101.5 / 143.2% | **151.5%** | **126.8** / 143.2% | .4792 | .9564 / .9862 | 8/11 |
+| `F2` | `F0 + M2b_bag` (`bag_locus_logsumexp`) | 16.2M | 15.55s | 76.7G | 93.11% | 91.17% | 92.6% | 88.0 / 69.5% | 69.5 / 50.0% | 100.7 / 145.4% | 150.1% | 115.0 / 136.2% | .4484 | .9578 / .9877 | 8/11 |
+| **`F3`** | **`F0 + M3b + M2b_bag`** | 16.9M | 15.21s | 77.8G | **97.41%** | **100.08%** | 92.0% | **101.8** / 72.9% | 100.0 / 50.0% | 100.2 / 149.1% | 142.1% | 122.4 / 145.0% | **.4932** | .9549 / .9879 | **10/11** |
+| `F4` | `F3 + ThermalAnchor` | 16.9M | 17.23s | 77.8G | 91.62% | 91.07% | 90.3% | 91.3 / 67.8% | 88.9 / 38.9% | 102.6 / 147.3% | 121.9% | 123.6 / **145.2%** | .4727 | .9544 / .9877 | **10/11** |
+| **`F5`** | **`F3 + D_C2b` (QKN+RMS+Conv3)** | 17.7M | 17.01s | **59.8G** | 95.55% | 98.62% | 94.5% | 96.4 / 72.9% | 100.9 / **55.6%** | 100.9 / 146.1% | 129.2% | 115.4 / 135.6% | .4680 | .9592 / .9887 | **10/11** |
+| **`F6`** | **`F3 + D_B3` (`L` shared_dfly)** | 41.3M | 19.48s | 63.4G | **97.77%** | **102.07%** | **94.8%** | 93.9 / **76.3%** | **102.8** / 50.0% | **102.8** / 139.0% | 150.9% | 123.1 / 144.1% | .4923 | .9595 / .9868 | 8/11 |
+| `F7` | `F6 + D_C2b + D_D2 + ThermAnch` | 44.3M | 19.11s | 73.0G | 92.40% | 93.81% | 89.8% | 85.4 / 72.9% | 94.5 / 27.8% | 93.5 / **152.0%** | 121.6% | 119.3 / 142.6% | .4794 | **.9598 / .9898** | 8/11 |
+
+- **Winners & Decision:** **`F6` (`L` + `F3` + `D_B3`)** wins overall (`97.77%` Mean-14, `102.07%` Med-14, `94.8%` M6, `-14.4 GB` VRAM vs `F3`), **`F3` (`M` + `M3b` + `M2b_bag`)** wins fast compact scale (`97.41%` / `100.08%`, super-additive `+8.77 pp`), and **`F5` (`F3 + D_C2b`)** wins Class II MA Diploid (`55.6%`) while slashing VRAM by `18 GB` (`59.8 GB`). `--thermodynamic-thermal-anchor` caused both `F4` (`-5.79 pp`, Td50 `-20.2 pp`) and `F7` (`-5.37 pp`, Td50 `-29.3 pp`) drops while `F7`'s `D_B3 + D_C2b + D_D2` still won CD8 Soluble (`114.6%`), CD4 Act (`73.4%`), BA2 Fluor (`152.0%`), RT (`0.9598`), and IM (`0.9898`). **Drop `--thermodynamic-thermal-anchor`** and advance `G0` (`F3`), `G1` (`F3+D_B3+D_C2b`), `G2` (`F6`), and `G3` (`F6+D_C2b+D_D2`, no thermal anchor) to full-epoch (`2,400` steps) training on Hitlist `v20` (`Wave G`) using verified commit `0b0ebfcb`.
