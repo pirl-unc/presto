@@ -6,7 +6,6 @@ AlleleSwapPool, multi-pass quotas) (#225, #226, #227, #228, #229).
 
 from __future__ import annotations
 
-import inspect
 import json
 from pathlib import Path
 import random
@@ -28,19 +27,17 @@ from presto.data.batch_recipe import (
     BatchStreamConfig,
     StratifiedCyclicPool,
 )
-from presto.data.build_v12_unified_corpus import UNIFIED_REQUIRED_FILES
 from presto.data.corpus_loader import (
+    DEFAULT_V14_SHARD_ROLES,
     assert_complete_partition,
     assert_lossless_pool_load,
     is_hitlist_unified_export_dir,
     load_hitlist_unified_export,
     validate_corpus_directory_accounting,
 )
-from presto.data.modular import Context, MHCInput, Observation
+from presto.data.modular import Context, MHCInput, Observation, il_key
 from presto.data.modular_sources import write_observations_parquet
-from presto.data.ms_equivalence import il_key
 from presto.models.presto_v8 import PrestoV8, PrestoV8Config
-from presto.scripts.build_wave11_dia_dda_intensity import build_wave11
 from presto.scripts.runplz_presto_v6 import _REPO_EXCLUDES, resolve_pool_cap_limits
 from presto.training.allele_swap import AlleleSwapPool
 from presto.training.causal_negatives import (
@@ -112,15 +109,12 @@ def _obs(
 
 
 def test_wave1_shard_accounting_and_partition_invariants(tmp_path: Path) -> None:
-    assert "elution_ms_untyped_mhc.parquet" in UNIFIED_REQUIRED_FILES
+    assert "elution_ms_untyped_mhc.parquet" in DEFAULT_V14_SHARD_ROLES
     assert "output" in _REPO_EXCLUDES
     assert resolve_pool_cap_limits("uncapped", 64.0)["untyped_elution_ms"] is None
 
     # All required parquet shards + ignored wave11 flat intensity pass accounting
-    files = [f for f in UNIFIED_REQUIRED_FILES if f.endswith(".parquet")] + [
-        "wave11_dia_dda_intensity.parquet",
-        "expanded_stability_val.parquet",
-    ]
+    files = list(DEFAULT_V14_SHARD_ROLES.keys()) + ["wave11_dia_dda_intensity.parquet"]
     roles = validate_corpus_directory_accounting(files)
     assert roles["elution_ms_untyped_mhc.parquet"] == "stream:untyped_elution_ms"
     assert roles["wave11_dia_dda_intensity.parquet"].startswith("ignored:")
@@ -142,13 +136,6 @@ def test_wave1_shard_accounting_and_partition_invariants(tmp_path: Path) -> None
     assert_complete_partition("class2_elution_ms", 100, {"le_14": 40, "ge_15": 60})
     with pytest.raises(ValueError, match="Incomplete partition"):
         assert_complete_partition("class2_elution_ms", 100, {"11_to_14": 35, "ge_15": 60})
-
-    # build_wave11 defaults must all be lossless (None)
-    sig = inspect.signature(build_wave11)
-    assert sig.parameters["max_per_dataset"].default is None
-    assert sig.parameters["max_obs_per_dataset"].default is None
-    assert sig.parameters["max_rt_per_dataset"].default is None
-    assert sig.parameters["max_im_per_dataset"].default is None
 
 
 def test_wave1_hitlist_4table_unified_export_reader(tmp_path: Path) -> None:
@@ -583,60 +570,6 @@ def test_wave1_audit_fast_study_grouping_shared_zstd_and_untyped_endo_routing(
     assert endo_grad > 0.0, "Class II untyped MS must flow gradients into endosomal processing!"
 
 
-def test_apc_ms_assay_backfill_and_uncapped_bulk_default(tmp_path: Path) -> None:
-    """Verify APC ms_assay 10-axis backfill and uncapped bulk proteomics default."""
-    import inspect
-
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    from presto.data.bulk_proteomics_ingestion import build_bulk_proteomics_4enzyme_shard
-    from presto.data.quantitative_processing_ingestion import _enrich_apc_observations_ms_assay
-
-    # 1. Bulk 4-enzyme builder defaults to uncapped (max_pos_per_enzyme == 0)
-    sig = inspect.signature(build_bulk_proteomics_4enzyme_shard)
-    assert sig.parameters["max_pos_per_enzyme"].default == 0
-
-    # 2. _enrich_apc_observations_ms_assay populates canonical 10-axis ms_assay from quant_ms
-    qms_pq = tmp_path / "quant_ms.parquet"
-    tbl = pa.table(
-        {
-            "dataset_id": ["shapiro_2025_hap1", "shapiro_2025_hap1", "stopfer_2020_hipmhc_tmt"],
-            "ms_acquisition_scheme": ["dia", "dia", "dda"],
-            "ms_analyzer_family": ["orbitrap_high_res", "orbitrap_high_res", "orbitrap_high_res"],
-            "ms_labeling": ["label_free", "label_free", "tmt_itraq"],
-            "ms_fragmentation_mode": ["hcd", "hcd", "hcd"],
-            "ms_alkylation_state": ["unalkylated", "unalkylated", "unalkylated"],
-        }
-    )
-    pq.write_table(tbl, qms_pq)
-
-    m1 = _mhc("I", "HLA-A*02:01")
-    obs_list = [
-        _obs(
-            "a1",
-            "GILGFVFTL",
-            ep="elution_observation",
-            mhc=(m1,),
-            prov={"dataset_id": "shapiro_2025_hap1"},
-        ),
-        _obs(
-            "a2",
-            "NLVPMVATV",
-            ep="elution_observation",
-            mhc=(m1,),
-            prov={"dataset_id": "stopfer_2020_hipmhc_tmt"},
-        ),
-    ]
-    assert not obs_list[0].context.ms_assay
-    stats = _enrich_apc_observations_ms_assay(obs_list, qms_pq)
-    assert stats["enriched"] == 2
-    assert stats["datasets_covered"] == 2
-    assert obs_list[0].context.ms_assay["acquisition_scheme"] == "dia"
-    assert obs_list[0].context.ms_assay["labeling_chemistry"] == "label_free"
-    assert obs_list[1].context.ms_assay["labeling_chemistry"] == "tmt_itraq"
-
-
 def test_source_expression_enrichment_decoy_hygiene_and_v8_gradient(tmp_path: Path) -> None:
     """Verify SourceExpressionIndex, matched-dropout OTF decoy hygiene, and PrestoV8 grad."""
     import pyarrow as pa
@@ -781,7 +714,7 @@ def test_columnar_arrow_store_fast_to_dict_parity_and_embargo_cache(tmp_path: Pa
     )
     from presto.data.assay_measurement import AssayMethod
     from presto.data.corpus_loader import load_hitlist_unified_export
-    from presto.data.hitlist_binding_expansion import ProtectedIdentityIndex
+    from presto.data.embargo import ProtectedIdentityIndex
     from presto.data.modular import (
         Component,
         ContextAssertion,

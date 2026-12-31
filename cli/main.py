@@ -2,7 +2,6 @@
 
 Usage:
     presto train [runplz_presto_v6 args...]
-    presto build-corpus --out-dir artifacts/full-hitlist-parquet
 """
 
 from __future__ import annotations
@@ -26,20 +25,6 @@ def cmd_train(args: argparse.Namespace) -> int:
         runner_main()
     finally:
         sys.argv = old_argv
-    return 0
-
-
-def cmd_build_corpus(args: argparse.Namespace) -> int:
-    from ..data.corpus_builder import main as build_main
-
-    argv = ["--out-dir", str(args.out_dir)]
-    if args.bundle_dir:
-        argv.extend(["--bundle-dir", str(args.bundle_dir)])
-    if args.embargo_dir:
-        argv.extend(["--embargo-dir", str(args.embargo_dir)])
-    if args.panels_dir:
-        argv.extend(["--panels-dir", str(args.panels_dir)])
-    build_main(argv)
     return 0
 
 
@@ -76,24 +61,6 @@ def create_parser() -> argparse.ArgumentParser:
         help="Arguments forwarded to presto.scripts.runplz_presto_v6",
     )
     train_parser.set_defaults(func=cmd_train)
-
-    corpus_parser = subparsers.add_parser(
-        "build-corpus",
-        help="Build the zero-cap ZSTD Parquet corpus from Hitlist + local T-cell/TCR sources",
-    )
-    corpus_parser.add_argument(
-        "--out-dir", required=True, help="Output directory for Parquet shards"
-    )
-    corpus_parser.add_argument("--bundle-dir", default=None, help="Optional Hitlist bundle path")
-    corpus_parser.add_argument(
-        "--embargo-dir", default="/tmp/presto-v41-embargo", help="Embargo directory"
-    )
-    corpus_parser.add_argument(
-        "--panels-dir",
-        default="/tmp/presto-v41-omni-validation",
-        help="Validation panels directory",
-    )
-    corpus_parser.set_defaults(func=cmd_build_corpus)
     return parser
 
 

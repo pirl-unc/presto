@@ -21,7 +21,7 @@ from presto.data.modular import (
     MHCInput,
     Observation,
 )
-from presto.data.tcell_assay import TCellTrack
+from presto.data.modular import TCellTrack
 from presto.models.presto_v8 import PrestoV8, PrestoV8Config
 from presto.training.apc_contrasts import APCContrastPool
 from presto.training.train_v8 import train_step_v8

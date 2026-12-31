@@ -29,7 +29,9 @@ from presto.data.hitlist_v2_loader import (
 )
 from presto.data.modular import Context, MHCInput, Observation
 from presto.data.ms_intensity_pairs import IndirectMSIntensitySampler
-from presto.data.quantitative_processing_ingestion import _map_perturbation_to_context
+from presto.data.biological_context import (
+    map_perturbation_to_context as _map_perturbation_to_context,
+)
 from presto.models.presto_v8 import ContinuousAssayModulator, PrestoV8, PrestoV8Config
 from presto.training.apc_contrasts import QUANT_CONTRAST_KEY
 from presto.training.indirect_ms_intensity import (

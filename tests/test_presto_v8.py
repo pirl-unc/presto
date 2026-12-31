@@ -24,7 +24,7 @@ from presto.data.modular import (
     Observation,
     SourceJunction,
 )
-from presto.data.tcell_assay import TCellTrack
+from presto.data.modular import TCellTrack
 from presto.models.presto_v8 import (
     VALID_INTERACTION_MODES,
     ContinuousAssayModulator,
@@ -2061,7 +2061,7 @@ def test_v85e_progressive_schedule_wave11_run_lod_and_param_groups() -> None:
 
 def test_v85f_distinct_dia_dda_targeted_heads_10axes_lowrank_and_mhc_free_rt_im() -> None:
     """Verify distinct DIA/DDA/Targeted heads, 10 low-rank MS axes, and MHC-free RT/IM."""
-    from presto.data.modular_quantitative import QuantitativeDomain
+    from presto.data.modular import QuantitativeDomain
     from presto.models.ms_assay import (
         MS_ASSAY_AXES,
         canonicalize_ms_assay_context,
@@ -2303,7 +2303,7 @@ def test_v85f_distinct_dia_dda_targeted_heads_10axes_lowrank_and_mhc_free_rt_im(
 def test_v85g_causal_noninterference_ms_backbone_q5_detach_ewc_and_scoreboard() -> None:
     """Verify dedicated MS encoder, Q5 stop-grad, StageAnchorRegularizer, and SoTA scoreboard."""
     from presto.data.modular import TCellTrack
-    from presto.data.modular_quantitative import QuantitativeDomain
+    from presto.data.modular import QuantitativeDomain
     from presto.training.sota_scoreboard import (
         compute_biological_causality_scorecard,
         compute_sota_scoreboard,

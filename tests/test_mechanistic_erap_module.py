@@ -482,7 +482,7 @@ def test_presto_v8_mechanistic_erap_panel_outputs_and_gradients() -> None:
 
 def test_evaluate_v8_apc_contrast_suite_p2_pro_vs_ala_split() -> None:
     """evaluate_v8_apc_contrast_suite reports P2-Pro vs P2-Ala AUROC & gap on ERAP1 KD pairs."""
-    from presto.data.quantitative_processing_ingestion import QUANT_CONTRAST_KEY
+    from presto.training.v8_helpers import QUANT_CONTRAST_KEY
     from presto.training.train_v8 import evaluate_v8_apc_contrast_suite
 
     torch.manual_seed(11)

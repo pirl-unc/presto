@@ -158,16 +158,6 @@ _DEFERRED_PROCESSING_CHAPERONE_ENDPOINTS: frozenset[str] = frozenset(
 )
 
 
-_DEFERRED_PMHC_CAPTURE_ENDPOINTS: frozenset[str] = frozenset(
-    {
-        # Cell-free random-peptide-library MS capture (peak_area / continuous percent 0-100)
-        # and ordinal 0..3 T2 surface stabilization tiers; explicitly deferred rather than
-        # coerced into binary cellular elution BCE until dedicated cell-free heads are added.
-        "mhc_capture_intensity",
-        "mhc_capture_detection",
-        "mhc_surface_stabilization",
-    }
-)
 _V2_IL_HOLDOUT_MODALITY_ALIASES: dict[str, str] = {
     "processing": "antigen_processing",
     "antigen_processing": "antigen_processing",
@@ -1012,25 +1002,6 @@ class _PrimaryMappingIndex:
                 if sn_s or sc_s:
                     self._dict_map[str(p_s)] = (str(sn_s), str(sc_s), bool(nt_b), bool(ct_b))
         return self._dict_map.get(str(peptide or "").strip().upper())
-
-    def to_flank_hydrator(self) -> PeptideFlankHydrator:
-        """Build a ``PeptideFlankHydrator`` lazily only when explicitly requested."""
-        hyd = PeptideFlankHydrator()
-        if self._peps is None:
-            return hyd
-        import pyarrow as pa
-
-        tbl = pa.table(
-            {
-                "peptide": self._peps,
-                "source_n": self._sn,
-                "source_c": self._sc,
-                "n_terminus": self._nt,
-                "c_terminus": self._ct,
-            }
-        )
-        hyd.register_arrow_table(tbl)
-        return hyd
 
 
 @dataclass

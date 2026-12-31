@@ -517,10 +517,9 @@ def run_presto_v6(
         load_protected_embargo_sidecar,
         validate_corpus_directory_accounting,
     )
-    from presto.data.curate_tcell_context import curate_tcell_observation
+    from presto.data.biological_context import enrich_tcell_observation_context
     from presto.data.ectodomain import ensure_4domain_mhc
     from presto.data.hitlist_normalizer import audit_tcell_pool_completeness
-    from presto.data.tcell_context_mapping import enrich_tcell_observation_context
     from presto.data.modular import Observation
     from presto.data.modular_sources import read_observations_parquet
     from presto.models.execution_policy import HardwareRuntimePlanner
@@ -1356,7 +1355,7 @@ def run_presto_v6(
         return hit
 
     def _curate_tc_fn(obs: Observation) -> Observation:
-        return enrich_tcell_observation_context(curate_tcell_observation(obs))
+        return enrich_tcell_observation_context(obs)
 
     def _load_pool(
         pool_key: str, path: Path, max_rows: int | None = None, curate_tc: bool = False
@@ -1407,7 +1406,7 @@ def run_presto_v6(
     hl_v2_shared_ctx: Any | None = None
     if use_hitlist_4table:
         assert hl_staged_dir is not None
-        from presto.data.corpus_builder import ClassSeparatedProtectedIndex
+        from presto.data.embargo import ClassSeparatedProtectedIndex
 
         if "embargo_sidecar" in paths:
             hl_protected = load_protected_embargo_sidecar(paths["embargo_sidecar"])
@@ -3443,8 +3442,7 @@ def run_presto_v6(
     aff_val = read_observations_parquet(paths["aff_val"])
     hl_val = read_observations_parquet(paths["hl_val"])
     tc_val = [
-        enrich_tcell_observation_context(curate_tcell_observation(r))
-        for r in read_observations_parquet(paths["tc_val"])
+        enrich_tcell_observation_context(r) for r in read_observations_parquet(paths["tc_val"])
     ]
 
     del use_thymic_tolerance, pocket_lr_mult, pocket_weight_decay

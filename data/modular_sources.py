@@ -22,9 +22,7 @@ try:
 except ImportError:  # pragma: no cover - optional speedup
     _orjson = None
 
-from .groove import prepare_mhc_input
-from .modular import MHCInput, Observation, endpoint_spec, sequence, supervised_targets
-from .modular_lineage import measurement_key
+from .modular import MHCInput, Observation, TCellTrack, endpoint_spec, supervised_targets
 
 MANIFEST_VERSION = "presto.modular.manifest.v1"
 INDEX_CACHE_VERSION = 1
@@ -68,17 +66,25 @@ def file_sha256(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def prepare_pair(mhc_a: str, mhc_b: str | None, mhc_class: str, **metadata) -> MHCInput:
-    """Resolve groove segments with mhcseqs, never infer a missing II partner."""
-    sequence(mhc_a, max_length=4096)
-    if mhc_b is not None:
-        sequence(mhc_b, max_length=4096)
-    result = prepare_mhc_input(
-        mhc_a=mhc_a, mhc_b=mhc_b, mhc_class=mhc_class, allow_fallback_truncation=False
-    )
-    pair = MHCInput(result.groove_half_1, result.groove_half_2, result.mhc_class, **metadata)
-    pair.validate()
-    return pair
+def _obs_measurement_key(observation: Observation) -> tuple[str, str, str, str] | None:
+    """Stable measurement lineage key for deduplicating replicate observations."""
+    provenance = observation.provenance or {}
+    declared = provenance.get("measurement_lineage") or {}
+    namespace = declared.get("namespace", "")
+    measurement = declared.get("measurement_id", "")
+    replicate = declared.get("replicate_id", provenance.get("replicate_id", ""))
+    if not measurement and provenance.get("original_measurement_id"):
+        measurement = provenance["original_measurement_id"]
+        namespace = provenance.get("measurement_namespace", observation.source)
+    raw_rec = provenance.get("raw_record") or {}
+    if not measurement and raw_rec.get("assay_iri"):
+        measurement, namespace = raw_rec["assay_iri"], "assay_iri"
+    if not measurement and raw_rec.get("evidence_row_id"):
+        measurement = raw_rec["evidence_row_id"]
+        namespace = raw_rec.get("source") or observation.source
+    if not measurement or not namespace:
+        return None
+    return str(namespace), str(measurement), str(replicate), str(observation.endpoint)
 
 
 def normalized_observation(row: dict, *, evidence_policy: str) -> Observation:
@@ -171,7 +177,7 @@ def _measurement_hash(mkey: tuple[str, str, str, str]) -> str:
     return hashlib.blake2b("\x1f".join(mkey).encode("utf-8"), digest_size=16).hexdigest()
 
 
-def _dict_measurement_key(raw: dict[str, Any]) -> tuple[str, str, str, str] | None:
+def _dict__obs_measurement_key(raw: dict[str, Any]) -> tuple[str, str, str, str] | None:
     provenance = raw.get("provenance") or {}
     declared = provenance.get("measurement_lineage") or {}
     namespace = declared.get("namespace", "")
@@ -292,7 +298,7 @@ def write_observations_parquet(
                         mhc_obj_refs.append(cand)
             obs.validate(_skip_mhc_validate=True)
         try:
-            mkey = measurement_key(obs)
+            mkey = _obs_measurement_key(obs)
         except ValueError:
             mkey = None
         if mkey is None:
@@ -535,7 +541,7 @@ class ParquetObservationWriter:
         ep = str(raw["endpoint"])
         if ep == "identity":
             self.has_identity = True
-        mkey = _dict_measurement_key(raw)
+        mkey = _dict__obs_measurement_key(raw)
         if mkey is None:
             self.all_have_lineage = False
             mhash = ""
@@ -584,8 +590,6 @@ class ParquetObservationWriter:
 
         ttrack = raw.get("tcell_track")
         if isinstance(ttrack, dict):
-            from .tcell_assay import TCellTrack
-
             ttrack_s = TCellTrack(**ttrack).key
         else:
             ttrack_s = ""
@@ -835,7 +839,7 @@ class ObservationIndex:
                         raise ValueError("row split disagrees with source manifest")
                     if observation.observation_id in ids:
                         raise ValueError("duplicate observation ID across admitted sources")
-                    measurement = measurement_key(observation)
+                    measurement = _obs_measurement_key(observation)
                     if measurement is None:
                         raise ValueError(
                             "missing original measured-outcome lineage; "

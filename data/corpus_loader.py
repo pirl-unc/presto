@@ -914,7 +914,7 @@ def save_protected_embargo_sidecar(protected: Any, path: str | Path) -> Path:
 
 def load_protected_embargo_sidecar(path: str | Path) -> Any:
     """Load a label-free ``ClassSeparatedProtectedIndex`` sidecar (``test_accessed=False``)."""
-    from .corpus_builder import ClassSeparatedProtectedIndex
+    from .embargo import ClassSeparatedProtectedIndex
 
     p = Path(path)
     if p.suffix == ".gz":

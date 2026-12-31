@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
-from presto.data.corpus_builder import ClassSeparatedProtectedIndex
+from presto.data.embargo import ClassSeparatedProtectedIndex
 from presto.data.corpus_loader import (
     build_apc_contrast_pool_from_contrasts,
     extract_dia_vs_dda_pairs_from_contrasts,

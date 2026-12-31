@@ -33,7 +33,7 @@ import torch
 import torch.nn.functional as F
 
 from ..data.modular import Component, Context, ContextAssertion, Exposure, Observation
-from ..data.modular_quantitative import QuantitativeDomain
+from ..data.modular import QuantitativeDomain
 from ..data.ms_intensity_pairs import (
     COMPRESSED_MS_INTENSITY_UNITS,
     RANK_ONLY_MS_INTENSITY_UNITS,

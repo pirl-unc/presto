@@ -22,10 +22,9 @@ from scipy.stats import spearmanr
 from sklearn.metrics import roc_auc_score
 import torch
 
-from presto.data.curate_tcell_context import curate_tcell_observation
+from presto.data.biological_context import enrich_tcell_observation_context
 from presto.data.modular import Context, MHCInput, Observation, observation_target
 from presto.data.modular_sources import read_observations_parquet
-from presto.data.tcell_context_mapping import enrich_tcell_observation_context
 from presto.models.presto_v8 import PrestoV8
 from presto.training.isolated_assay_eval import (
     compute_isolated_half_life_metrics,
@@ -780,7 +779,7 @@ def main() -> None:
     aff_val = read_observations_parquet(VAL_DIR / "affinity-validation.parquet")
     hl_val = read_observations_parquet(VAL_DIR / "purified-half_life-validation.parquet")
     tc_val = [
-        enrich_tcell_observation_context(curate_tcell_observation(r))
+        enrich_tcell_observation_context(r)
         for r in read_observations_parquet(VAL_DIR / "tcell-val.parquet")
     ]
     with gzip.open(

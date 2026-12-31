@@ -7,7 +7,7 @@ from dataclasses import asdict
 import torch
 
 from presto.data.modular import Context, MHCInput, Observation
-from presto.data.tcell_assay import TCellTrack
+from presto.data.modular import TCellTrack
 from presto.models.imgt_groove import (
     CANONICAL_MHCSEQS_GRID_MODES,
     VALID_V8_IMGT_GRID_MODES,

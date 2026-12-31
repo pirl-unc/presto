@@ -10,7 +10,7 @@ double-differences (``ms_intensity_pairs.py``) share identical semantics.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import math
 from typing import Any
@@ -758,3 +758,296 @@ def extract_sample_biology_by_id(
         }
         sig_by_s[sid] = sig
     return bio_by_s, sig_by_s
+
+
+# ---------------------------------------------------------------------------
+# Host APM/HLA perturbation token parsing (merged from modular_context.py)
+# ---------------------------------------------------------------------------
+
+PERTURBATION_KINDS = (
+    "knockout",
+    "knockdown",
+    "inhibitor",
+    "overexpression",
+    "transduction",
+    "transfection",
+)
+
+HLA_LOCUS_GENES = frozenset({"HLA-A", "HLA-B", "HLA-C", "HLA-E", "HLA-F", "HLA-G"})
+
+APM_HOST_GENES = HLA_LOCUS_GENES | frozenset(
+    {
+        "B2M",
+        "BATF3",
+        "CALR",
+        "CANX",
+        "CD74",
+        "CIITA",
+        "CTSB",
+        "CTSL",
+        "CTSS",
+        "CYBB",
+        "ERAP1",
+        "ERAP2",
+        "GANAB",
+        "HLA-DM",
+        "HLA-DO",
+        "HLA-DPA1",
+        "HLA-DPB1",
+        "HLA-DQA1",
+        "HLA-DQB1",
+        "HLA-DRA",
+        "HLA-DRB1",
+        "IFI30",
+        "IRF2",
+        "LGMN",
+        "NLRC5",
+        "PDIA3",
+        "PSMB5",
+        "PSMB8",
+        "PSMB9",
+        "PSMB10",
+        "PSME1",
+        "PSME2",
+        "SEC22B",
+        "SEC61",
+        "SPPL3",
+        "TAP1",
+        "TAP2",
+        "TAPBP",
+        "TAPBPL",
+        "TAX1BP1",
+    }
+)
+
+
+def canonical_perturbation_gene(raw_gene: str) -> str | None:
+    """Return canonical host APM/HLA gene token, or None for non-host constructs."""
+    token = raw_gene.strip()
+    if not token:
+        return None
+    upper_hyphen = token.upper().replace("_", "-")
+    alias = {
+        "TAPBPR": "TAPBPL",
+        "ERAAP": "ERAP1",
+        "GILT": "IFI30",
+    }.get(upper_hyphen, upper_hyphen)
+    return alias if alias in APM_HOST_GENES else None
+
+
+def parse_gene_perturbation(claim_name: str) -> tuple[str, str] | None:
+    """Parse ``<kind>:<gene>`` into ``(kind, canonical_gene)`` if it names a host APM/HLA gene."""
+    if ":" not in claim_name:
+        return None
+    kind, rest = claim_name.split(":", 1)
+    if kind not in PERTURBATION_KINDS:
+        return None
+    gene = canonical_perturbation_gene(rest)
+    if gene is None:
+        return None
+    return kind, gene
+
+
+def supported_perturbation_genes(interventions: Sequence[str]) -> tuple[str, ...]:
+    """Return sorted canonical host APM/HLA genes backed by configured interventions."""
+    genes = set()
+    for item in interventions:
+        parsed = parse_gene_perturbation(item)
+        if parsed is not None:
+            genes.add(parsed[1])
+    return tuple(sorted(genes))
+
+
+def is_supported_gene_perturbation(
+    claim_name: str, supported_genes: Sequence[str] | set[str] | frozenset[str]
+) -> bool:
+    parsed = parse_gene_perturbation(claim_name)
+    return parsed is not None and parsed[1] in supported_genes
+
+
+# ---------------------------------------------------------------------------
+# Biological T-cell context mapping (merged from tcell_context_mapping.py)
+# ---------------------------------------------------------------------------
+
+
+def infer_tcell_biological_context(
+    *,
+    tcell_family: str | None = None,
+    antigen_format: str | None = None,
+    disease: str | None = None,
+    in_vivo_process: str | None = None,
+    effector_culture: str | None = None,
+    in_vitro_process: str | None = None,
+    effector_cell: str | None = None,
+    apc_name: str | None = None,
+    existing_delivery: str = "unknown",
+) -> dict[str, str | None]:
+    """Infer canonical biological T-cell context fields from raw Hitlist/IEDB/CEDAR strings."""
+    fam = str(tcell_family or "").strip().lower()
+    afmt = str(antigen_format or "").strip().lower()
+    dis = f"{disease or ''} {in_vivo_process or ''}".strip().lower()
+    cult = (
+        f"{effector_culture or ''} {in_vitro_process or ''} {effector_cell or ''}".strip().lower()
+    )
+    apc = str(apc_name or "").strip().lower()
+
+    apc_ctx: str | None = None
+    if fam == "pmhc_multimer":
+        apc_ctx = "none_multimer"
+    elif "t2" in apc:
+        apc_ctx = "t2_tap_deficient"
+    elif "dendritic" in apc or "modc" in apc or apc == "dc":
+        apc_ctx = "modc"
+    elif "pbmc" in apc:
+        apc_ctx = "pbmc"
+    elif any(k in apc for k in ("c1r", "k-562", "k562", "721", "hek293", "tisi", "monoallelic")):
+        apc_ctx = "monoallelic_line"
+    elif any(k in apc for k in ("b cell", "b_cell", "lcl", "lymphoblast")):
+        apc_ctx = "b_lcl"
+    elif any(k in apc for k in ("melanoma", "tumor", "carcinoma", "cancer")):
+        apc_ctx = "tumor_target"
+
+    delivery = (
+        existing_delivery if existing_delivery and existing_delivery != "unknown" else "unknown"
+    )
+    if delivery == "unknown":
+        if fam == "pmhc_multimer":
+            delivery = "preformed_pmhc"
+        elif any(k in afmt for k in ("peptide", "synthetic")):
+            delivery = "peptide"
+        elif any(k in afmt for k in ("protein", "lysate", "recombinant")):
+            delivery = "protein"
+        elif any(k in afmt for k in ("virus", "viral", "mrna", "dna", "organism", "cell", "tumor")):
+            delivery = "endogenous"
+        elif apc_ctx == "t2_tap_deficient":
+            delivery = "peptide"
+
+    exposure: str | None = None
+    if dis:
+        if any(k in dis for k in ("vaccin", "immuniz", "adjuvant")):
+            exposure = "vaccination"
+        elif any(
+            k in dis
+            for k in (
+                "melanoma",
+                "carcinoma",
+                "cancer",
+                "tumor",
+                "leukemia",
+                "lymphoma",
+                "sarcoma",
+                "glioma",
+                "myeloma",
+                "neoplasm",
+            )
+        ):
+            exposure = "cancer"
+        elif any(
+            k in dis
+            for k in (
+                "diabetes",
+                "sclerosis",
+                "eae",
+                "arthritis",
+                "lupus",
+                "celiac",
+                "narcolepsy",
+                "autoimmun",
+                "psoriasis",
+                "vitiligo",
+            )
+        ):
+            exposure = "autoimmunity"
+        elif any(k in dis for k in ("allergy", "pollen", "asthma", "transplant", "graft")):
+            exposure = "allergy_or_transplant"
+        elif any(
+            k in dis
+            for k in (
+                "covid",
+                "sars",
+                "hepatitis",
+                "hiv",
+                "dengue",
+                "influenza",
+                "ebv",
+                "cmv",
+                "tuberculosis",
+                "chickenpox",
+                "zika",
+                "malaria",
+                "viral",
+                "infect",
+                "virus",
+                "bacter",
+            )
+        ):
+            exposure = "infection"
+        elif "healthy" in dis or "naive" in dis or "normal" in dis:
+            exposure = "healthy_naive"
+
+    protocol: str | None = None
+    if cult:
+        if any(k in cult for k in ("direct ex vivo", "ex vivo", "fresh")):
+            protocol = "direct_ex_vivo"
+        elif any(k in cult for k in ("clone", "hybridoma", "jurkat", "t cell line")):
+            protocol = "clone_or_hybridoma"
+        elif any(k in cult for k in ("prim", "naive")):
+            protocol = "in_vitro_primed"
+        elif any(
+            k in cult
+            for k in ("restimul", "in vitro", "short term", "expanded", "til", "tumor infiltrating")
+        ):
+            protocol = "in_vitro_restimulated"
+
+    return {
+        "delivery": delivery,
+        "in_vivo_exposure": exposure,
+        "culture_protocol": protocol,
+        "apc_context": apc_ctx,
+    }
+
+
+def enrich_tcell_observation_context(
+    obs: Any,
+    *,
+    extra_meta: dict[str, Any] | None = None,
+) -> Any:
+    """Populate biological T-cell context fields without overwriting already-set values."""
+    from dataclasses import replace as _dc_replace
+
+    if obs.endpoint != "tcell_response":
+        return obs
+    prov = dict(obs.provenance or {})
+    if extra_meta:
+        prov.update(extra_meta)
+    inferred = infer_tcell_biological_context(
+        tcell_family=obs.tcell_track.family if obs.tcell_track is not None else None,
+        antigen_format=prov.get("antigen_format"),
+        disease=prov.get("disease"),
+        in_vivo_process=prov.get("in_vivo_process"),
+        effector_culture=prov.get("effector_culture_condition"),
+        in_vitro_process=prov.get("in_vitro_process_type"),
+        effector_cell=prov.get("effector_cell_raw") or prov.get("effector_name"),
+        apc_name=prov.get("apc_name_raw") or prov.get("apc_name") or obs.context.cell_type,
+        existing_delivery=obs.context.delivery,
+    )
+    new_ctx = _dc_replace(
+        obs.context,
+        delivery=str(inferred["delivery"] or obs.context.delivery),
+        in_vivo_exposure=(
+            obs.context.in_vivo_exposure
+            if obs.context.in_vivo_exposure is not None
+            else inferred["in_vivo_exposure"]
+        ),
+        culture_protocol=(
+            obs.context.culture_protocol
+            if obs.context.culture_protocol is not None
+            else inferred["culture_protocol"]
+        ),
+        apc_context=(
+            obs.context.apc_context
+            if obs.context.apc_context is not None
+            else inferred["apc_context"]
+        ),
+    )
+    return _dc_replace(obs, context=new_ctx)

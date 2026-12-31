@@ -52,9 +52,9 @@ from .modular import (
     QuantitativeDomain,
     SourceJunction,
     TCellTrack,
+    il_key,
 )
 from .modular_sources import PARQUET_MHC_CATALOG_KEY, _inflate_parquet_row
-from .ms_equivalence import il_key
 
 # Unambiguous Hitlist v15/v16 binding & stability assay-descriptor aliases into
 # Presto's canonical AssayMethod axes (fixes silent drop to "unknown" across 283k+ rows!).

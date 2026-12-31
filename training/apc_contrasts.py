@@ -30,7 +30,7 @@ import torch
 from torch.nn import functional as F
 
 from ..data.modular import Component, Context, ContextAssertion, Exposure
-from ..data.modular_context import (
+from ..data.biological_context import (
     HLA_LOCUS_GENES,
     parse_gene_perturbation,
     supported_perturbation_genes,

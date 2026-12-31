@@ -36,7 +36,8 @@ from typing import Any
 
 import numpy as np
 
-from .hitlist_binding_expansion import AA_SET, ProtectedIdentityIndex
+from .embargo import ClassSeparatedProtectedIndex, ProtectedIdentityIndex
+from .modular import _AA_SET as AA_SET
 
 PEPTIDE_FAMILY_PANEL_SCHEMA = "presto.peptide_family_validation_panel.v1"
 PROVENANCE_SIDECAR_SCHEMA_V2 = "presto.protected_embargo_sidecar.v2"
@@ -345,8 +346,6 @@ class ProvenanceProtectedIndex:
 
     def to_class_separated_protected_index(self) -> Any:
         """Return the union ``ClassSeparatedProtectedIndex`` matching training embargo."""
-        from .corpus_builder import ClassSeparatedProtectedIndex
-
         return ClassSeparatedProtectedIndex(
             cls1_peptides=set(self.val_cls1.exact)
             | set(self.sealed_cls1.exact)

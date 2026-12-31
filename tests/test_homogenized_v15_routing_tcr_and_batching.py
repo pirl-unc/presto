@@ -16,7 +16,7 @@ from presto.data.biological_context import (
     infer_processing_enzyme,
 )
 from presto.data.modular import AssayMethod, Context, MHCInput, Observation
-from presto.data.modular_quantitative import QuantitativeDomain
+from presto.data.modular import QuantitativeDomain
 from presto.models.presto_v8 import PrestoV8, PrestoV8Config
 from presto.training.train_v8 import compute_v8_tcr_infonce_loss
 

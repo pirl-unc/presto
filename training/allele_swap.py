@@ -27,7 +27,7 @@ import torch
 from torch.nn import functional as F
 
 from ..data.modular import MHCInput, Observation
-from ..data.ms_equivalence import il_key
+from ..data.modular import il_key
 
 _AA20 = frozenset("ACDEFGHIKLMNPQRSTVWY")
 

@@ -21,7 +21,7 @@ from presto.data.arrow_pool import (
     convert_measurement_to_canonical,
     normalize_qualifier_strict,
 )
-from presto.data.corpus_builder import ClassSeparatedProtectedIndex
+from presto.data.embargo import ClassSeparatedProtectedIndex
 from presto.data.corpus_loader import (
     assert_no_cross_partition_contrast_leaks,
     build_apc_contrast_pool_from_contrasts,

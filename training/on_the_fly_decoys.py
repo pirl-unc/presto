@@ -26,11 +26,10 @@ import threading
 from typing import Any, Mapping, Sequence
 
 from ..data.modular import Context, Observation
-from ..data.multi_prior_negatives import (
-    CLASS_I_LONG_LENGTHS,
-    CLASS_I_UNIFORM_LENGTHS,
-    CLASS_II_UNIFORM_LENGTHS,
-)
+
+CLASS_I_UNIFORM_LENGTHS: tuple[int, ...] = tuple(range(8, 16))
+CLASS_I_LONG_LENGTHS: tuple[int, ...] = tuple(range(16, 26))
+CLASS_II_UNIFORM_LENGTHS: tuple[int, ...] = tuple(range(11, 31))
 
 _AA20 = frozenset("ACDEFGHIKLMNPQRSTVWY")
 

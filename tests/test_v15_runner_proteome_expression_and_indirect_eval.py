@@ -13,7 +13,7 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
-from presto.data.corpus_builder import ClassSeparatedProtectedIndex
+from presto.data.embargo import ClassSeparatedProtectedIndex
 from presto.data.hitlist_v2_loader import (
     HitlistV2LoadPolicy,
     load_hitlist_v2_expression_index,

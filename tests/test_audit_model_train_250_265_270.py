@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from presto.data.modular import Context, MHCInput, Observation
-from presto.data.modular_quantitative import QuantitativeDomain
+from presto.data.modular import QuantitativeDomain
 from presto.models import presto_v8 as v8_mod
 from presto.models.presto_v8 import (
     _OUT_TYPE_TO_IDX,

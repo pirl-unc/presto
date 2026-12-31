@@ -54,7 +54,7 @@ import random
 from typing import Callable, Mapping, Sequence
 
 from .modular import ContextAssertion, MHCInput, Observation
-from .modular_context import is_supported_gene_perturbation, supported_perturbation_genes
+from .biological_context import is_supported_gene_perturbation, supported_perturbation_genes
 
 _QUANT_BINDING_ENDPOINTS = frozenset(
     {"ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "affinity_mixed"}

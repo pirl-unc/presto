@@ -28,12 +28,10 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 import hashlib
 import random
-from typing import Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .assay_measurement import AssayMethod
-from .hitlist_binding_expansion import AA_SET
-from .modular import Context, MHCInput, Observation
-from .multi_prior_negatives import ProteomeSamplingIndex
+from .modular import _AA_SET as AA_SET, Context, MHCInput, Observation
 from ..models.imgt_groove import (
     _align_groove_cached,
     canonical_class_pocket_slot_indices,
@@ -208,7 +206,7 @@ class BindingNegativeConfig:
 def generate_binding_negatives(
     measured_rows: Sequence[Observation],
     *,
-    proteome_index: ProteomeSamplingIndex | None = None,
+    proteome_index: Any | None = None,
     blocked: Callable[[str], bool] | None = None,
     config: BindingNegativeConfig | None = None,
     epoch: int = 0,

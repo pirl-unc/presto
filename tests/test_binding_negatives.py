@@ -16,9 +16,9 @@ from presto.data.binding_negatives import (
     pocket_hamming_distance,
     scramble_mhc_pockets,
 )
-from presto.data.hitlist_binding_expansion import FastGrooveResolver, ProtectedIdentityIndex
+from presto.data.ectodomain import resolve_mhc
+from presto.data.embargo import ProtectedIdentityIndex
 from presto.data.modular import Context, MHCInput, Observation
-from presto.data.multi_prior_negatives import ProteomeSamplingIndex
 from presto.models.imgt_groove import _align_groove_cached, canonical_class_pocket_slot_indices
 from presto.models.presto_v8 import PrestoV8, PrestoV8Config
 from presto.training.train_v8 import train_step_v8
@@ -26,17 +26,18 @@ from presto.training.train_v8 import train_step_v8
 
 @pytest.fixture(scope="module")
 def real_mhcs() -> dict[str, MHCInput]:
-    res = FastGrooveResolver(None)
     out = {}
-    for name, cls in (
+    for name, _cls in (
         ("HLA-A*02:01", "I"),
         ("HLA-B*07:02", "I"),
         ("HLA-B*27:05", "I"),
         ("HLA-DRB1*01:01", "II"),
         ("HLA-DQA1*03:01/DQB1*03:02", "II"),
     ):
-        g1, g2 = res.resolve(name, cls)  # type: ignore[misc]
-        out[name] = MHCInput(g1, g2, cls, provenance={"reported_restriction": name})
+        m = resolve_mhc(name)
+        out[name] = MHCInput(
+            m.groove1, m.groove2, m.mhc_class, provenance={"reported_restriction": name}
+        )
     return out
 
 
@@ -76,7 +77,24 @@ def test_generate_binding_negatives_all_four_families_and_train_step(real_mhcs):
         "DDDDDEEEEEFFFFFLLLLLMMMMMNNNNNVVVVVWWWWWYYYYY"
         "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
     )
-    pidx = ProteomeSamplingIndex({"Homo sapiens": {"P1": p1}})
+
+    class _StubSample:
+        def __init__(self, peptide: str) -> None:
+            self.peptide = peptide
+
+    class _StubProteomeIdx:
+        def sample_cross_protein(
+            self, *, length: int, seen: set[str], observed: set[str], blocked, rng, **_kw
+        ):
+            for _ in range(32):
+                s0 = rng.randint(0, len(p1) - length)
+                cand = p1[s0 : s0 + length]
+                if cand not in seen and cand not in observed and not blocked(cand):
+                    seen.add(cand)
+                    return _StubSample(cand)
+            return None
+
+    pidx = _StubProteomeIdx()
     method = AssayMethod("purified", "competitive", "radioactivity", "source_tag_unreviewed")
 
     measured = [

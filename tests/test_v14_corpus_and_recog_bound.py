@@ -2,197 +2,15 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
 from typing import Any
 
-import pandas as pd
-import pytest
 import torch
 
-from presto.data.corpus_builder import (
-    ClassSeparatedProtectedIndex,
-    _build_binding_and_other_shards,
-    _load_extra_embargo_peptides,
-)
+from presto.data.embargo import ClassSeparatedProtectedIndex
 from presto.data.modular import Context, MHCInput, Observation
-from presto.data.modular_sources import read_observations_parquet
 from presto.models.presto_v8 import PrestoV8, PrestoV8Config
 from presto.training.v8_helpers import is_unit_suspect_stability_row
 from presto.training.train_v8 import train_step_v8
-
-
-class _StubResolver:
-    def resolve_bag(self, allele: str, cls: str) -> tuple[tuple[str, str, str], ...]:
-        if cls == "I":
-            return ((allele, "A" * 90, "C" * 90),)
-        return ((allele, "D" * 84, "E" * 92),)
-
-
-def test_v14_binding_exclusions_dm_context_and_n43_subcohort(tmp_path: Path) -> None:
-    """Verify #1718 exclusion, #1242 ±HLA-DM context, #1708 n43 subcohort, and #1709 Jappe Tm."""
-    bundle = tmp_path / "bundle"
-    bundle.mkdir()
-    out = tmp_path / "out"
-    out.mkdir()
-
-    rows = [
-        # 1. Inverted-sign PMID 22394599 t1/2_on (#1718) -> MUST BE DROPPED
-        {
-            "source": "iedb",
-            "mhc_class": "II",
-            "peptide": "PKYVKQNTLKLAT",
-            "mhc_restriction": "HLA-DRB1*01:01",
-            "response_measured": "half life",
-            "quantitative_value": 346.2,
-            "measurement_units": "min",
-            "measurement_inequality": "=",
-            "pmid": 22394599,
-            "assay_method": "purified MHC/direct/fluorescence",
-            "target_review_status": "non_pmhc_stability_target_excluded",
-            "measured_complex_target": "pmhc_association_on_rate_half_time",
-            "mhc_species": "Homo sapiens",
-        },
-        # 2. Clean intrinsic (-HLA-DM) Class II dissociation half-life (#1242) -> ADMITTED
-        {
-            "source": "iedb",
-            "mhc_class": "II",
-            "peptide": "GELIGILNAAKVPAD",
-            "mhc_restriction": "HLA-DRB1*01:01",
-            "response_measured": "half life",
-            "quantitative_value": 600.0,
-            "measurement_units": "min",
-            "measurement_inequality": "=",
-            "pmid": 22966084,
-            "assay_method": "purified MHC/direct/fluorescence",
-            "catalyst_context": "none",
-            "assay_ph": 5.5,
-            "assay_temperature_c": 37.0,
-            "mhc_species": "Homo sapiens",
-        },
-        # 3. Paired +1.0 uM HLA-DM Class II dissociation half-life (#1242) -> ADMITTED
-        {
-            "source": "iedb",
-            "mhc_class": "II",
-            "peptide": "GELIGILNAAKVPAD",
-            "mhc_restriction": "HLA-DRB1*01:01",
-            "response_measured": "half life",
-            "quantitative_value": 45.0,
-            "measurement_units": "min",
-            "measurement_inequality": "=",
-            "pmid": 22966084,
-            "assay_method": "purified MHC/direct/fluorescence",
-            "catalyst_context": "hla_dm",
-            "catalyst_conc_um": 1.0,
-            "assay_ph": 5.5,
-            "assay_temperature_c": 37.0,
-            "mhc_species": "Homo sapiens",
-        },
-        # 4. NetMHCIIpan-4.3 BA novel right-censored non-binder (#1708) -> ADMITTED
-        {
-            "source": "netmhciipan43_ba",
-            "mhc_class": "II",
-            "peptide": "AAKVPADGELIGILN",
-            "mhc_restriction": "HLA-DRB1*04:01",
-            "response_measured": "molar binding affinity (mixed IC50/EC50/KD)",
-            "quantitative_value": 50000.0,
-            "measurement_units": "nM",
-            "measurement_inequality": ">=",
-            "iedb_overlap_status": "no_iedb_nm_overlap",
-            "benchmark_partition": "netmhciipan43_public_ba_training",
-            "censoring_evidence_status": "log50k_floor_clamped_ge_50000nm",
-            "mhc_species": "Homo sapiens",
-        },
-        # 5. NetMHCIIpan-4.3 BA overlapping row -> DROPPED
-        {
-            "source": "netmhciipan43_ba",
-            "mhc_class": "II",
-            "peptide": "VVVAAKVPADGELIG",
-            "mhc_restriction": "HLA-DRB1*04:01",
-            "response_measured": "molar binding affinity (mixed IC50/EC50/KD)",
-            "quantitative_value": 120.0,
-            "measurement_units": "nM",
-            "measurement_inequality": "=",
-            "iedb_overlap_status": "confirmed_iedb_exact_match",
-            "mhc_species": "Homo sapiens",
-        },
-        # 6. Jappe 2020 Tm (#1709) -> ADMITTED as td50 / jappe_2020_tm
-        {
-            "source": "jappe_2020_thermostability",
-            "mhc_class": "I",
-            "peptide": "GILGFVFTL",
-            "mhc_restriction": "HLA-A*02:01",
-            "response_measured": "50% dissociation temperature",
-            "quantitative_value": 63.4,
-            "measurement_units": "°C",
-            "measurement_inequality": "=",
-            "pmid": 33298915,
-            "assay_method": "lysate MHC/thermal IP/DIA-MS",
-            "mhc_species": "Homo sapiens",
-        },
-        # 7. #1243 unit-suspect koff -> provenance tagged for quarantine
-        {
-            "source": "iedb",
-            "mhc_class": "I",
-            "peptide": "NLVPMVATV",
-            "mhc_restriction": "HLA-A*02:01",
-            "response_measured": "off rate",
-            "quantitative_value": 0.002,
-            "measurement_units": "1/s",
-            "measurement_inequality": "=",
-            "pmid": 21257290,
-            "assay_method": "purified MHC/direct/radioactivity",
-            "unit_review_status": "unit_suspect_rate_scale_conflict",
-            "mhc_species": "Homo sapiens",
-        },
-    ]
-    pd.DataFrame(rows).to_parquet(bundle / "binding.parquet", index=False)
-
-    prot = ClassSeparatedProtectedIndex(cls1_peptides=set(), cls2_peptides=set())
-    res = _build_binding_and_other_shards(
-        bundle_dir=bundle,
-        out_dir=out,
-        protected=prot,
-        resolver=_StubResolver(),
-        enrich_v14_binding=False,
-    )
-    assert res["counts"]["drop_non_pmhc_stability_target"] == 1
-    assert res["counts"]["drop_netmhciipan43_ba_iedb_overlap"] == 1
-
-    c1 = read_observations_parquet(out / "binding_and_stability_cls1.parquet")
-    c2 = read_observations_parquet(out / "binding_and_stability_cls2.parquet")
-    assert len(c1) == 2
-    assert len(c2) == 3
-
-    # Verify PMID 22394599 completely absent
-    assert all(r.peptide != "PKYVKQNTLKLAT" for r in c2)
-
-    # Verify ±HLA-DM paired arms both survived with opposite HLA-DMA/DMB & pathway states
-    hl_c2 = [r for r in c2 if r.endpoint == "half_life"]
-    assert len(hl_c2) == 2
-    by_dm = {r.provenance["catalyst_context"]: r for r in hl_c2}
-    assert by_dm["none"].context.components["HLA-DMA"].state == "lost"
-    assert by_dm["none"].context.processing_pathways["class2_dm_editing"].state == "absent"
-    assert by_dm["hla_dm"].context.components["HLA-DMA"].state == "intact"
-    assert by_dm["hla_dm"].context.components["HLA-DMA"].activity == pytest.approx(1.0)
-    assert by_dm["hla_dm"].context.processing_pathways["class2_dm_editing"].state == "present"
-    assert by_dm["hla_dm"].context.observation["ph"] == pytest.approx(5.5)
-    assert by_dm["hla_dm"].context.observation["temperature_c"] == pytest.approx(37.0)
-
-    # Verify NetMHCIIpan-4.3 BA sub_cohort + qualifier + benchmark_partition
-    n43 = [r for r in c2 if r.endpoint == "kd_via_ic50"]
-    assert len(n43) == 1
-    assert n43[0].qualifier == ">="
-    assert n43[0].provenance["sub_cohort"] == "netmhciipan43_ba_mixed_affinity"
-    assert n43[0].provenance["benchmark_partition"] == "netmhciipan43_public_ba_training"
-
-    # Verify Jappe 2020 Tm & #1243 koff unit quarantine
-    tm = [r for r in c1 if r.endpoint == "td50"]
-    assert len(tm) == 1
-    assert tm[0].provenance["sub_cohort"] == "jappe_2020_tm"
-    koff = [r for r in c1 if r.endpoint == "koff"]
-    assert len(koff) == 1
-    assert is_unit_suspect_stability_row(koff[0]) is True
 
 
 def test_is_unit_suspect_stability_row_covers_1243_half_life_and_koff() -> None:
@@ -259,19 +77,11 @@ def test_is_unit_suspect_stability_row_covers_1243_half_life_and_koff() -> None:
     assert is_unit_suspect_stability_row(r_ic50_non_stab) is False
 
 
-def test_extra_embargo_loader_blocks_exact_and_hamming1(tmp_path: Path) -> None:
-    p = tmp_path / "extra_val.jsonl"
-    p.write_text(
-        json.dumps({"peptide": "GILGFVFTL", "mhc": [{"mhc_class": "I"}]})
-        + "\n"
-        + json.dumps({"peptide": "PKYVKQNTLKLAT", "mhc": [{"mhc_class": "II"}]})
-        + "\n",
-        encoding="utf-8",
+def test_class_separated_protected_index_blocks_exact_and_hamming1() -> None:
+    idx = ClassSeparatedProtectedIndex(
+        cls1_peptides={"GILGFVFTL"},
+        cls2_peptides={"PKYVKQNTLKLAT"},
     )
-    c1, c2 = _load_extra_embargo_peptides(p)
-    assert c1 == {"GILGFVFTL"}
-    assert c2 == {"PKYVKQNTLKLAT"}
-    idx = ClassSeparatedProtectedIndex(cls1_peptides=c1, cls2_peptides=c2)
     assert idx.is_protected("GILGFVFTL", "I") is True
     assert idx.is_protected("GILGFVFTA", "I") is True  # Hamming-1
     assert idx.is_protected("PKYVKQNTLKLAT", "II") is True

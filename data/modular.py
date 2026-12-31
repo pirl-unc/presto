@@ -8,12 +8,150 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import Any, Iterable, Mapping
+import re
+from typing import Any, Mapping
 
-from .modular_quantitative import QuantitativeDomain, QUANTITY_PARTS, quantity_domain
-from .modular_ordinal import OrdinalValue
 from .assay_measurement import AssayMethod
-from .tcell_assay import INTENSITY_LEVELS, TCellTrack
+
+QUANTITY_PARTS = {
+    "pmhc_quantity": ("pmhc", ("pmhc",)),
+    "bulk_quantity": ("bulk", ("digest", "ms_response")),
+    "elution_quantity": ("cellular", ("cellular", "ms_response")),
+    "ms_quantity": ("detector", ("ms_response",)),
+    "digest_quantity": ("digest", ("digest",)),
+    "cellular_quantity": ("cellular", ("cellular",)),
+}
+
+
+def quantity_domain(endpoint: str) -> str | None:
+    if ":" not in endpoint:
+        return None
+    family, domain = endpoint.split(":", 1)
+    if family not in QUANTITY_PARTS or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", domain):
+        raise ValueError("unsupported quantity endpoint or domain name")
+    return domain
+
+
+@dataclass(frozen=True)
+class QuantitativeDomain:
+    quantity: str
+    unit: str
+    transform: str
+    normalization: str
+    reference: str
+
+    def __post_init__(self):
+        if any(
+            not isinstance(value, str) or not value.strip()
+            for value in (self.quantity, self.unit, self.normalization, self.reference)
+        ):
+            raise ValueError("quantity domain requires meaning, unit, normalization and reference")
+        if self.transform not in ("identity", "log2", "log10"):
+            raise ValueError("unsupported quantitative target transform")
+
+    @property
+    def target_space(self):
+        return self.unit if self.transform == "identity" else f"{self.transform}({self.unit})"
+
+    def convert(self, value: float, unit: str | None, encoding: str = "linear") -> float:
+        if unit != self.unit:
+            raise ValueError("quantitative measurement unit mismatch")
+        if encoding not in ("linear", "log2", "log10") or not math.isfinite(value):
+            raise ValueError("invalid quantitative value or encoding")
+        if encoding == "linear":
+            if self.transform == "identity":
+                return float(value)
+            if value <= 0:
+                raise ValueError("log quantity target requires a positive measured value/bound")
+            return math.log2(value) if self.transform == "log2" else math.log10(value)
+        if self.transform == "identity":
+            try:
+                result = (2.0 if encoding == "log2" else 10.0) ** value
+            except OverflowError as error:
+                raise ValueError("quantity conversion exceeds floating-point range") from error
+            if not math.isfinite(result) or result == 0:
+                raise ValueError("quantity conversion exceeds floating-point range")
+            return result
+        factor = math.log(2) if encoding == "log2" else math.log(10)
+        divisor = math.log(2) if self.transform == "log2" else math.log(10)
+        result = value * (factor / divisor)
+        if not math.isfinite(result):
+            raise ValueError("nonfinite transformed quantity")
+        return result
+
+    def inverse(self, value: float) -> float | None:
+        try:
+            result = (
+                value
+                if self.transform == "identity"
+                else (2.0 if self.transform == "log2" else 10.0) ** value
+            )
+        except OverflowError:
+            return None
+        return (
+            result
+            if math.isfinite(result) and (result != 0 or self.transform == "identity")
+            else None
+        )
+
+
+def _ordinal_label(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and value != "unknown"
+
+
+@dataclass(frozen=True)
+class OrdinalValue:
+    """A reported level; None is unknown, not the lowest category or absence."""
+
+    level: str | None = None
+    scale: str | None = None
+    evidence: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self):
+        if self.level is None:
+            if self.scale is not None:
+                raise ValueError("unknown ordinal value cannot declare a known scale")
+        elif (
+            not _ordinal_label(self.level)
+            or not isinstance(self.scale, str)
+            or not self.scale.strip()
+        ):
+            raise ValueError("known ordinal value requires a level and scale reference")
+        if not isinstance(self.evidence, dict):
+            raise ValueError("ordinal evidence must be a mapping")
+
+
+INTENSITY_LEVELS = ("low", "intermediate", "high")
+_TCELL_TOKEN = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
+
+
+@dataclass(frozen=True)
+class TCellTrack:
+    """One declared counterfactual output, never an encoder input."""
+
+    family: str
+    response: str
+    method: str
+
+    def __post_init__(self):
+        if any(
+            not isinstance(value, str) or not _TCELL_TOKEN.fullmatch(value) for value in self.values
+        ):
+            raise ValueError("T-cell track axes require normalized lowercase tokens")
+
+    @property
+    def values(self) -> tuple[str, str, str]:
+        return self.family, self.response, self.method
+
+    @property
+    def key(self) -> str:
+        return "/".join(("tcell", *self.values))
+
+
+def il_key(peptide: str) -> str:
+    """Canonical MS-isobaric I/L equivalence key (replaces ``I`` with ``L``)."""
+    return str(peptide or "").strip().upper().replace("I", "L")
+
 
 SCHEMA = "presto.modular.observation.v1"
 AA = "ACDEFGHIKLMNPQRSTVWY"
@@ -55,15 +193,6 @@ TCELL_APC_CONTEXTS = (
     "monoallelic_line",
     "tumor_target",
     "none_multimer",
-)
-IDENTITY_TASKS = (
-    "mhc_class",
-    "mhc_species",
-    "tcr_species",
-    "tcr_lineage",
-    "peptide_source",
-    "mhc_pairing",
-    "tcr_pairing",
 )
 IDENTITY_HEADS = {
     "mhc_class": "mhc_class",
@@ -178,14 +307,6 @@ def endpoint_spec(name: str) -> Endpoint:
         route, parts = QUANTITY_PARTS[name.split(":", 1)[0]]
         return Endpoint(route, "declared_quantity", parts=parts, quantitative=True)
     raise ValueError(f"unsupported endpoint: {name}")
-
-
-def is_endpoint(name: str) -> bool:
-    try:
-        endpoint_spec(name)
-    except ValueError:
-        return False
-    return True
 
 
 def sequence(value: str, *, required: bool = True, max_length: int = 512) -> str:
@@ -304,37 +425,6 @@ class ContextAssertion:
             raise ValueError("unsupported context assertion state")
         if not isinstance(self.evidence, dict):
             raise ValueError("context assertion evidence must be a mapping")
-
-
-@dataclass(frozen=True)
-class MachineryProfile:
-    profile_id: str
-    species: str
-    components: dict[str, Component]
-    reference: str
-    version: str
-    cell_type: str | None = None
-
-    def __post_init__(self):
-        if any(
-            not isinstance(value, str) or not value.strip()
-            for value in (self.profile_id, self.species, self.reference, self.version)
-        ):
-            raise ValueError("machinery profile requires ID, species, reference and version")
-        if self.cell_type is not None and not self.cell_type:
-            raise ValueError("profile cell type cannot be empty")
-        if not self.components or any(
-            not name or not isinstance(value, Component) for name, value in self.components.items()
-        ):
-            raise ValueError("machinery profile requires typed component priors")
-
-    @classmethod
-    def from_dict(cls, values):
-        values = dict(values)
-        values["components"] = {
-            name: Component(**value) for name, value in values.get("components", {}).items()
-        }
-        return cls(**values)
 
 
 @dataclass(frozen=True)
@@ -913,83 +1003,6 @@ def observation_target(row: Observation) -> float:
         quantity_contract=row.quantity_contract,
         value_encoding=row.value_encoding,
     )
-
-
-@dataclass(frozen=True)
-class TargetScale:
-    mean: float
-    scale: float
-    exact_count: int
-    floor: float = 1e-3
-
-    def __post_init__(self):
-        if not all(math.isfinite(x) for x in (self.mean, self.scale, self.floor)):
-            raise ValueError("nonfinite target scaler")
-        if self.scale < self.floor or self.floor <= 0 or self.exact_count < 2:
-            raise ValueError("invalid training target scaler")
-
-    def encode(self, value: float) -> float:
-        return (value - self.mean) / self.scale
-
-    def decode(self, value: float) -> float:
-        return value * self.scale + self.mean
-
-
-class TargetScaleFitter:
-    """Streaming exact-TRAIN moments, reusable during an existing row scan."""
-
-    def __init__(self):
-        self.moments: dict[str, list] = {}
-        self.quantity_contracts = {}
-        self.active = set()
-
-    def add(self, row: Observation):
-        if row.endpoint == "identity" or endpoint_spec(row.endpoint).binary or row.split != "train":
-            return
-        if row.value is None:
-            return
-        if endpoint_spec(row.endpoint).quantitative:
-            if (
-                row.endpoint in self.quantity_contracts
-                and self.quantity_contracts[row.endpoint] != row.quantity_contract
-            ):
-                raise ValueError("cannot fit a target scale across incompatible quantity contracts")
-            self.quantity_contracts[row.endpoint] = row.quantity_contract
-        self.active.add(row.endpoint)
-        if row.qualifier == "=":
-            value = observation_target(row)
-            count, mean, m2, first, varied = self.moments.get(
-                row.endpoint, [0, 0.0, 0.0, value, False]
-            )
-            count += 1
-            delta = value - mean
-            mean += delta / count
-            m2 += delta * (value - mean)
-            self.moments[row.endpoint] = [count, mean, m2, first, varied or value != first]
-
-    def finish(
-        self, floor: float = 1e-3, *, allow_degenerate: bool = False
-    ) -> dict[str, TargetScale]:
-        result = {}
-        for endpoint in sorted(self.active):
-            count, mean, m2, _, varied = self.moments.get(endpoint, [0, 0.0, 0.0, None, False])
-            if count < 2 or not varied:
-                if allow_degenerate and count >= 1:
-                    result[endpoint] = TargetScale(mean, 1.0, max(2, count), floor)
-                    continue
-                raise ValueError(f"{endpoint}: need two distinct exact training values")
-            result[endpoint] = TargetScale(
-                mean, max(floor, math.sqrt(max(0.0, m2) / count)), count, floor
-            )
-        return result
-
-
-def fit_target_scales(rows: Iterable[Observation], floor: float = 1e-3) -> dict[str, TargetScale]:
-    """Only exact TRAIN outcomes fit preprocessing; bounds never set the scale."""
-    fitter = TargetScaleFitter()
-    for row in rows:
-        fitter.add(row)
-    return fitter.finish(floor)
 
 
 def supervised_targets(row: Observation) -> frozenset[str]:

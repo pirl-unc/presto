@@ -85,7 +85,6 @@ version = {attr = "presto.__version__"}
 [tool.setuptools.package-data]
 "presto.data" = [
   "biology_sequences.json",
-  "cell_line_hla_registry.json",
   "imgt_groove_3d_template.json",
 ]
 

@@ -45,7 +45,7 @@ from ..data.indirect_assay_pairs import (
     is_rank_only_assay_unit,
 )
 from ..data.modular import Context, Observation
-from ..data.modular_quantitative import QuantitativeDomain
+from ..data.modular import QuantitativeDomain
 from .indirect_ms_intensity import (
     _ndcg_at_k,
     _pearson_r,
