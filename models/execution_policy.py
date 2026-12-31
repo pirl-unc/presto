@@ -1184,18 +1184,6 @@ class V8CompileRegistry:
             model.readout = compile_fn(readout, mode=mode, dynamic=dynamic)
             compiled.append("readout")
 
-        # GrooveSurfaceEncoder + 3D cross-chain groove Transformer layers
-        gse = getattr(model, "groove_surface_encoder", None)
-        if gse is not None and isinstance(getattr(gse, "layers", None), nn.ModuleList):
-            for li in range(len(gse.layers)):
-                gse.layers[li] = compile_fn(gse.layers[li], mode=mode, dynamic=dynamic)
-            compiled.append(f"groove_surface_encoder.layers[0..{len(gse.layers) - 1}]")
-        gc_blks = getattr(model, "groove_cross_blocks", None)
-        if isinstance(gc_blks, nn.ModuleList) and len(gc_blks) > 0:
-            for li in range(len(gc_blks)):
-                gc_blks[li] = compile_fn(gc_blks[li], mode=mode, dynamic=dynamic)
-            compiled.append(f"groove_cross_blocks[0..{len(gc_blks) - 1}]")
-
         # Sliding-register hot blocks (including softpocket, PFR rim attn & direct bilinear!)
         sl_head = getattr(model, "q0_sliding_head", None)
         if sl_head is not None:

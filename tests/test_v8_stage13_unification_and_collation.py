@@ -6,7 +6,7 @@ Verifies exact numerical, gradient, and state_dict parity across:
      bulk lab/MAPP, yeast, NK, CD8/CD4 T-cell, paired TCR, thermal survival, Arrhenius).
   2. ``forward_batch`` positives vs ``forward_shared_bank_decoys`` under:
      - standard Langmuir + P3 register-preserving loading
-     - ``bag_langmuir_logsumexp`` & ``bag_locus_logsumexp`` (diploid multi-allele bags)
+     - ``logmeanexp`` & ``bag_locus_logsumexp`` (diploid multi-allele bags)
      - ``openness_gated_pres_ctx`` + ``use_dual_processing``
      - ``use_mechanistic_erap_module``
      - 65 C Boltzmann thermal survival
@@ -271,7 +271,7 @@ def _cfg(**overrides: object) -> PrestoV8Config:
     "extra_cfg",
     [
         {"bag_agg_mode": "logmeanexp", "register_preserving_presentation": False},
-        {"bag_agg_mode": "bag_langmuir_logsumexp", "register_preserving_presentation": True},
+        {"bag_agg_mode": "bag_locus_logsumexp", "register_preserving_presentation": True},
         {
             "bag_agg_mode": "bag_locus_logsumexp",
             "register_preserving_presentation": True,
@@ -281,7 +281,6 @@ def _cfg(**overrides: object) -> PrestoV8Config:
             "bag_agg_mode": "logmeanexp",
             "ms_encoder_mode": "shared_rope_adapter_detach_fly",
             "dedicated_ms_encoder": False,
-            "discrete_terminus_mode": "class1_and_ms",
             "tcr_pep_surface_mode": "core_rel_surface_physchem",
         },
     ],
@@ -339,7 +338,7 @@ def test_forward_batch_and_collated_exact_parity(extra_cfg: dict[str, object]) -
     "extra_cfg",
     [
         {"bag_agg_mode": "logmeanexp", "register_preserving_presentation": True},
-        {"bag_agg_mode": "bag_langmuir_logsumexp", "register_preserving_presentation": True},
+        {"bag_agg_mode": "bag_locus_logsumexp", "register_preserving_presentation": True},
         {
             "bag_agg_mode": "bag_locus_logsumexp",
             "register_preserving_presentation": True,

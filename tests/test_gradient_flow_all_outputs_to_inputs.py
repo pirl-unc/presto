@@ -181,8 +181,7 @@ def _run_loss_and_grads(
         "encoder": _mod_grad_norm(model.encoder),
         "ms_backbone": _mod_grad_norm(model.ms_backbone),
         "ms_seq_encoder": _mod_grad_norm(model.ms_seq_encoder),
-        "groove_surface": _mod_grad_norm(model.groove_surface_encoder)
-        + _mod_grad_norm(model.q0_grid_slot_emb)
+        "groove_surface": _mod_grad_norm(model.q0_grid_slot_emb)
         + _mod_grad_norm(model.groove_cross_sa),
         "q0_sliding": _mod_grad_norm(model.q0_sliding_head),
         "direct_bilinear": _mod_grad_norm(getattr(model.q0_sliding_head, "direct_bilinear", None)),
@@ -715,10 +714,8 @@ def test_full_multitask_shared_bank_step_all_active_modules_receive_finite_gradi
     def _capture_step(*args: Any, **kwargs: Any) -> Any:
         captured_norms["encoder"] = _mod_grad_norm(model.encoder)
         captured_norms["ms_backbone"] = _mod_grad_norm(model.ms_backbone)
-        captured_norms["groove_surface"] = (
-            _mod_grad_norm(model.groove_surface_encoder)
-            + _mod_grad_norm(model.q0_grid_slot_emb)
-            + _mod_grad_norm(model.groove_cross_sa)
+        captured_norms["groove_surface"] = _mod_grad_norm(model.q0_grid_slot_emb) + _mod_grad_norm(
+            model.groove_cross_sa
         )
         captured_norms["q0_sliding"] = _mod_grad_norm(model.q0_sliding_head)
         captured_norms["direct_bilinear"] = _mod_grad_norm(
@@ -795,8 +792,8 @@ def test_full_multitask_shared_bank_step_all_active_modules_receive_finite_gradi
         )
 
 
-def test_streamlined_groove_surface_and_sliding_gradient_flow() -> None:
-    """Verify full gradient flow on groove_surface_encoder and sliding_softpocket_fixed."""
+def test_sliding_softpocket_variants_gradient_flow() -> None:
+    """Verify full gradient flow on sliding_softpocket and sliding_softpocket_fixed."""
     a2 = _mhc_a2()
     dr1 = _mhc_dr1()
     rows = [
@@ -831,7 +828,6 @@ def test_streamlined_groove_surface_and_sliding_gradient_flow() -> None:
             dropout=0.0,
             q0_arch=arch,
             groove_grid_mode="imgt_groove87",
-            use_streamlined_groove_surface=True,
             direct_pocket_bilinear=True,
             direct_bilinear_rank=8,
         )
@@ -842,7 +838,6 @@ def test_streamlined_groove_surface_and_sliding_gradient_flow() -> None:
         loss = ((out["primary_mu"].float() - torch.tensor([1.3, 1.9])) ** 2).mean()
         loss.backward()
         assert _mod_grad_norm(m.encoder) > 0.0, f"{arch}: encoder dead"
-        assert _mod_grad_norm(m.groove_surface_encoder) > 0.0, f"{arch}: groove_surface dead"
         assert _mod_grad_norm(m.q0_sliding_head) > 0.0, "sliding head dead"
 
 
@@ -1164,9 +1159,7 @@ def test_frontrunner_m1a_m3b_m2b_and_waved_full_output_to_input_gradient_flow() 
         presentation_binding_model="langmuir_occupancy",
         separate_nk_head=True,
         sequence_pos_encoding="rope",
-        discrete_terminus_mode="class1_and_ms",
         groove_3d_contact_bias=True,
-        groove_cross_layers=2,
         use_qk_norm=True,
         use_rmsnorm=True,
         conformer_kernel_size=3,
@@ -1188,15 +1181,12 @@ def test_frontrunner_m1a_m3b_m2b_and_waved_full_output_to_input_gradient_flow() 
         "encoder": model.encoder,
         "q0_sliding_head": model.q0_sliding_head,
         "pfr_rim_attn (M3b)": model.q0_sliding_head.pfr_rim_attn,
-        "groove_cross_blocks (D_C1b)": model.groove_cross_blocks,
         "groove_topology_emb": model.groove_topology_emb,
         "ctx_encoder.loc_emb": model.ctx_encoder.loc_emb,
         "ctx_encoder.cell_emb": model.ctx_encoder.cell_emb,
         "ctx_encoder.expr_proj": model.ctx_encoder.expr_proj,
         "proc_n_boundary_proj": model.proc_n_boundary_proj,
         "proc_c_boundary_proj": model.proc_c_boundary_proj,
-        "proc_n_disc_proj (D_A2)": model.proc_n_disc_proj,
-        "proc_c_disc_proj (D_A2)": model.proc_c_disc_proj,
         "reg_pres_base (P3)": model.reg_pres_base,
         "reg_pres_ctx_mod (P3)": model.reg_pres_ctx_mod,
         "allele_locus_expr_prior (M2b_bag)": model.allele_locus_expr_prior,

@@ -36,7 +36,6 @@ from .imgt_groove import (
     VALID_V8_IMGT_GRID_MODES,
     align_groove_pan193_seqonly,
     init_imgt_core_groove_contact_logits,
-    resolve_pan_grid_slots,
 )
 from .v8_config import VALID_REGISTER_FREE_ENERGY_MODES, _segment_logsumexp_and_softmax
 
@@ -380,7 +379,6 @@ class _DirectPocketBilinearModule(nn.Module):
         n_grid: int,
         rank: int = 16,
         openness_gated: bool = False,
-        cooperative_energy: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
@@ -388,7 +386,6 @@ class _DirectPocketBilinearModule(nn.Module):
         self.n_grid = int(n_grid)
         self.rank = int(rank)
         self.openness_gated = bool(openness_gated)
-        self.cooperative_energy = bool(cooperative_energy)
         self.pep_emb = nn.Embedding(24, self.rank, padding_idx=0)
         self.mhc_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, self.rank)
         nn.init.normal_(self.pep_emb.weight, std=0.25)
@@ -407,18 +404,6 @@ class _DirectPocketBilinearModule(nn.Module):
         self.energy_head = nn.Linear(self.n_core_slots, 1)
         nn.init.normal_(self.energy_head.weight, std=0.02)
         nn.init.zeros_(self.energy_head.bias)
-        if self.cooperative_energy:
-            coop_out = nn.Linear(32, 1)
-            nn.init.zeros_(coop_out.weight)
-            nn.init.zeros_(coop_out.bias)
-            self.energy_coop_mlp: nn.Sequential | None = nn.Sequential(
-                nn.LayerNorm(self.n_core_slots),
-                nn.Linear(self.n_core_slots, 32),
-                nn.GELU(),
-                coop_out,
-            )
-        else:
-            self.energy_coop_mlp = None
         if self.openness_gated:
             self.energy_head_open: nn.Linear | None = nn.Linear(self.n_core_slots, 1)
             with torch.no_grad():
@@ -465,8 +450,6 @@ class _DirectPocketBilinearModule(nn.Module):
             e_ch = (1.0 - oa) * e_c + oa * e_o
         else:
             e_ch = self.energy_head(e_m).squeeze(-1).float()
-        if self.energy_coop_mlp is not None:
-            e_ch = e_ch + self.energy_coop_mlp(e_m).squeeze(-1).float()
         return z_ch, e_ch
 
     def _direct_bilinear_eager_impl(
@@ -692,17 +675,13 @@ class _SlidingRegisterBindingHead(nn.Module):
         direct_pocket_bilinear: bool = False,
         register_free_energy_mode: str = "",
         boltzmann_em_energy: bool = False,
-        boltzmann_detached_geom: bool = False,
         direct_bilinear_rank: int = 16,
         openness_gated_direct_bilinear: bool = False,
         use_frontier_rep_fixes: bool = False,
         suppress_open_groove_terminus: bool = False,
-        closed_early_terminus: bool = False,
-        discrete_closed_slots: bool = False,
         groove_3d_contact_bias: bool = False,
         use_qk_norm: bool = False,
         use_rmsnorm: bool = False,
-        core_relative_pfr_pos: bool = False,
         pfr_pos_mode: str = "default",
         register_preserving_presentation: bool = False,
         core_relative_recognition: bool = False,
@@ -735,41 +714,25 @@ class _SlidingRegisterBindingHead(nn.Module):
             self.boltzmann_em_energy = (
                 self.register_free_energy_mode == "occupancy_weighted_pocket_energy"
             )
-            self.boltzmann_detached_geom = (
-                self.register_free_energy_mode == "frozen_steric_free_energy"
-            )
-            self.exact_equilibrium_partition = (
-                self.register_free_energy_mode == "exact_equilibrium_partition"
-            )
         else:
             self.boltzmann_em_energy = bool(boltzmann_em_energy)
-            self.boltzmann_detached_geom = bool(boltzmann_detached_geom)
-            self.exact_equilibrium_partition = False
-            if self.boltzmann_detached_geom:
-                self.register_free_energy_mode = "frozen_steric_free_energy"
-            elif self.boltzmann_em_energy:
-                self.register_free_energy_mode = "occupancy_weighted_pocket_energy"
-            else:
-                self.register_free_energy_mode = "full_register_free_energy"
+            self.register_free_energy_mode = (
+                "occupancy_weighted_pocket_energy"
+                if self.boltzmann_em_energy
+                else "full_register_free_energy"
+            )
         self.openness_gated_direct_bilinear = bool(openness_gated_direct_bilinear)
         self.use_frontier_rep_fixes = bool(use_frontier_rep_fixes)
         self.suppress_open_groove_terminus = bool(suppress_open_groove_terminus)
-        self.closed_early_terminus = bool(closed_early_terminus)
-        self.discrete_closed_slots = bool(discrete_closed_slots or closed_early_terminus)
         self.groove_3d_contact_bias = bool(groove_3d_contact_bias)
         self.use_qk_norm = bool(use_qk_norm)
         self.use_rmsnorm = bool(use_rmsnorm)
-        eff_pfr_mode = str(pfr_pos_mode or "default").strip()
-        if eff_pfr_mode == "default" and bool(core_relative_pfr_pos):
-            eff_mode = "discrete_slots"
-        else:
-            eff_mode = eff_pfr_mode
+        eff_mode = str(pfr_pos_mode or "default").strip()
         if eff_mode not in VALID_PFR_POS_MODES:
             raise ValueError(
                 f"Unknown pfr_pos_mode={eff_mode!r}; expected one of {VALID_PFR_POS_MODES}"
             )
         self.pfr_pos_mode = eff_mode
-        self.core_relative_pfr_pos = self.pfr_pos_mode == "discrete_slots"
         self.register_preserving_presentation = bool(register_preserving_presentation)
         self.core_relative_recognition = bool(core_relative_recognition)
         self.n_pres_registers = max(1, int(n_pres_registers))
@@ -778,19 +741,6 @@ class _SlidingRegisterBindingHead(nn.Module):
             self.dual_term_enc: DualTerminusEncoder | None = DualTerminusEncoder(
                 self.d_model,
                 suppress_open_groove=self.suppress_open_groove_terminus,
-                discrete_closed_slots=self.discrete_closed_slots,
-            )
-            self.pep_closed_early_sa: RoPESelfAttentionBlock | None = (
-                RoPESelfAttentionBlock(
-                    self.d_model,
-                    n_heads,
-                    d_ff,
-                    dropout=dropout,
-                    use_qk_norm=self.use_qk_norm,
-                    use_rmsnorm=self.use_rmsnorm,
-                )
-                if self.closed_early_terminus
-                else None
             )
             self.pep_rope_sa: RoPESelfAttentionBlock | None = RoPESelfAttentionBlock(
                 self.d_model,
@@ -813,7 +763,6 @@ class _SlidingRegisterBindingHead(nn.Module):
                 self.d_model,
                 n_heads=n_heads,
                 dropout=dropout,
-                core_relative_pfr_pos=self.core_relative_pfr_pos,
                 pfr_pos_mode=self.pfr_pos_mode,
                 use_qk_norm=self.use_qk_norm,
                 use_rmsnorm=self.use_rmsnorm,
@@ -821,7 +770,6 @@ class _SlidingRegisterBindingHead(nn.Module):
             )
         else:
             self.dual_term_enc = None
-            self.pep_closed_early_sa = None
             self.pep_rope_sa = None
             self.pep_global_adaln = None
             self.mhc_global_adaln = None
@@ -848,7 +796,6 @@ class _SlidingRegisterBindingHead(nn.Module):
                 n_grid=self.n_grid,
                 rank=int(direct_bilinear_rank),
                 openness_gated=self.openness_gated_direct_bilinear,
-                cooperative_energy=self.exact_equilibrium_partition,
             )
             if self.direct_pocket_bilinear
             else None
@@ -1005,21 +952,7 @@ class _SlidingRegisterBindingHead(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(self.d_model, self.d_model),
         )
-        if self.exact_equilibrium_partition:
-            # Unified nonlinear per-register binding free-energy MLP (d -> d -> 1) operating
-            # BEFORE register pooling across core + pocket + rim-PFR representations.
-            e_out = nn.Linear(self.d_model, 1)
-            nn.init.normal_(e_out.weight, std=0.02)
-            nn.init.zeros_(e_out.bias)
-            self.cand_energy_head: nn.Module = nn.Sequential(
-                nn.LayerNorm(self.d_model),
-                nn.Linear(self.d_model, self.d_model),
-                nn.GELU(),
-                nn.Dropout(dropout),
-                e_out,
-            )
-        else:
-            self.cand_energy_head = nn.Linear(self.d_model, 1)
+        self.cand_energy_head = nn.Linear(self.d_model, 1)
         if self.openness_gated_direct_bilinear:
             # Zero-at-overhang-0 direct PFR & flank-length energy residual for open grooves
             self.pfr_energy_head: nn.Linear | None = nn.Linear(2 * self.d_model + 2, 1, bias=False)
@@ -1109,14 +1042,8 @@ class _SlidingRegisterBindingHead(nn.Module):
         # while staying near-identity across the entire physical range ([-3.5, +3.5]).
         kappa_n_raw = 8.0 * torch.tanh(raw[:, 0] / 8.0)
         kappa_c_raw = 8.0 * torch.tanh(raw[:, 1] / 8.0)
-        if self.exact_equilibrium_partition:
-            # Exact-zero-floor open-groove wall: open ends (kappa_raw < 0) have exact 0.0 wall
-            # penalty AND exact 0.0 wall-closing gradient from non-binding long peptides!
-            kappa_n = F.relu(kappa_n_raw)
-            kappa_c = F.relu(kappa_c_raw)
-        else:
-            kappa_n = F.softplus(kappa_n_raw)
-            kappa_c = F.softplus(kappa_c_raw)
+        kappa_n = F.softplus(kappa_n_raw)
+        kappa_c = F.softplus(kappa_c_raw)
         w0 = 6.0 + 4.0 * torch.sigmoid(raw[:, 2])  # centered at 8.0 (9 residues)
         gamma_short = F.softplus(6.0 * torch.tanh(raw[:, 3] / 6.0))
         gamma_long = F.softplus(6.0 * torch.tanh(raw[:, 4] / 6.0))
@@ -1155,11 +1082,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         g_u = self.groove_geometry(g_ctx_u, g_grid)
         g_n_rim_u = self.groove_n_rim(g_ctx_u) if self.groove_n_rim is not None else None
         g_c_rim_u = self.groove_c_rim(g_ctx_u) if self.groove_c_rim is not None else None
-        if (
-            self.boltzmann_em_energy
-            or self.boltzmann_detached_geom
-            or self.exact_equilibrium_partition
-        ):
+        if self.boltzmann_em_energy:
             # Uncapped openness: ~0.03 for closed Class I (+3.5) vs ~0.95 for open Class II (-3.0)
             open_n_u = torch.sigmoid(-g_u["kappa_n_raw"])
             open_c_u = torch.sigmoid(-g_u["kappa_c_raw"])
@@ -1195,16 +1118,6 @@ class _SlidingRegisterBindingHead(nn.Module):
                 p_bank + self.dual_term_enc(pep_lens_t, max_p, open_pair, p_valid=p_val_m)
             ) * p_val_m
             all_unpadded_p = all(len(p) == max_p for p in peptides)
-            if self.pep_closed_early_sa is not None:
-                # Extra closed-groove-only RoPE self-attention over terminus-tagged tokens:
-                # exact 0.0 gate on open-groove Class II (open_pair >= 0.85), full 1.0 on Class I!
-                closed_gate_p = (
-                    (1.0 - ((open_pair - 0.15) / 0.70).clamp(0.0, 1.0)).to(dtype=dt).view(-1, 1, 1)
-                )
-                p_bank_early = self.pep_closed_early_sa(
-                    p_bank, p_pad_m, all_unpadded=all_unpadded_p
-                )
-                p_bank = (p_bank + closed_gate_p * (p_bank_early - p_bank)) * p_val_m
             z_pep_g = (p_bank * p_val_m).sum(dim=1) / pep_lens_t.to(dtype=dt).clamp_min(
                 1.0
             ).unsqueeze(-1)
@@ -1788,7 +1701,7 @@ class _SlidingRegisterBindingHead(nn.Module):
         z_core = self.core_ordered_proj(
             self.core_slot_bottleneck(core_out).reshape(n_c, m_slots * self.d_slot)
         )
-        detach_g = bool(self.boltzmann_em_energy or self.boltzmann_detached_geom)
+        detach_g = bool(self.boltzmann_em_energy)
         geom_w0 = w0.detach() if detach_g else w0
         geom_e = e_geom.detach() if detach_g else e_geom
         geom_feats = (
@@ -1843,50 +1756,21 @@ class _SlidingRegisterBindingHead(nn.Module):
             )
             e_pfr = self.pfr_energy_head(pfr_in).squeeze(-1).float()
             e_pocket_c = e_pocket_c + has_oh * e_pfr
-        if self.exact_equilibrium_partition:
-            # Exact equilibrium statistical-mechanics partition function in log10(nM) units:
-            #   g_r = E_chem(r) + DeltaG_steric(r),  DeltaG_steric in [0, 5.0] log10 nM
-            #   w_r = softmax(-ln(10) * g_r),  F_eq = -(1/ln(10)) * logsumexp(-ln(10) * g_r)
-            # Zero class split, zero learnable temperature cheating, zero wall runaway,
-            # and exact responsibility-weighted gradients (dF_eq / dg_r = w_r)!
-            steric_raw = (
-                kn * oh_n
-                + kc * oh_c
-                + g_short * F.relu(-dw_c).pow(2)
-                + g_long * F.relu(dw_c).pow(2)
+        e_cand = e_pocket_c - 0.25 * e_geom
+        beta_c = beta_p.float().index_select(0, c_pair_t)
+        neg_scaled_c = -beta_c * e_cand
+        lse_neg, reg_w = _segment_logsumexp_and_softmax(neg_scaled_c, c_pair_t, n_pairs)
+        if self.boltzmann_em_energy:
+            # Exact EM expected pocket energy: identical first-order EM weight w_r on pocket
+            # chemistry (cand_energy_head & direct_bilinear), zero gradient leak into overhang
+            # steric penalties or beta_p, and zero -(1/beta)*H(w) multi-register decoy bias!
+            boltzmann_fe = (
+                torch.zeros((n_pairs,), device=dev, dtype=torch.float32)
+                .index_add_(0, c_pair_t, reg_w.detach() * e_pocket_c)
+                .to(dtype=dt)
             )
-            delta_g_steric = 5.0 * torch.tanh(steric_raw / 5.0)
-            e_cand = e_pocket_c + delta_g_steric
-            beta_phys = math.log(10.0)
-            neg_scaled_c = -beta_phys * e_cand
-            lse_neg, reg_w = _segment_logsumexp_and_softmax(neg_scaled_c, c_pair_t, n_pairs)
-            boltzmann_fe = (-lse_neg / beta_phys).to(dtype=dt)
         else:
-            e_cand = e_pocket_c - 0.25 * e_geom
-            beta_c = beta_p.float().index_select(0, c_pair_t)
-            neg_scaled_c = -beta_c * e_cand
-            lse_neg, reg_w = _segment_logsumexp_and_softmax(neg_scaled_c, c_pair_t, n_pairs)
-            if self.boltzmann_detached_geom:
-                # Exact thermodynamic free energy with detached geometry & inverse temperature:
-                # preserves true min_r thermodynamic free energy + Class I bulge steric cost AND
-                # exact 0.0 gradient leak into kappa/gamma/beta_p!
-                e_cand_fe = e_pocket_c - 0.25 * e_geom.detach()
-                beta_det_c = beta_c.detach().clamp_min(1e-3)
-                lse_fe, _ = _segment_logsumexp_and_softmax(
-                    -beta_det_c * e_cand_fe, c_pair_t, n_pairs
-                )
-                boltzmann_fe = (-lse_fe / beta_p.float().detach().clamp_min(1e-3)).to(dtype=dt)
-            elif self.boltzmann_em_energy:
-                # Exact EM expected pocket energy: identical first-order EM weight w_r on pocket
-                # chemistry (cand_energy_head & direct_bilinear), zero gradient leak into overhang
-                # steric penalties or beta_p, and zero -(1/beta)*H(w) multi-register decoy bias!
-                boltzmann_fe = (
-                    torch.zeros((n_pairs,), device=dev, dtype=torch.float32)
-                    .index_add_(0, c_pair_t, reg_w.detach() * e_pocket_c)
-                    .to(dtype=dt)
-                )
-            else:
-                boltzmann_fe = (-lse_neg / beta_p.float().clamp_min(1e-3)).to(dtype=dt)
+            boltzmann_fe = (-lse_neg / beta_p.float().clamp_min(1e-3)).to(dtype=dt)
         cand_log_probs = neg_scaled_c - lse_neg.index_select(0, c_pair_t)
         reg_entropy = torch.zeros((n_pairs,), device=dev, dtype=torch.float32).index_add_(
             0, c_pair_t, -(reg_w * cand_log_probs)
@@ -2037,182 +1921,6 @@ class _SlidingRegisterBindingHead(nn.Module):
             out_dict["expected_core_rel_slots"] = exp_slots.to(dtype=dt)
             out_dict["expected_core_rel_cont"] = exp_cont.to(dtype=dt)
         return out_dict
-
-
-class GrooveSurfaceTransformer(nn.Module):
-    """Unified contextual 100-slot IMGT ``groove_surface`` MHC encoder (#223 streamlined V9).
-
-    Replaces separate 4-layer raw full-length ``groove1``/``groove2`` encoding + ``groove_cross_sa``
-    + duplicate ``Q5RimEncoder`` residue embeddings with ONE single alignment and ONE 2-layer
-    Pre-LN Transformer over all 100 pan-class ``groove_surface`` slots (``87`` ``binding_groove``
-    + ``13`` ``tcr_kir_rim``). Preserves full cross-chain ``alpha1 <-> alpha2/beta1`` contextual
-    allosteric attention at fixed length ``100`` while partitioning cleanly into:
-      - ``g_bind [U, 87, d]`` (+ separate HALF1/HALF2 norms) -> Stage 1 Binding
-      - ``g_rim [U, 13, d]`` + ``rim_pad [U, 13]`` -> Stage 5 TCR/KIR Recognition
-      - ``z_g1 [U, d]``, ``z_g2 [U, d]`` -> compact chain summaries for groove geometry & loading
-    """
-
-    def __init__(
-        self,
-        d_model: int,
-        binding_slots: tuple[tuple[str, str], ...],
-        rim_slots: tuple[tuple[str, str], ...],
-        *,
-        n_layers: int = 2,
-        n_heads: int = 8,
-        d_ff: int = 512,
-        dropout: float = 0.1,
-        use_topology_embedding: bool = True,
-    ) -> None:
-        super().__init__()
-        bind_norm, bind_idxs, _ = resolve_pan_grid_slots(binding_slots)
-        rim_norm, rim_idxs, _ = resolve_pan_grid_slots(rim_slots)
-        self.d_model = int(d_model)
-        self.binding_slots: tuple[tuple[str, str], ...] = bind_norm
-        self.rim_slots: tuple[tuple[str, str], ...] = rim_norm
-        self.surface_slots: tuple[tuple[str, str], ...] = (*bind_norm, *rim_norm)
-        self.surface_indices: tuple[int, ...] = (*bind_idxs, *rim_idxs)
-        self.n_bind: int = len(bind_norm)
-        self.n_rim: int = len(rim_norm)
-        self.n_surface: int = len(self.surface_slots)
-        h1_bind = sum(1 for h, _ in bind_norm if h == "HALF1")
-        assert all(h == "HALF1" for h, _ in bind_norm[:h1_bind])
-        assert all(h == "HALF2" for h, _ in bind_norm[h1_bind:])
-        self.bind_half1_count: int = h1_bind
-
-        chain_ids = torch.tensor(
-            [0 if h == "HALF1" else 1 for h, _ in self.surface_slots], dtype=torch.long
-        )
-        role_ids = torch.tensor([0] * self.n_bind + [1] * self.n_rim, dtype=torch.long)
-        self.register_buffer("slot_chain_ids", chain_ids, persistent=False)
-        self.register_buffer("slot_role_ids", role_ids, persistent=False)
-
-        self.aa_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, self.d_model)
-        nn.init.normal_(self.aa_emb.weight, std=1.0 / math.sqrt(float(self.d_model)))
-        self.aa_proj = nn.Linear(self.d_model, self.d_model, bias=False)
-        self.slot_emb = nn.Embedding(self.n_surface, self.d_model)
-        nn.init.normal_(self.slot_emb.weight, std=0.2)
-        self.chain_emb = nn.Embedding(2, self.d_model)
-        nn.init.normal_(self.chain_emb.weight, std=0.15)
-        self.role_emb = nn.Embedding(2, self.d_model)
-        nn.init.normal_(self.role_emb.weight, std=0.1)
-        self.ins_proj = nn.Linear(1, self.d_model, bias=False)
-        nn.init.zeros_(self.ins_proj.weight)
-        if use_topology_embedding:
-            self.topo_emb: nn.Embedding | None = nn.Embedding(2, self.d_model)
-            nn.init.normal_(self.topo_emb.weight, std=0.1)
-        else:
-            self.topo_emb = None
-
-        self.in_norm = nn.LayerNorm(self.d_model)
-        self.layers = nn.ModuleList(
-            [
-                nn.TransformerEncoderLayer(
-                    d_model=self.d_model,
-                    nhead=int(n_heads),
-                    dim_feedforward=int(d_ff),
-                    dropout=float(dropout),
-                    activation="gelu",
-                    batch_first=True,
-                    norm_first=True,
-                )
-                for _ in range(max(1, int(n_layers)))
-            ]
-        )
-        self.out_norm = nn.LayerNorm(self.d_model)
-        self.bind_h1_norm = nn.LayerNorm(self.d_model)
-        self.bind_h2_norm = nn.LayerNorm(self.d_model)
-
-    def forward_collated(
-        self,
-        aa_t: torch.Tensor,
-        ins_t_raw: torch.Tensor,
-        topo_ids: torch.Tensor | None,
-        *,
-        dtype: torch.dtype,
-        top_drop_p: float = 0.0,
-    ) -> dict[str, torch.Tensor]:
-        """Pure-tensor entry point for pre-aligned IMGT surface slots (zero CPU alignment!)."""
-        device = aa_t.device
-        ins_t = ins_t_raw.to(device=device, dtype=dtype).unsqueeze(-1)
-        chain_buf = self.slot_chain_ids
-        role_buf = self.slot_role_ids
-        assert isinstance(chain_buf, torch.Tensor) and isinstance(role_buf, torch.Tensor)
-        x = (
-            self.aa_proj(self.aa_emb(aa_t).to(dtype=dtype))
-            + self.slot_emb.weight.to(device=device, dtype=dtype).unsqueeze(0)
-            + self.chain_emb(chain_buf.to(device=device)).to(dtype=dtype).unsqueeze(0)
-            + self.role_emb(role_buf.to(device=device)).to(dtype=dtype).unsqueeze(0)
-            + self.ins_proj(ins_t)
-        )
-        if self.topo_emb is not None and topo_ids is not None:
-            valid_m = topo_ids >= 0
-            if top_drop_p > 0.0:
-                keep_m = torch.rand((topo_ids.size(0),), device=device) >= float(top_drop_p)
-                valid_m = valid_m & keep_m
-            safe_ids = topo_ids.clamp_min(0)
-            top_v = self.topo_emb(safe_ids).to(dtype=dtype) * valid_m.to(dtype=dtype).unsqueeze(-1)
-            x = x + top_v.unsqueeze(1)
-
-        h = self.in_norm(x)
-        for layer in self.layers:
-            h = layer(h)
-        h = self.out_norm(h)
-
-        nb = self.n_bind
-        h1_n = self.bind_half1_count
-        g_bind_raw = h[:, :nb]
-        g_bind = torch.cat(
-            [self.bind_h1_norm(g_bind_raw[:, :h1_n]), self.bind_h2_norm(g_bind_raw[:, h1_n:])],
-            dim=1,
-        )
-        g_bind_aa = aa_t[:, :nb]
-        g_rim = h[:, nb:]
-        rim_pad = aa_t[:, nb:] == 20
-
-        m1 = (g_bind_aa[:, :h1_n] != 20).to(dtype=dtype).unsqueeze(-1)
-        m2 = (g_bind_aa[:, h1_n:] != 20).to(dtype=dtype).unsqueeze(-1)
-        z_g1 = (g_bind[:, :h1_n] * m1).sum(dim=1) / m1.sum(dim=1).clamp_min(1.0)
-        z_g2 = (g_bind[:, h1_n:] * m2).sum(dim=1) / m2.sum(dim=1).clamp_min(1.0)
-        return {
-            "g_bind": g_bind,
-            "g_bind_aa_ids": g_bind_aa,
-            "g_rim": g_rim,
-            "rim_pad": rim_pad,
-            "z_g1": z_g1,
-            "z_g2": z_g2,
-        }
-
-    def forward(
-        self,
-        unique_alleles: Sequence[tuple[str, str, bool | None]],
-        *,
-        device: torch.device,
-        dtype: torch.dtype,
-        top_drop_p: float = 0.0,
-    ) -> dict[str, torch.Tensor]:
-        """Encode ``unique_alleles`` once into causally partitioned binding & rim states."""
-        n_al = len(unique_alleles)
-        n_s = self.n_surface
-        aa_arr = np.empty((n_al, n_s), dtype=np.int64)
-        ins_arr = np.empty((n_al, n_s), dtype=np.float32)
-        topo_arr = np.full((n_al,), -1, dtype=np.int64)
-        for al_i, (g1, g2, same_chain) in enumerate(unique_alleles):
-            aa_i, _h1c, _h1q, _h2c, _h2q, ins_i = _align_groove_indices_arrays(
-                g1, g2, self.surface_indices
-            )
-            aa_arr[al_i] = aa_i
-            ins_arr[al_i] = ins_i
-            if same_chain is not None:
-                topo_arr[al_i] = 1 if same_chain else 0
-        aa_t = torch.from_numpy(aa_arr).to(device=device)
-        ins_t = torch.from_numpy(ins_arr).to(device=device)
-        topo_t = (
-            torch.from_numpy(topo_arr).to(device=device)
-            if (self.topo_emb is not None and bool((topo_arr >= 0).any()))
-            else None
-        )
-        return self.forward_collated(aa_t, ins_t, topo_t, dtype=dtype, top_drop_p=top_drop_p)
 
 
 def _extract_reg_info_cpu(q0_out: Mapping[str, Any] | None) -> dict[str, Any] | None:

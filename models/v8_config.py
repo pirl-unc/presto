@@ -6,7 +6,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 import math
 from typing import Any
-import warnings
 
 import numpy as np
 import torch
@@ -97,14 +96,10 @@ VALID_REGISTER_FREE_ENERGY_MODES: tuple[str, ...] = (
     "none",
     "occupancy_weighted_pocket_energy",
     "full_register_free_energy",
-    "frozen_steric_free_energy",
-    "exact_equilibrium_partition",
 )
 VALID_BAG_AGG_MODES: tuple[str, ...] = (
     "logmeanexp",
     "logsumexp",
-    "locus_weighted_logsumexp",
-    "bag_langmuir_logsumexp",
     "bag_locus_logsumexp",
     "noisy_or",
 )
@@ -115,12 +110,6 @@ VALID_PRESENTATION_BINDING_MODES: tuple[str, ...] = (
 VALID_SEQUENCE_POS_ENCODINGS: tuple[str, ...] = (
     "sinusoidal",
     "rope",
-    "rope_closed_early_term",
-)
-VALID_DISCRETE_TERMINUS_MODES: tuple[str, ...] = (
-    "none",
-    "class1",
-    "class1_and_ms",
 )
 VALID_MS_ENCODER_MODES: tuple[str, ...] = (
     "default",
@@ -153,12 +142,7 @@ def _aggregate_allele_bag_logits(
         exact float32 ``logit(1 - exp(-sum_a softplus(s_a)))``, responsibility
         ``w_a = softplus(s_a) / sum_b softplus(s_b)``.
     """
-    if mode in (
-        "logsumexp",
-        "locus_weighted_logsumexp",
-        "bag_langmuir_logsumexp",
-        "bag_locus_logsumexp",
-    ):
+    if mode in ("logsumexp", "bag_locus_logsumexp"):
         lse, w = _segment_logsumexp_and_softmax(scores, seg_ids, n_segs)
         return lse, w
     if mode == "noisy_or":
@@ -408,12 +392,9 @@ class PrestoV8Config:
     coupled_boltzmann_kd: bool = False
     boltzmann_kd_residual_bound: float = 0.0
     boltzmann_em_energy: bool = False
-    boltzmann_detached_geom: bool = False
     direct_bilinear_rank: int = 16
     openness_gated_direct_bilinear: bool = False
     topology_gated_stab_offset: bool = False
-    use_lean_aligned_encoder: bool = False
-    use_streamlined_groove_surface: bool = False
     thermodynamic_half_life_anchor: bool = False
     half_life_kinetic_residual_bound: float = 1.5
     thermodynamic_thermal_anchor: bool = False
@@ -435,14 +416,11 @@ class PrestoV8Config:
     pres_kd_nonbinder_cap: float = 0.0  # deprecated legacy log10 alias
     separate_nk_head: bool = False
     sequence_pos_encoding: str = "sinusoidal"
-    discrete_terminus_mode: str = "none"
     ms_encoder_mode: str = "default"
     groove_3d_contact_bias: bool = False
-    groove_cross_layers: int = 1
     use_qk_norm: bool = False
     use_rmsnorm: bool = False
     tcr_pep_surface_mode: str = "default"
-    core_relative_pfr_pos: bool = False
     pfr_pos_mode: str = "default"
     register_preserving_presentation: bool = False
     core_relative_recognition: bool = False
@@ -493,18 +471,11 @@ class PrestoV8Config:
                 f"Unknown sequence_pos_encoding={self.sequence_pos_encoding!r}; "
                 f"expected one of {VALID_SEQUENCE_POS_ENCODINGS}"
             )
-        if self.discrete_terminus_mode not in VALID_DISCRETE_TERMINUS_MODES:
-            raise ValueError(
-                f"Unknown discrete_terminus_mode={self.discrete_terminus_mode!r}; "
-                f"expected one of {VALID_DISCRETE_TERMINUS_MODES}"
-            )
         if self.ms_encoder_mode not in VALID_MS_ENCODER_MODES:
             raise ValueError(
                 f"Unknown ms_encoder_mode={self.ms_encoder_mode!r}; "
                 f"expected one of {VALID_MS_ENCODER_MODES}"
             )
-        if int(self.groove_cross_layers) < 1:
-            raise ValueError(f"groove_cross_layers must be >= 1, got {self.groove_cross_layers}")
         if self.tcr_pep_surface_mode not in VALID_TCR_PEP_SURFACE_MODES:
             raise ValueError(
                 f"Unknown tcr_pep_surface_mode={self.tcr_pep_surface_mode!r}; "
@@ -548,52 +519,14 @@ class PrestoV8Config:
             object.__setattr__(
                 self, "boltzmann_em_energy", rfe_mode == "occupancy_weighted_pocket_energy"
             )
-            object.__setattr__(
-                self, "boltzmann_detached_geom", rfe_mode == "frozen_steric_free_energy"
-            )
         else:
-            if self.boltzmann_detached_geom:
-                derived_rfe = "frozen_steric_free_energy"
-            elif self.boltzmann_em_energy:
+            if self.boltzmann_em_energy:
                 derived_rfe = "occupancy_weighted_pocket_energy"
             elif self.coupled_boltzmann_kd:
                 derived_rfe = "full_register_free_energy"
             else:
                 derived_rfe = "none"
             object.__setattr__(self, "register_free_energy_mode", derived_rfe)
-        if self.register_free_energy_mode == "frozen_steric_free_energy":
-            warnings.warn(
-                "register_free_energy_mode='frozen_steric_free_energy' "
-                "(boltzmann_detached_geom=True) is retired due to steric-wall runaway (#223); "
-                "use register_free_energy_mode='occupancy_weighted_pocket_energy' instead.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-        if self.use_lean_aligned_encoder:
-            warnings.warn(
-                "use_lean_aligned_encoder=True is retired per P4 forensics (#223) due to "
-                "IC50 II, zero-shot avian, and Half-Life (I) regressions.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-        if self.use_streamlined_groove_surface and (
-            self.q0_arch not in VALID_Q0_ARCHS
-            or self.groove_grid_mode not in VALID_V8_IMGT_GRID_MODES
-        ):
-            raise ValueError(
-                "use_streamlined_groove_surface=True requires a sliding softpocket q0_arch and "
-                f"an IMGT groove_grid_mode in {VALID_V8_IMGT_GRID_MODES}; "
-                f"got q0_arch={self.q0_arch!r}, groove_grid_mode={self.groove_grid_mode!r}"
-            )
-        if self.use_lean_aligned_encoder and (
-            self.q0_arch != "sliding_softpocket"
-            or self.groove_grid_mode not in VALID_V8_IMGT_GRID_MODES
-        ):
-            raise ValueError(
-                "use_lean_aligned_encoder=True requires q0_arch='sliding_softpocket' and "
-                f"an IMGT groove_grid_mode in {VALID_V8_IMGT_GRID_MODES}; "
-                f"got q0_arch={self.q0_arch!r}, groove_grid_mode={self.groove_grid_mode!r}"
-            )
 
     @property
     def binding_groove_tier(self) -> str:

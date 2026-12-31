@@ -333,7 +333,6 @@ def test_wave3_ema_compile_checkpoint_resume_roundtrip(tmp_path: Path) -> None:
     m1 = PrestoV8(cfg)
     compiled_names = compile_v8_submodules(m1, mode="default", dynamic=True)
     assert "encoder" in compiled_names
-    assert "groove_surface_encoder" not in compiled_names  # string-taking module stays eager
     assert any(c.startswith("q0_sliding_head") for c in compiled_names)
     ind_cfg = getattr(getattr(torch, "_inductor", None), "config", None)
     triton_cfg = getattr(ind_cfg, "triton", None)

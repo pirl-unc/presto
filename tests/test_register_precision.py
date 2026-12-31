@@ -99,7 +99,9 @@ def test_nonfinite_unscaled_step_cannot_change_parameters_or_adam_state(monkeypa
             loss = (scalar - scalar.detach()).sqrt()
         return loss, {"loss_total": float(loss.detach())}
 
-    monkeypatch.setattr(train_v8, "_compute_v8_chunk", fake_chunk)
+    from presto.training import v8_step
+
+    monkeypatch.setattr(v8_step, "_compute_v8_chunk", fake_chunk)
     with pytest.raises(FloatingPointError, match="before optimizer update"):
         train_v8.train_step_v8(model, optimizer, _make_sample_rows())
     assert not optimizer.state

@@ -53,7 +53,6 @@ from .binding_interfaces import (
     DualTerminusEncoder as DualTerminusEncoder,
     GlobalSummaryAdaLN as GlobalSummaryAdaLN,
     Groove3DRBFBias as Groove3DRBFBias,
-    GrooveCrossChainBlock as GrooveCrossChainBlock,
     PFRGrooveRimAttention as PFRGrooveRimAttention,
     RoPESelfAttentionBlock as RoPESelfAttentionBlock,
     build_imgt_groove_3d_tensors as build_imgt_groove_3d_tensors,
@@ -95,7 +94,6 @@ from .binding_interfaces import (
     spans_for_length as spans_for_length,
 )
 from .v8_binding import (
-    GrooveSurfaceTransformer as GrooveSurfaceTransformer,
     _DirectPocketBilinearModule as _DirectPocketBilinearModule,
     _PreLNCrossAttnBlock as _PreLNCrossAttnBlock,
     _SlidingRegisterBindingHead as _SlidingRegisterBindingHead,
@@ -127,7 +125,6 @@ from .v8_config import (
     DEFAULT_CELL_TYPES as DEFAULT_CELL_TYPES,
     STABILITY_HALF_LIFE_HEADS as STABILITY_HALF_LIFE_HEADS,
     VALID_BAG_AGG_MODES as VALID_BAG_AGG_MODES,
-    VALID_DISCRETE_TERMINUS_MODES as VALID_DISCRETE_TERMINUS_MODES,
     VALID_GROOVE_GRID_MODES as VALID_GROOVE_GRID_MODES,
     VALID_INTERACTION_MODES as VALID_INTERACTION_MODES,
     VALID_MS_ENCODER_MODES as VALID_MS_ENCODER_MODES,
@@ -158,7 +155,6 @@ from .v8_context import (
     InteractionNode as InteractionNode,
     OutputTypeEmbedder as OutputTypeEmbedder,
     PhysiologicalContextEncoder as PhysiologicalContextEncoder,
-    ProteinPoolCNN as ProteinPoolCNN,
     Q5RimEncoder as Q5RimEncoder,
     TeacherAssayHeads as TeacherAssayHeads,
     ZeroAtWTContextModulator as ZeroAtWTContextModulator,
@@ -196,48 +192,24 @@ class PrestoV8(nn.Module):
         d = int(self.config.d_model)
         imode = str(self.config.interaction_mode)
 
-        seq_pe_mode = str(self.config.sequence_pos_encoding)
         enc_pos_encoding = (
-            "rope" if seq_pe_mode in ("rope", "rope_closed_early_term") else "sinusoidal"
+            "rope" if str(self.config.sequence_pos_encoding) == "rope" else "sinusoidal"
         )
 
-        if self.config.use_streamlined_groove_surface or self.config.use_lean_aligned_encoder:
-            # Compact 2-layer Transformer strictly for short peptides & TCR chains, plus O(L)
-            # ProteinPoolCNN for long auxiliary proteins (APM genes, cytokines, receptors, stalks).
-            self.encoder = SequenceEncoder(
-                d_model=d,
-                n_layers=min(2, self.config.n_layers),
-                n_heads=self.config.n_heads,
-                d_ff=max(2 * d, self.config.d_ff // 2),
-                dropout=self.config.dropout,
-                max_len=self.config.max_length,
-                vocab_size=21,
-                conformer_kernel_size=int(self.config.conformer_kernel_size),
-                pos_encoding=enc_pos_encoding,
-                use_qk_norm=bool(self.config.use_qk_norm),
-                use_rmsnorm=bool(self.config.use_rmsnorm),
-            )
-            self.aux_protein_encoder: ProteinPoolCNN | None = ProteinPoolCNN(
-                d_model=d, dropout=self.config.dropout, vocab_size=21
-            )
-        else:
-            # Shared SequenceEncoder across macromolecules (peptides, MHC, TCR, NK, APM genes)
-            self.encoder = SequenceEncoder(
-                d_model=d,
-                n_layers=self.config.n_layers,
-                n_heads=self.config.n_heads,
-                d_ff=self.config.d_ff,
-                dropout=self.config.dropout,
-                max_len=self.config.max_length,
-                vocab_size=21,
-                conformer_kernel_size=int(self.config.conformer_kernel_size),
-                pos_encoding=enc_pos_encoding,
-                use_qk_norm=bool(self.config.use_qk_norm),
-                use_rmsnorm=bool(self.config.use_rmsnorm),
-            )
-            self.aux_protein_encoder = None
-
-        self.groove_surface_encoder: GrooveSurfaceTransformer | None = None
+        # Shared SequenceEncoder across macromolecules (peptides, MHC, TCR, NK, APM genes)
+        self.encoder = SequenceEncoder(
+            d_model=d,
+            n_layers=self.config.n_layers,
+            n_heads=self.config.n_heads,
+            d_ff=self.config.d_ff,
+            dropout=self.config.dropout,
+            max_len=self.config.max_length,
+            vocab_size=21,
+            conformer_kernel_size=int(self.config.conformer_kernel_size),
+            pos_encoding=enc_pos_encoding,
+            use_qk_norm=bool(self.config.use_qk_norm),
+            use_rmsnorm=bool(self.config.use_rmsnorm),
+        )
 
         # Stage 1: MHC Ectodomain & Q0 Binding Architecture
         self.q0_arch = str(self.config.q0_arch)
@@ -264,7 +236,6 @@ class PrestoV8(nn.Module):
 
         self.groove_cross_sa: nn.MultiheadAttention | None = None
         self.groove_cross_norm: nn.LayerNorm | None = None
-        self.groove_cross_blocks: nn.ModuleList | None = None
         self.q0_grid_slot_emb: nn.Embedding | None = None
         self.q0_g1_norm: nn.LayerNorm | None = None
         self.q0_g2_norm: nn.LayerNorm | None = None
@@ -285,54 +256,22 @@ class PrestoV8(nn.Module):
             self._imgt_grid_half1_count = h1_n
             self._n_grid_per_chain = max(1, h1_n)
             self._n_grid_total = len(sel_slots)
-            if self.config.use_streamlined_groove_surface:
-                rim_slots_s = self.config.q5_rim_slots or tcr_kir_rim_grid_specs()[0]
-                if not self.config.q5_rim_slots:
-                    self.config = replace(self.config, q5_rim_slots=rim_slots_s)
-                self.groove_surface_encoder = GrooveSurfaceTransformer(
-                    d,
-                    sel_slots,
-                    rim_slots_s,
-                    n_layers=min(2, self.config.n_layers),
-                    n_heads=self.config.n_heads,
-                    d_ff=max(2 * d, self.config.d_ff // 2),
-                    dropout=self.config.dropout,
-                    use_topology_embedding=bool(self.config.use_topology_embedding),
-                )
-            else:
-                self.q0_imgt_aa_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, d)
-                nn.init.normal_(self.q0_imgt_aa_emb.weight, std=1.0 / math.sqrt(float(d)))
-                self.q0_imgt_ins_proj = nn.Linear(1, d, bias=False)
-                nn.init.zeros_(self.q0_imgt_ins_proj.weight)
+            self.q0_imgt_aa_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, d)
+            nn.init.normal_(self.q0_imgt_aa_emb.weight, std=1.0 / math.sqrt(float(d)))
+            self.q0_imgt_ins_proj = nn.Linear(1, d, bias=False)
+            nn.init.zeros_(self.q0_imgt_ins_proj.weight)
         else:
             self._n_grid_per_chain = max(16, int(self.config.groove_grid_per_chain))
             self._n_grid_total = 2 * self._n_grid_per_chain
-        if self.groove_surface_encoder is None:
-            if self.config.use_groove_cross_chain_sa:
-                n_gc_layers = max(1, int(self.config.groove_cross_layers))
-                if n_gc_layers > 1:
-                    self.groove_cross_blocks = nn.ModuleList(
-                        [
-                            GrooveCrossChainBlock(
-                                d,
-                                self.config.n_heads,
-                                self.config.d_ff,
-                                dropout=self.config.dropout,
-                                use_3d_pair_bias=bool(self.config.groove_3d_contact_bias),
-                                use_rmsnorm=True,
-                            )
-                            for _ in range(n_gc_layers)
-                        ]
-                    )
-                else:
-                    self.groove_cross_sa = nn.MultiheadAttention(
-                        d, self.config.n_heads, dropout=self.config.dropout, batch_first=True
-                    )
-                    self.groove_cross_norm = nn.LayerNorm(d)
-            self.q0_grid_slot_emb = nn.Embedding(self._n_grid_total, d)
-            nn.init.normal_(self.q0_grid_slot_emb.weight, std=0.2)
-            self.q0_g1_norm = nn.LayerNorm(d)
-            self.q0_g2_norm = nn.LayerNorm(d)
+        if self.config.use_groove_cross_chain_sa:
+            self.groove_cross_sa = nn.MultiheadAttention(
+                d, self.config.n_heads, dropout=self.config.dropout, batch_first=True
+            )
+            self.groove_cross_norm = nn.LayerNorm(d)
+        self.q0_grid_slot_emb = nn.Embedding(self._n_grid_total, d)
+        nn.init.normal_(self.q0_grid_slot_emb.weight, std=0.2)
+        self.q0_g1_norm = nn.LayerNorm(d)
+        self.q0_g2_norm = nn.LayerNorm(d)
         self.q0_raw_aa_proj = nn.Linear(d, d, bias=False)
         self.q0_sliding_head = _SlidingRegisterBindingHead(
             d,
@@ -350,20 +289,13 @@ class PrestoV8(nn.Module):
             direct_pocket_bilinear=bool(self.config.direct_pocket_bilinear),
             register_free_energy_mode=str(self.config.register_free_energy_mode),
             boltzmann_em_energy=bool(self.config.boltzmann_em_energy),
-            boltzmann_detached_geom=bool(self.config.boltzmann_detached_geom),
             direct_bilinear_rank=int(self.config.direct_bilinear_rank),
             openness_gated_direct_bilinear=bool(self.config.openness_gated_direct_bilinear),
             use_frontier_rep_fixes=self.q0_arch == "sliding_softpocket_fixed",
             suppress_open_groove_terminus=bool(enc_pos_encoding == "rope"),
-            closed_early_terminus=bool(seq_pe_mode == "rope_closed_early_term"),
-            discrete_closed_slots=bool(
-                seq_pe_mode == "rope_closed_early_term"
-                or self.config.discrete_terminus_mode in ("class1", "class1_and_ms")
-            ),
             groove_3d_contact_bias=bool(self.config.groove_3d_contact_bias),
             use_qk_norm=bool(self.config.use_qk_norm),
             use_rmsnorm=bool(self.config.use_rmsnorm),
-            core_relative_pfr_pos=bool(self.config.core_relative_pfr_pos),
             pfr_pos_mode=str(self.config.pfr_pos_mode),
             register_preserving_presentation=bool(self.config.register_preserving_presentation),
             core_relative_recognition=bool(self.config.core_relative_recognition),
@@ -408,27 +340,6 @@ class PrestoV8(nn.Module):
             nn.GELU(),
             nn.Linear(d, d),
         )
-        if self.config.discrete_terminus_mode == "class1_and_ms":
-            # Discrete P1/P2/P3 (N-term) & PΩ-2..PΩ (C-term) slots for TAP/ERAP boundaries
-            self.proc_n_disc_aa_emb: nn.Embedding | None = nn.Embedding(21, 32, padding_idx=20)
-            self.proc_c_disc_aa_emb: nn.Embedding | None = nn.Embedding(21, 32, padding_idx=20)
-            _pn_out = nn.Linear(d, d)
-            _pc_out = nn.Linear(d, d)
-            nn.init.normal_(_pn_out.weight, std=0.05)
-            nn.init.zeros_(_pn_out.bias)
-            nn.init.normal_(_pc_out.weight, std=0.05)
-            nn.init.zeros_(_pc_out.bias)
-            self.proc_n_disc_proj: nn.Sequential | None = nn.Sequential(
-                nn.LayerNorm(96), nn.Linear(96, d), nn.GELU(), _pn_out
-            )
-            self.proc_c_disc_proj: nn.Sequential | None = nn.Sequential(
-                nn.LayerNorm(96), nn.Linear(96, d), nn.GELU(), _pc_out
-            )
-        else:
-            self.proc_n_disc_aa_emb = None
-            self.proc_c_disc_aa_emb = None
-            self.proc_n_disc_proj = None
-            self.proc_c_disc_proj = None
         # Learnable positive weights combining [c20S_c_term, tap_transport, erap1_trimming]
         # + MHC-free residual into the composite endogenous_processing_score (MHCflurry AP analog)
         self.endog_proc_weights_raw = nn.Parameter(torch.zeros(3))
@@ -549,7 +460,7 @@ class PrestoV8(nn.Module):
         # (zero allele-name sidecars; bag-centered inside logsumexp so monoallelic |A|=1 and
         # single-locus IP bags receive exact 0.0 shift).
         self._last_locus_prior_reg: torch.Tensor | None = None
-        if self.config.bag_agg_mode in ("locus_weighted_logsumexp", "bag_locus_logsumexp"):
+        if self.config.bag_agg_mode == "bag_locus_logsumexp":
             _loc_out = nn.Linear(max(32, d // 2), 1)
             nn.init.zeros_(_loc_out.weight)
             nn.init.zeros_(_loc_out.bias)
@@ -565,7 +476,6 @@ class PrestoV8(nn.Module):
         # Stage 4: Strictly MHC-free MS detectability & paradigm-specific intensity physics
         # (ms_obs = pres + ms_det; elution_quantity_{dda,dia,targeted} = alpha_m * pres + ms_int_m)
         ms_enc_mode = str(self.config.ms_encoder_mode)
-        ms_disc_term = bool(self.config.discrete_terminus_mode == "class1_and_ms")
         if ms_enc_mode in ("shared_rope_adapter", "shared_rope_adapter_detach_fly"):
             # Dir B: wider shared pure-RoPE peptide stem -> lightweight terminus-aware MS adapter
             self.ms_backbone: SequenceEncoder | None = None
@@ -575,7 +485,6 @@ class PrestoV8(nn.Module):
                 n_heads=self.config.n_heads,
                 d_ff=max(2 * d, self.config.d_ff // 2),
                 dropout=self.config.dropout,
-                discrete_dual_terminus=ms_disc_term,
                 use_qk_norm=bool(self.config.use_qk_norm),
                 use_rmsnorm=bool(self.config.use_rmsnorm),
             )
@@ -590,7 +499,6 @@ class PrestoV8(nn.Module):
                 vocab_size=21,
                 pos_encoding=enc_pos_encoding,
                 use_dual_terminus=bool(enc_pos_encoding == "rope"),
-                discrete_dual_terminus=ms_disc_term,
                 use_qk_norm=bool(self.config.use_qk_norm),
                 use_rmsnorm=bool(self.config.use_rmsnorm),
             )
@@ -689,7 +597,7 @@ class PrestoV8(nn.Module):
         else:
             self.tcr_core_surf_aa_emb = None
             self.tcr_core_surf_proj = None
-        if self.config.q5_tcr_kir_rim or self.groove_surface_encoder is not None:
+        if self.config.q5_tcr_kir_rim:
             rim_slots = self.config.q5_rim_slots or tcr_kir_rim_grid_specs()[0]
             if not self.config.q5_rim_slots:
                 self.config = replace(self.config, q5_rim_slots=rim_slots)
@@ -698,7 +606,6 @@ class PrestoV8(nn.Module):
                 rim_slots,
                 n_heads=self.config.n_heads,
                 dropout=self.config.dropout,
-                use_surface_states_only=self.groove_surface_encoder is not None,
             )
         else:
             self.q5_rim_encoder = None
@@ -921,11 +828,6 @@ class PrestoV8(nn.Module):
             states_map.add_bucket(b_seqs, states)
             for i, s in enumerate(b_seqs):
                 pooled_map[s] = pooled[i]
-        if self.aux_protein_encoder is not None:
-            for _bkt_w, tok_t, b_seqs in seqs_coll.aux_buckets:
-                pooled_a = self.aux_protein_encoder(tok_t)
-                for i, s in enumerate(b_seqs):
-                    pooled_map[s] = pooled_a[i]
         return pooled_map, states_map
 
     def _encode_ms_peptides_from_states(
@@ -1048,45 +950,6 @@ class PrestoV8(nn.Module):
             peptides, enc_pooled, enc_states=enc_states, detach_stem=detach_stem
         )
 
-    def _apply_proc_disc_termini(
-        self,
-        z_junc_n: torch.Tensor,
-        z_junc_c: torch.Tensor,
-        tok_t: torch.Tensor,
-        w: int,
-        p_lens_t: torch.Tensor,
-        *,
-        dtype: torch.dtype,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Add discrete P1/P2/P3 & PΩ-2/PΩ-1/PΩ residue embeddings onto boundary junctions."""
-        if (
-            self.proc_n_disc_aa_emb is None
-            or self.proc_c_disc_aa_emb is None
-            or self.proc_n_disc_proj is None
-            or self.proc_c_disc_proj is None
-        ):
-            return z_junc_n, z_junc_c
-        m = int(tok_t.size(0))
-        dev = tok_t.device
-        j_idx = get_cached_arange(m, device=dev, dtype=torch.long)
-        max_col = int(tok_t.size(1)) - 1
-        pad_tok = torch.full((m,), 20, dtype=torch.long, device=dev)
-        # N-terminus discrete P1, P2, P3 (pad id=20 when peptide length < 2 or 3)
-        n_ids = []
-        for off in (0, 1, 2):
-            pos_o = torch.full((m,), min(w + off, max_col), dtype=torch.long, device=dev)
-            tok_o = torch.where(p_lens_t > off, tok_t[j_idx, pos_o], pad_tok)
-            n_ids.append(self.proc_n_disc_aa_emb(tok_o).to(dtype=dtype))
-        # C-terminus discrete PΩ, PΩ-1, PΩ-2
-        c_ids = []
-        for off in (0, 1, 2):
-            pos_o = (w + p_lens_t - 1 - off).clamp(0, max_col)
-            tok_o = torch.where(p_lens_t > off, tok_t[j_idx, pos_o], pad_tok)
-            c_ids.append(self.proc_c_disc_aa_emb(tok_o).to(dtype=dtype))
-        z_junc_n = z_junc_n + self.proc_n_disc_proj(torch.cat(n_ids, dim=-1))
-        z_junc_c = z_junc_c + self.proc_c_disc_proj(torch.cat(c_ids, dim=-1))
-        return z_junc_n, z_junc_c
-
     def _encode_processing_junctions_collated(
         self,
         junc: Any,
@@ -1133,9 +996,6 @@ class PrestoV8(nn.Module):
         z_junc_c = self.proc_c_boundary_proj(
             torch.cat([conv[j_idx, c_pos], pep_mean, ct_t, pep_len_norm], dim=-1)
         )
-        z_junc_n, z_junc_c = self._apply_proc_disc_termini(
-            z_junc_n, z_junc_c, tok_t, w, p_lens_t, dtype=dtype
-        )
         _, j_w = _segment_logsumexp_and_softmax(self.junc_attn_q(z_junc).squeeze(-1), j_row_t, n)
         z_proc = torch.zeros((n, self.config.d_model), device=device, dtype=dtype).index_add_(
             0, j_row_t, (j_w.unsqueeze(-1) * z_junc).to(dtype=dtype)
@@ -1168,57 +1028,23 @@ class PrestoV8(nn.Module):
         pooled_map: dict[str, torch.Tensor] = {}
         states_map = _PackedResidues()
 
-        if self.aux_protein_encoder is None:
-            all_in = (*seqs, *(aux_seqs or ())) if aux_seqs else seqs
-            uniq = list(dict.fromkeys(s for s in all_in if s))
-            if not uniq:
-                return pooled_map, states_map
-            by_bkt: dict[int, list[str]] = {}
-            for s in uniq:
-                by_bkt.setdefault(self._seq_length_bucket(len(s)), []).append(s)
-            for bkt_w, bucket in by_bkt.items():
-                arr = np.zeros((len(bucket), bkt_w), dtype=np.int64)
-                for i, s in enumerate(bucket):
-                    raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
-                    arr[i, : raw.size] = _AA_ASCII_LUT[raw]
-                tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
-                pooled, states = self.encoder(tokens)
-                states_map.add_bucket(bucket, states)
-                for i, s in enumerate(bucket):
-                    pooled_map[s] = pooled[i]
+        all_in = (*seqs, *(aux_seqs or ())) if aux_seqs else seqs
+        uniq = list(dict.fromkeys(s for s in all_in if s))
+        if not uniq:
             return pooled_map, states_map
-
-        # Lean aligned encoder: compact 2-layer Transformer for peptides/TCRs, O(L) CNN for aux!
-        uniq_main = list(dict.fromkeys(s for s in seqs if s))
-        if uniq_main:
-            by_bkt_m: dict[int, list[str]] = {}
-            for s in uniq_main:
-                by_bkt_m.setdefault(self._seq_length_bucket(len(s)), []).append(s)
-            for bkt_w, bucket in by_bkt_m.items():
-                arr = np.zeros((len(bucket), bkt_w), dtype=np.int64)
-                for i, s in enumerate(bucket):
-                    raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
-                    arr[i, : raw.size] = _AA_ASCII_LUT[raw]
-                tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
-                pooled, states = self.encoder(tokens)
-                states_map.add_bucket(bucket, states)
-                for i, s in enumerate(bucket):
-                    pooled_map[s] = pooled[i]
-
-        uniq_aux = list(dict.fromkeys(s for s in (aux_seqs or ()) if s and s not in pooled_map))
-        if uniq_aux:
-            by_bkt_a: dict[int, list[str]] = {}
-            for s in uniq_aux:
-                by_bkt_a.setdefault(self._seq_length_bucket(len(s)), []).append(s)
-            for bkt_w, bucket in by_bkt_a.items():
-                arr = np.zeros((len(bucket), bkt_w), dtype=np.int64)
-                for i, s in enumerate(bucket):
-                    raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
-                    arr[i, : raw.size] = _AA_ASCII_LUT[raw]
-                tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
-                pooled_a = self.aux_protein_encoder(tokens)
-                for i, s in enumerate(bucket):
-                    pooled_map[s] = pooled_a[i]
+        by_bkt: dict[int, list[str]] = {}
+        for s in uniq:
+            by_bkt.setdefault(self._seq_length_bucket(len(s)), []).append(s)
+        for bkt_w, bucket in by_bkt.items():
+            arr = np.zeros((len(bucket), bkt_w), dtype=np.int64)
+            for i, s in enumerate(bucket):
+                raw = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
+                arr[i, : raw.size] = _AA_ASCII_LUT[raw]
+            tokens = torch.from_numpy(arr).to(device=dev, non_blocking=True)
+            pooled, states = self.encoder(tokens)
+            states_map.add_bucket(bucket, states)
+            for i, s in enumerate(bucket):
+                pooled_map[s] = pooled[i]
         return pooled_map, states_map
 
     def _encode_ms_peptides(
@@ -1453,7 +1279,6 @@ class PrestoV8(nn.Module):
         enc_states: Mapping[str, torch.Tensor],
         *,
         collated_binding: Any | None = None,
-        precomputed_surf_out: Mapping[str, torch.Tensor] | None = None,
         precomputed_state_bkts: Sequence[torch.Tensor] | None = None,
         precomputed_state_loc: Mapping[str, tuple[int, int]] | None = None,
         disable_inner_ckpt: bool = False,
@@ -1486,28 +1311,9 @@ class PrestoV8(nn.Module):
         c0 = self.groove_chain_emb.weight[0].to(dtype=dt)
         c1 = self.groove_chain_emb.weight[1].to(dtype=dt)
         top_drop_p = float(self.config.groove_topology_dropout_p) if self.training else 0.0
-        surf_out: dict[str, torch.Tensor] | None = None
-        if precomputed_surf_out is not None:
-            surf_out = dict(precomputed_surf_out)
-            g_ctx_u = torch.cat([surf_out["z_g1"], surf_out["z_g2"]], dim=-1)
-        elif self.groove_surface_encoder is not None:
-            if collated_binding is not None and collated_binding.pair_surf_aa_ids is not None:
-                surf_out = self.groove_surface_encoder.forward_collated(
-                    collated_binding.pair_surf_aa_ids,
-                    collated_binding.pair_surf_ins,
-                    collated_binding.pair_surf_topo_ids,
-                    dtype=dt,
-                    top_drop_p=top_drop_p,
-                )
-            else:
-                surf_out = self.groove_surface_encoder(
-                    unique_alleles, device=dev, dtype=dt, top_drop_p=top_drop_p
-                )
-            g_ctx_u = torch.cat([surf_out["z_g1"], surf_out["z_g2"]], dim=-1)
-        else:
-            g1_u = torch.stack([enc_pooled[g1] for g1, _, _ in unique_alleles], dim=0)
-            g2_u = torch.stack([enc_pooled[g2] for _, g2, _ in unique_alleles], dim=0)
-            g_ctx_u = torch.cat([g1_u, g2_u], dim=-1)
+        g1_u = torch.stack([enc_pooled[g1] for g1, _, _ in unique_alleles], dim=0)
+        g2_u = torch.stack([enc_pooled[g2] for _, g2, _ in unique_alleles], dim=0)
+        g_ctx_u = torch.cat([g1_u, g2_u], dim=-1)
         # Build per-pair peptide tokens with ZERO CopySlices & ZERO per-pair SelectBackward0!
         # Bucket width to FixedBucketPadder.PEPTIDE_BUCKETS (16, 24, 32, 40) to eliminate
         # mid-run TorchDynamo recompiles and keep FlashAttention 8-aligned!
@@ -1591,47 +1397,29 @@ class PrestoV8(nn.Module):
         )
         beta_u = 0.5 + F.softplus(self.groove_beta_mlp(g_ctx_u)).squeeze(-1)
 
-        if surf_out is not None:
-            g_grid_s = surf_out["g_bind"]
-            g_aa_ids_s: torch.Tensor | None = (
-                surf_out["g_bind_aa_ids"] if self.config.direct_pocket_bilinear else None
+        assert self.q0_grid_slot_emb is not None
+        g_grid_s = self._build_groove_grid(
+            unique_alleles,
+            enc_states,
+            c0,
+            c1,
+            device=dev,
+            dtype=dt,
+            top_drop_p=top_drop_p,
+            apply_g_norm=True,
+        )
+        if self.groove_cross_sa is not None and self.groove_cross_norm is not None:
+            gn = self.groove_cross_norm(g_grid_s)
+            g_sa, _ = self.groove_cross_sa(gn, gn, gn, need_weights=False)
+            g_grid_s = g_grid_s + g_sa
+        g_aa_ids_s = (
+            self._imgt_aa_ids_tensor(unique_alleles, device=dev)
+            if (
+                self.config.direct_pocket_bilinear
+                and self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES
             )
-        else:
-            assert self.q0_grid_slot_emb is not None
-            g_grid_s = self._build_groove_grid(
-                unique_alleles,
-                enc_states,
-                c0,
-                c1,
-                device=dev,
-                dtype=dt,
-                top_drop_p=top_drop_p,
-                apply_g_norm=True,
-            )
-            if self.groove_cross_blocks is not None:
-                dist_pair_g: torch.Tensor | None = None
-                if self.config.groove_3d_contact_bias:
-                    _g3d_cc = build_imgt_groove_3d_tensors(
-                        g_grid_s.size(1),
-                        tuple(self._imgt_grid_slots or ()),  # type: ignore[arg-type]
-                        device=dev,
-                        dtype=dt,
-                    )
-                    dist_pair_g = _g3d_cc["dist_pair"]
-                for gc_blk in self.groove_cross_blocks:
-                    g_grid_s = gc_blk(g_grid_s, dist_pair=dist_pair_g)
-            elif self.groove_cross_sa is not None and self.groove_cross_norm is not None:
-                gn = self.groove_cross_norm(g_grid_s)
-                g_sa, _ = self.groove_cross_sa(gn, gn, gn, need_weights=False)
-                g_grid_s = g_grid_s + g_sa
-            g_aa_ids_s = (
-                self._imgt_aa_ids_tensor(unique_alleles, device=dev)
-                if (
-                    self.config.direct_pocket_bilinear
-                    and self.groove_grid_mode in VALID_V8_IMGT_GRID_MODES
-                )
-                else None
-            )
+            else None
+        )
 
         if collated_binding is not None and collated_binding.pair_pep_raw_ids is not None:
             p_raw_ids_s_t = collated_binding.pair_pep_raw_ids
@@ -2467,12 +2255,10 @@ class PrestoV8(nn.Module):
                 binding_outputs["log10_half_life"] = hl_u_mu
                 binding_outputs["log10_half_life_logvar"] = hl_u_lv
 
-            # 4-domain MHC ectodomain summary mhc_ectodomain_state [U_mhc, d] (+ groove_surface rim)
-            mhc_ectodomain_state, mhc_surf_u = self._build_mhc_ectodomain_state(
+            # 4-domain MHC ectodomain summary mhc_ectodomain_state [U_mhc, d]
+            mhc_ectodomain_state = self._build_mhc_ectodomain_state(
                 unique_mhc4d,
                 enc_pooled,
-                mhc4d_surf_aa_ids=collated.binding.mhc4d_surf_aa_ids,
-                mhc4d_surf_ins=collated.binding.mhc4d_surf_ins,
                 device=dev,
                 dtype=dt,
             )
@@ -2630,22 +2416,13 @@ class PrestoV8(nn.Module):
                 else mhc_ectodomain_state
             )
             if self.q5_rim_encoder is not None:
-                if mhc_surf_u is not None and self.q5_rim_encoder.use_surface_states_only:
-                    rim_sum_u, rim_bank_u, rim_pad_u = (
-                        self.q5_rim_encoder.encode_from_surface_tokens(
-                            mhc_surf_u["g_rim"],
-                            mhc_surf_u["rim_pad"],
-                            detach_encoder=bool(self.config.detach_q5_upstream),
-                        )
-                    )
-                else:
-                    rim_sum_u, rim_bank_u, rim_pad_u = self.q5_rim_encoder.encode_mhc_rim(
-                        [(m[0], m[1]) for m in unique_mhc4d],
-                        enc_states,
-                        detach_encoder=bool(self.config.detach_q5_upstream),
-                        device=dev,
-                        dtype=dt,
-                    )
+                rim_sum_u, rim_bank_u, rim_pad_u = self.q5_rim_encoder.encode_mhc_rim(
+                    [(m[0], m[1]) for m in unique_mhc4d],
+                    enc_states,
+                    detach_encoder=bool(self.config.detach_q5_upstream),
+                    device=dev,
+                    dtype=dt,
+                )
                 mhc_recognition_state = mhc_recognition_state + rim_sum_u
             for rec in resolved_recs:
                 if rec.name not in dock_rec_names:
@@ -3438,23 +3215,7 @@ class PrestoV8(nn.Module):
             has_op = True
             has_reg_pres = bool(self.config.register_preserving_presentation)
             cb_full = sb_d.binding
-            # Precompute MHC groove surfaces ONCE across all unique alleles instead of repeating
-            # groove_surface_encoder on every chunk & checkpoint recomputation!
-            top_drop_p_sb = float(self.config.groove_topology_dropout_p) if self.training else 0.0
-            surf_keys_sb: tuple[str, ...] = ()
-            surf_vals_sb: tuple[torch.Tensor, ...] = ()
-            if self.groove_surface_encoder is not None and cb_full.pair_surf_aa_ids is not None:
-                surf_dict_sb = self.groove_surface_encoder.forward_collated(
-                    cb_full.pair_surf_aa_ids,
-                    cb_full.pair_surf_ins,
-                    cb_full.pair_surf_topo_ids,
-                    dtype=dt,
-                    top_drop_p=top_drop_p_sb,
-                )
-                surf_keys_sb = tuple(surf_dict_sb.keys())
-                surf_vals_sb = tuple(surf_dict_sb[k] for k in surf_keys_sb)
-            n_bkt_sb = len(sb_state_bkts)
-            ckpt_inputs_sb: tuple[torch.Tensor, ...] = (*sb_state_bkts, *surf_vals_sb)
+            ckpt_inputs_sb: tuple[torch.Tensor, ...] = tuple(sb_state_bkts)
             has_real_ckpt_inputs = len(ckpt_inputs_sb) > 0
             if not has_real_ckpt_inputs:
                 ckpt_inputs_sb = (torch.zeros((), device=dev, dtype=dt, requires_grad=True),)
@@ -3570,11 +3331,6 @@ class PrestoV8(nn.Module):
                         if cb_full.pair_pep_raw_ids is not None
                         else None
                     ),
-                    pair_surf_aa_ids=cb_full.pair_surf_aa_ids,
-                    pair_surf_ins=cb_full.pair_surf_ins,
-                    pair_surf_topo_ids=cb_full.pair_surf_topo_ids,
-                    mhc4d_surf_aa_ids=None,
-                    mhc4d_surf_ins=None,
                 )
 
                 def _bind_chunk_fn(
@@ -3588,18 +3344,12 @@ class PrestoV8(nn.Module):
                     torch.Tensor,
                     torch.Tensor,
                 ]:
-                    _bkts = tensors[:n_bkt_sb] if has_real_ckpt_inputs else sb_state_bkts
-                    _surf_map: dict[str, torch.Tensor] | None = (
-                        dict(zip(surf_keys_sb, tensors[n_bkt_sb:], strict=True))
-                        if (has_real_ckpt_inputs and surf_keys_sb)
-                        else None
-                    )
+                    _bkts = tensors if has_real_ckpt_inputs else sb_state_bkts
                     bo = self._encode_binding_pairs(
                         _cb.unique_pairs,
                         enc_pooled_all,
                         enc_states_all,
                         collated_binding=_cb,
-                        precomputed_surf_out=_surf_map,
                         precomputed_state_bkts=_bkts,
                         precomputed_state_loc=sb_state_loc,
                         disable_inner_ckpt=True,
@@ -3979,11 +3729,6 @@ class PrestoV8(nn.Module):
         """Plain-English alias for the dedicated MHC-free mass-spec sequence encoder."""
         return self.ms_backbone
 
-    @property
-    def protein_encoder(self) -> ProteinPoolCNN | None:
-        """Plain-English alias for the lightweight auxiliary protein summary encoder."""
-        return self.aux_protein_encoder
-
     def _apply_boltzmann_kd(
         self,
         readout_mu: torch.Tensor,
@@ -3994,14 +3739,6 @@ class PrestoV8(nn.Module):
         if not self.config.coupled_boltzmann_kd or boltzmann_fe is None:
             return readout_mu
         fe = boltzmann_fe.to(device=readout_mu.device, dtype=readout_mu.dtype)
-        if self.config.register_free_energy_mode == "exact_equilibrium_partition":
-            # M4a (res_b == 0): 100% equilibrium partition-function affinity.
-            # M4b (res_b > 0): exact equilibrium partition + bounded residual (e.g. +-0.5 log10 nM)
-            # for entropic/allosteric effects outside pairwise pocket energies.
-            res_b = float(self.config.boltzmann_kd_residual_bound)
-            if res_b > 0.0:
-                return prior_bias + fe + res_b * torch.tanh((readout_mu - prior_bias) / res_b)
-            return prior_bias + fe
         res_b = float(self.config.boltzmann_kd_residual_bound)
         if res_b > 0.0:
             return prior_bias + fe + res_b * torch.tanh((readout_mu - prior_bias) / res_b)
@@ -4015,7 +3752,7 @@ class PrestoV8(nn.Module):
     def _uses_bag_level_langmuir_floor(self) -> bool:
         """True when ``pi_bg`` and ``basal_logit`` are applied ONCE per peptide bag after LSE."""
         return (
-            self.config.bag_agg_mode in ("bag_langmuir_logsumexp", "bag_locus_logsumexp")
+            self.config.bag_agg_mode == "bag_locus_logsumexp"
             and self.config.presentation_binding_model == "langmuir_occupancy"
             and self.presentation_background_floor_logit is not None
             and self.presentation_basal_logit is not None
@@ -4071,34 +3808,12 @@ class PrestoV8(nn.Module):
         unique_mhc4d: Sequence[tuple[str, str, str | None, str | None]],
         enc_pooled: Mapping[str, torch.Tensor],
         *,
-        mhc4d_surf_aa_ids: torch.Tensor | None,
-        mhc4d_surf_ins: torch.Tensor | None,
         device: torch.device,
         dtype: torch.dtype,
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor] | None]:
-        """Compute 4-domain MHC ectodomain latents ``[U_mhc, d]`` + optional surface rim dict."""
-        mhc_surf_u: dict[str, torch.Tensor] | None = None
-        if self.groove_surface_encoder is not None:
-            if mhc4d_surf_aa_ids is not None and mhc4d_surf_ins is not None:
-                mhc_surf_u = self.groove_surface_encoder.forward_collated(
-                    mhc4d_surf_aa_ids,
-                    mhc4d_surf_ins,
-                    None,
-                    dtype=dtype,
-                    top_drop_p=0.0,
-                )
-            else:
-                mhc_surf_u = self.groove_surface_encoder(
-                    [(m[0], m[1], None) for m in unique_mhc4d],
-                    device=device,
-                    dtype=dtype,
-                    top_drop_p=0.0,
-                )
-            g1_u = mhc_surf_u["z_g1"]
-            g2_u = mhc_surf_u["z_g2"]
-        else:
-            g1_u = torch.stack([enc_pooled[m[0]] for m in unique_mhc4d], dim=0)
-            g2_u = torch.stack([enc_pooled[m[1]] for m in unique_mhc4d], dim=0)
+    ) -> torch.Tensor:
+        """Compute 4-domain MHC ectodomain latents ``[U_mhc, d]``."""
+        g1_u = torch.stack([enc_pooled[m[0]] for m in unique_mhc4d], dim=0)
+        g2_u = torch.stack([enc_pooled[m[1]] for m in unique_mhc4d], dim=0)
         mhc_ectodomain_state = self.mhc_g_proj(torch.cat([g1_u, g2_u], dim=-1))
         zero_d = torch.zeros((int(self.config.d_model),), device=device, dtype=dtype)
         if any(m[2] is not None for m in unique_mhc4d):
@@ -4113,7 +3828,7 @@ class PrestoV8(nn.Module):
                 [1.0 if m[3] else 0.0 for m in unique_mhc4d], device=device, dtype=dtype
             ).unsqueeze(-1)
             mhc_ectodomain_state = mhc_ectodomain_state + hs2 * self.mhc_s2_proj(s2_u)
-        return mhc_ectodomain_state, mhc_surf_u
+        return mhc_ectodomain_state
 
     def _score_ms_flyability(
         self,
@@ -5259,32 +4974,11 @@ class PrestoV8(nn.Module):
                 mod_bound=0.5,
                 prior_bias=b_kd,
             )
-            if (
-                self.config.register_free_energy_mode == "exact_equilibrium_partition"
-                and boltzmann_fe is not None
-            ):
-                base_mu_nomod, _ = self.readout(
-                    z_b.index_select(0, ii_all),
-                    e_kd,
-                    None,
-                    mod_bound=0.5,
-                    prior_bias=b_kd,
-                )
-                cont_delta = base_mu - base_mu_nomod
-                base_mu = (
-                    self._apply_boltzmann_kd(
-                        base_mu_nomod,
-                        b_kd,
-                        boltzmann_fe.index_select(0, ii_all),
-                    )
-                    + cont_delta
-                )
-            else:
-                base_mu = self._apply_boltzmann_kd(
-                    base_mu,
-                    b_kd,
-                    boltzmann_fe.index_select(0, ii_all) if boltzmann_fe is not None else None,
-                )
+            base_mu = self._apply_boltzmann_kd(
+                base_mu,
+                b_kd,
+                boltzmann_fe.index_select(0, ii_all) if boltzmann_fe is not None else None,
+            )
             pos = 0
             for hd, grp in g_aff_by_head.items():
                 m_cnt = len(grp)

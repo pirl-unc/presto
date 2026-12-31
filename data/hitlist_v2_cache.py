@@ -105,9 +105,6 @@ def compute_hitlist_v2_cache_key(
             ),
             "il_holdout_val_mod": int(getattr(policy, "il_holdout_val_mod", 10)),
             "infer_panel_censoring": bool(getattr(policy, "infer_panel_censoring", True)),
-            "apply_curated_band_intervals": bool(
-                getattr(policy, "apply_curated_band_intervals", False)
-            ),
         },
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")

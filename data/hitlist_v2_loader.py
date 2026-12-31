@@ -262,7 +262,6 @@ class HitlistV2LoadPolicy:
     exclude_cdr3fix_failed: bool = True
     exclude_synthetic_phage_tcr: bool = True
     infer_panel_censoring: bool = True
-    apply_curated_band_intervals: bool = False
     verify_integrity: bool = True
 
 
@@ -2073,12 +2072,6 @@ def load_hitlist_v2_release(
                         )
                         quarantine_counts["unsupported_qualifier"] += n_q_bad
                         pmhc = pmhc.filter(pc.fill_null(q_row_ok, False)).combine_chunks()
-
-            if int(pmhc.num_rows) > 0 and pol.apply_curated_band_intervals and not is_val_req:
-                from .measurement_curation import apply_curated_band_intervals
-
-                pmhc, band_summary = apply_curated_band_intervals(pmhc)
-                receipt["curated_band_intervals"] = band_summary
 
             if int(pmhc.num_rows) > 0 and pol.infer_panel_censoring and not is_val_req:
                 from .measurement_curation import screen_v2_pmhc_censoring

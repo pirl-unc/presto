@@ -61,7 +61,6 @@ def _small_v8(*, dedicated_ms: bool = True, seed: int = 19) -> PrestoV8:
         dropout=0.0,
         q0_arch="sliding_softpocket_fixed",
         groove_grid_mode="imgt_surface98",
-        use_streamlined_groove_surface=True,
         dedicated_ms_encoder=dedicated_ms,
         detach_q5_upstream=True,
         distinct_binding_assay_heads=True,

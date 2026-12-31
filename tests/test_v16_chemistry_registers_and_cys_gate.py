@@ -32,7 +32,6 @@ def _tiny_v8() -> PrestoV8:
         dropout=0.0,
         q0_arch="sliding_softpocket",
         groove_grid_mode="imgt_groove87",
-        use_streamlined_groove_surface=True,
         dedicated_ms_encoder=True,
         detach_q5_upstream=True,
         distinct_binding_assay_heads=True,

@@ -17,10 +17,7 @@ from presto.data.hitlist_v2_loader import (
     HitlistV2LoadPolicy,
     load_hitlist_v2_release,
 )
-from presto.data.measurement_curation import (
-    apply_curated_band_intervals,
-    screen_v2_pmhc_censoring,
-)
+from presto.data.measurement_curation import screen_v2_pmhc_censoring
 from presto.data.modular import AssayMethod, Context, MHCInput, Observation
 from presto.models.presto_v8 import PrestoV8, PrestoV8Config, resolve_binding_output_head
 from presto.training.famo import endpoint_family
@@ -269,7 +266,7 @@ def _make_v17_synthetic_release(root: Path) -> Path:
     return root
 
 
-def test_v17_affinity_mixed_admission_and_interval_curation(tmp_path: Path) -> None:
+def test_v17_affinity_mixed_admission_and_censoring(tmp_path: Path) -> None:
     rel_dir = _make_v17_synthetic_release(tmp_path / "v17_synth")
     loaded = load_hitlist_v2_release(
         rel_dir,
@@ -277,7 +274,6 @@ def test_v17_affinity_mixed_admission_and_interval_curation(tmp_path: Path) -> N
             splits=("train",),
             load_contrasts=False,
             load_bulk_ms=False,
-            apply_curated_band_intervals=True,
             infer_panel_censoring=True,
         ),
     )
@@ -303,37 +299,15 @@ def test_v17_affinity_mixed_admission_and_interval_curation(tmp_path: Path) -> N
     for mo in mixed_obs:
         assert resolve_binding_output_head(mo.endpoint, mo.assay_method) == "affinity_mixed"
 
-    # 2. Curated band intervals for PMID 30828331 & 26090577 converted accurately
-    band_summary = loaded.normalization_receipt["curated_band_intervals"]
-    assert band_summary["rows_converted"] == 6
-    assert band_summary["left_outer_bands"] == 2
-    assert band_summary["interior_intervals"] == 4
-    b1 = by_pep[("PKYVKQNTLKLAA", "kd_via_ic50", "<=")]
-    assert b1.provenance.get("value_low") is None and b1.provenance["value_high"] == pytest.approx(
-        100.0
-    )
-    b3 = by_pep[("PKYVKQNTLKLAD", "kd_via_ic50", "=")]
-    assert b3.provenance["value_low"] == pytest.approx(1000.0)
-    assert b3.provenance["value_high"] == pytest.approx(10000.0)
-    assert b3.provenance["measurement_resolution"] == "interval"
-    s1_2 = by_pep[("PKYVKQNTLKLAG", "ic50", "=")]
-    assert s1_2.provenance["value_low"] == pytest.approx(1000.0)
-    assert s1_2.provenance["value_high"] == pytest.approx(10000.0)
-
-    # 3. affinity_mixed & interval rows excluded from method-matched cross-allele pairs
+    # 2. affinity_mixed rows excluded from method-matched cross-allele pairs
     qad = build_quant_allele_diff_sampler(c2_pool)
     assert len(qad) == 1  # ONLY the literal radio pair PKYVKQNTLKLAH (DRB1*01:01 vs DRB1*04:01)!
 
-    # 4. affinity_mixed & interval rows excluded from exact point-only IC50/Kd metrics
+    # 3. affinity_mixed rows excluded from exact point-only IC50/Kd metrics
     iso = compute_isolated_affinity_metrics(obs, np.full(len(obs), 2.5, dtype=np.float64))
     assert not any("affinity_mixed" in k for k in iso)
     assert "II__ic50__competitive__radioactivity" in iso
     assert iso["II__ic50__competitive__radioactivity"]["n_exact"] == 2
-    # Interval-converted fluorescence rows must have 0 point-only n_exact rows, while
-    # unambiguous <=500 nM / >500 nM intervals still contribute to binary n_all_500nm!
-    fl_kd = iso.get("II__kd_via_ic50__competitive__fluorescence_or_luminescence", {})
-    assert fl_kd.get("n_exact", 0) == 0
-    assert fl_kd.get("n_all_500nm", 0) == 3  # <=100 (pos), (1k,10k] (neg), (10k,100k] (neg)
 
 
 def test_interval_censored_tobit_matches_scipy_and_tails() -> None:
@@ -578,7 +552,7 @@ def test_v2_loader_hygiene_guards_284_to_288(tmp_path: Path) -> None:
         )
 
 
-def test_curated_band_intervals_noop_when_native_bounds_exist() -> None:
+def test_screen_v2_pmhc_censoring_leaves_native_bounds_untouched() -> None:
     tbl = pa.table(
         {
             "pmid": pa.array([30828331], type=pa.int64()),
@@ -592,10 +566,6 @@ def test_curated_band_intervals_noop_when_native_bounds_exist() -> None:
             "value_high": pa.array([10000.0], type=pa.float64()),
         }
     )
-    out, summary = apply_curated_band_intervals(tbl)
-    assert summary["rows_converted"] == 0
-    assert out["value_low"].to_pylist() == [500.0]
-    # screen_v2_pmhc_censoring also leaves interval-bounded rows untouched
-    out2, csum = screen_v2_pmhc_censoring(out)
+    out2, csum = screen_v2_pmhc_censoring(tbl)
     assert csum["screened_rows"] == 0
     assert out2["qualifier"].to_pylist() == ["="]

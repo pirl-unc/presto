@@ -21,7 +21,6 @@ from presto.training.sota_scoreboard import compute_sota_scoreboard, format_sota
 def test_register_free_energy_mode_reconciliation_and_legacy_parity() -> None:
     assert "occupancy_weighted_pocket_energy" in VALID_REGISTER_FREE_ENERGY_MODES
     assert "full_register_free_energy" in VALID_REGISTER_FREE_ENERGY_MODES
-    assert "frozen_steric_free_energy" in VALID_REGISTER_FREE_ENERGY_MODES
 
     # 1. Plain-English mode syncs legacy booleans cleanly
     cfg_em = PrestoV8Config(
@@ -35,7 +34,6 @@ def test_register_free_energy_mode_reconciliation_and_legacy_parity() -> None:
     )
     assert cfg_em.coupled_boltzmann_kd is True
     assert cfg_em.boltzmann_em_energy is True
-    assert cfg_em.boltzmann_detached_geom is False
     assert cfg_em.register_free_energy_mode == "occupancy_weighted_pocket_energy"
 
     # 2. Legacy checkpoint config dicts (no register_free_energy_mode field) derive exact mode!
@@ -63,21 +61,7 @@ def test_register_free_energy_mode_reconciliation_and_legacy_parity() -> None:
     )
     assert legacy_full.register_free_energy_mode == "full_register_free_energy"
 
-    # 3. Retired frozen_steric_free_energy (boltzmann_detached_geom) emits DeprecationWarning
-    with pytest.warns(DeprecationWarning, match="frozen_steric_free_energy"):
-        cfg_ret = PrestoV8Config(
-            d_model=32,
-            n_layers=1,
-            n_heads=4,
-            d_ff=64,
-            q0_arch="sliding_softpocket",
-            groove_grid_mode="binding_groove",
-            register_free_energy_mode="frozen_steric_free_energy",
-        )
-    assert cfg_ret.boltzmann_detached_geom is True
-    assert cfg_ret.coupled_boltzmann_kd is True
-
-    # 4. Invalid mode raises clean ValueError
+    # 3. Invalid mode raises clean ValueError
     with pytest.raises(ValueError, match="Unknown register_free_energy_mode"):
         PrestoV8Config(register_free_energy_mode="invalid_mode")
 

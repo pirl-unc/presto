@@ -1892,12 +1892,9 @@ def test_v85d_coreceptor_swap_and_symmetric_tcr_infonce() -> None:
     assert m_last["loss_tcr_infonce"] < m0["loss_tcr_infonce"]
 
 
-def test_v85d_stage1b_mhc_pretrain_and_dia_dda_contrast() -> None:
-    """Verify Stage 1B MHC-only auxiliary pretraining & paired DIA-vs-DDA MS contrast."""
-    from presto.training.train_v8 import (
-        compute_v8_dia_dda_contrast_loss,
-        compute_v8_mhc_pretrain_loss,
-    )
+def test_v85d_dia_dda_contrast() -> None:
+    """Verify paired DIA-vs-DDA MS contrast with expanded MS_ASSAY_VOCAB."""
+    from presto.training.train_v8 import compute_v8_dia_dda_contrast_loss
 
     torch.manual_seed(53)
     cfg = PrestoV8Config(
@@ -1914,27 +1911,9 @@ def test_v85d_stage1b_mhc_pretrain_and_dia_dda_contrast() -> None:
         readout_mode="split_linear",
     )
     model = PrestoV8(cfg)
-    a2 = _mhc_a2()
-    dr1 = _mhc_dr1()
     opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
 
-    # 1. Stage 1B MHC-only pretraining (output-only class, species, pairing, CD8/CD4 docking)
-    l0, m0 = compute_v8_mhc_pretrain_loss(model, [a2, dr1], class_labels=["I", "II"])
-    assert l0 is not None
-    assert "loss_stage1b_mhc_class" in m0
-    assert "loss_stage1b_mhc_species" in m0
-    assert "loss_stage1b_mhc_pairing" in m0
-    assert "loss_stage1b_docking" in m0
-    for _ in range(5):
-        opt.zero_grad(set_to_none=True)
-        lm, _ = compute_v8_mhc_pretrain_loss(model, [a2, dr1], class_labels=["I", "II"])
-        assert lm is not None
-        lm.backward()
-        opt.step()
-    l1, _ = compute_v8_mhc_pretrain_loss(model, [a2, dr1], class_labels=["I", "II"])
-    assert l1 is not None and float(l1.item()) < float(l0.item())
-
-    # 2. Paired DIA-vs-DDA MS detectability contrast with expanded MS_ASSAY_VOCAB
+    # Paired DIA-vs-DDA MS detectability contrast with expanded MS_ASSAY_VOCAB
     peps = ["NLVPMVATV", "GILGFVFTL", "YLQPRTFLL", "SIINFEKL", "KLCGVAVAL", "FLWGPRALV"]
     tgts = [0.4, -0.3, 0.25, -0.2, -0.5, 0.35]
     dia_m = {
@@ -1964,28 +1943,14 @@ def test_v85d_stage1b_mhc_pretrain_and_dia_dda_contrast() -> None:
     assert dm1["dia_dda_train_pearson"] > 0.5
 
 
-def test_v85e_progressive_schedule_wave11_run_lod_and_param_groups() -> None:
-    """Verify V8.5e 5-stage schedule, q14_anchor param tags, and run-grouped Wave 11 LoD loss."""
+def test_v85e_wave11_run_lod_and_param_groups() -> None:
+    """Verify q14_anchor param tags and run-grouped Wave 11 LoD loss."""
     from presto.training.train_v8 import (
         build_v8_param_groups,
-        resolve_v8_progressive_stage,
         train_step_v8,
     )
 
-    # 1. Verify all 5 stages progress cleanly with default stage1b_mhc_weight=0.0 & 0.2x Q1/Q4_ms
-    s1 = resolve_v8_progressive_stage(1, 1000)
-    s2 = resolve_v8_progressive_stage(100, 1000)
-    s3 = resolve_v8_progressive_stage(500, 1000)
-    s4 = resolve_v8_progressive_stage(820, 1000)
-    s5 = resolve_v8_progressive_stage(950, 1000)
-    assert s1["stage_id"] == 1 and not s1["enable_q0"] and s1["mhc_pretrain_weight"] == 0.0
-    assert s2["stage_id"] == 2 and s2["enable_q0"] and not s2["enable_elution"]
-    assert s3["stage_id"] == 3 and s3["enable_elution"] and s3["enable_wave11_intensity"]
-    assert s3["q14_lr_scale"] == 0.2 and not s3["enable_tcell"]
-    assert s4["stage_id"] == 4 and s4["enable_tcell"] and not s4["enable_tcr"]
-    assert s5["stage_id"] == 5 and s5["enable_tcr"]
-
-    # 2. Verify build_v8_param_groups tags Q1/Q4_ms cleanly for in-place Stage 3 dampening
+    # 1. Verify build_v8_param_groups tags Q1/Q4_ms cleanly
     torch.manual_seed(61)
     cfg = PrestoV8Config(
         d_model=48,
@@ -2045,18 +2010,6 @@ def test_v85e_progressive_schedule_wave11_run_lod_and_param_groups() -> None:
     assert m0["loss_quant_abundance"] > 0.0
     assert m0["loss_dia_dda_contrast"] > 0.0
     assert math.isfinite(m0["loss_total"])
-
-    # Also verify empty-rows Stage 1B step runs cleanly without crashing
-    m_empty = train_step_v8(
-        model,
-        opt,
-        [],
-        mhc_pretrain_inputs=[a2, _mhc_dr1()],
-        mhc_pretrain_weight=0.2,
-        coreceptor_swap_weight=0.0,
-        tcr_infonce_weight=0.0,
-    )
-    assert m_empty["loss_stage1b_total"] > 0.0
 
 
 def test_v85f_distinct_dia_dda_targeted_heads_10axes_lowrank_and_mhc_free_rt_im() -> None:
@@ -2300,8 +2253,8 @@ def test_v85f_distinct_dia_dda_targeted_heads_10axes_lowrank_and_mhc_free_rt_im(
     assert m_tr["grad_presentation"] == 0.0, "MHC-free RT/IM + DIA-vs-DDA must not touch Q3!"
 
 
-def test_v85g_causal_noninterference_ms_backbone_q5_detach_ewc_and_scoreboard() -> None:
-    """Verify dedicated MS encoder, Q5 stop-grad, StageAnchorRegularizer, and SoTA scoreboard."""
+def test_v85g_causal_noninterference_ms_backbone_q5_detach_and_scoreboard() -> None:
+    """Verify dedicated MS encoder, Q5 stop-grad, and SoTA scoreboard."""
     from presto.data.modular import TCellTrack
     from presto.data.modular import QuantitativeDomain
     from presto.training.sota_scoreboard import (
@@ -2311,9 +2264,7 @@ def test_v85g_causal_noninterference_ms_backbone_q5_detach_ewc_and_scoreboard() 
         format_sota_summary_line,
     )
     from presto.training.train_v8 import (
-        StageAnchorRegularizer,
         build_v8_param_groups,
-        resolve_v8_progressive_stage,
         train_step_v8,
     )
 
@@ -2337,8 +2288,6 @@ def test_v85g_causal_noninterference_ms_backbone_q5_detach_ewc_and_scoreboard() 
     assert model.ms_backbone is not None
     pg_tags = {g["group_tag"] for g in build_v8_param_groups(model, lr=1e-3)}
     assert "ms_dedicated" in pg_tags
-    stg3 = resolve_v8_progressive_stage(500, 1000)
-    assert stg3["q14_lr_scale"] == 0.2 and stg3["ms_dedicated_lr_scale"] == 0.5
     a2 = _mhc_a2()
 
     # 1. Dedicated MS backbone isolates Q4_ms gradients from shared MHC/peptide encoder!
@@ -2400,19 +2349,7 @@ def test_v85g_causal_noninterference_ms_backbone_q5_detach_ewc_and_scoreboard() 
     assert m_tc["grad_binding"] == 0.0
     assert m_tc["grad_presentation"] == 0.0
 
-    # 3. StageAnchorRegularizer produces exact 0.0 at snapshot and positive penalty after drift
-    anc = StageAnchorRegularizer()
-    assert anc.snapshot(model) > 0
-    p0 = anc.penalty(model)
-    assert p0 is not None and float(p0.item()) == 0.0
-    with torch.no_grad():
-        for name, p in model.named_parameters():
-            if name.startswith("q0_"):
-                p.add_(0.05)
-    p1 = anc.penalty(model)
-    assert p1 is not None and float(p1.item()) > 0.0
-
-    # 4. Canonical SoTA scoreboard + interference detector + biological causality scorecard
+    # 3. Canonical SoTA scoreboard + interference detector + biological causality scorecard
     rec1 = {
         "step": 500,
         "ppv_1to99_I_pres": 0.2775,

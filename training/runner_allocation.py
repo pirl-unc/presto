@@ -81,7 +81,6 @@ class RunnerBatchAllocationConfig:
         "is_v8",
         "nested_batch_pairs",
         "nested_consistency_weight",
-        "progressive_curriculum",
         "protected_core_famo",
         "q1_num_buckets",
         "qabund_w10_rows",
@@ -91,8 +90,6 @@ class RunnerBatchAllocationConfig:
         "quant_allele_diff_pairs_ii",
         "quant_allele_diff_weight",
         "scale_aux_with_batch_size",
-        "stage1b_mhc_weight",
-        "stage_fracs",
         "suppress_raw_nk",
         "suppress_raw_qms",
         "suppress_raw_yeast",
@@ -122,9 +119,6 @@ class RunnerBatchAllocationConfig:
         use_wave11_shards: bool = False,
         balanced_wave11_phys: bool = False,
         scale_aux_with_batch_size: bool = True,
-        progressive_curriculum: bool = False,
-        stage_fracs: tuple[float, float, float, float, float] = (0.05, 0.17, 0.54, 0.12, 0.12),
-        stage1b_mhc_weight: float = 0.0,
         apc_batch_size: int = 32,
         tcr_paired_batch_size: int = 16,
         nested_consistency_weight: float = 0.0,
@@ -157,9 +151,6 @@ class RunnerBatchAllocationConfig:
         self.use_wave11_shards = bool(use_wave11_shards)
         self.balanced_wave11_phys = bool(balanced_wave11_phys)
         self.scale_aux_with_batch_size = bool(scale_aux_with_batch_size)
-        self.progressive_curriculum = bool(progressive_curriculum)
-        self.stage_fracs = stage_fracs
-        self.stage1b_mhc_weight = float(stage1b_mhc_weight)
         self.apc_batch_size = int(apc_batch_size)
         self.tcr_paired_batch_size = int(tcr_paired_batch_size)
         self.nested_consistency_weight = float(nested_consistency_weight)
@@ -219,13 +210,11 @@ class RunnerBatchAllocator:
         exact_ligand_batch_size: int = 0,
     ) -> None:
         from presto.data.batch_recipe import CANONICAL_STREAM_NAMES, scheduled_draws_for_step
-        from presto.training.train_v8 import resolve_v8_progressive_stage
 
         self.recipe = recipe
         self.config = config
         self._canonical_streams = CANONICAL_STREAM_NAMES
         self._scheduled_draws_for_step = scheduled_draws_for_step
-        self._resolve_stage = resolve_v8_progressive_stage
 
         self.exact_ligand_batch_size = exact_ligand_batch_size
         self.total_steps = max(1, int(config.total_steps))
@@ -262,83 +251,9 @@ class RunnerBatchAllocator:
             self._qad_i_rows = 0
             self._qad_ii_rows = self.pool_sizes["cross_allele_affinity_pairs"]
 
-        # Exact stage boundary accounting
-        self._use_progressive = bool(config.is_v8 and config.progressive_curriculum)
-        if self._use_progressive:
-            s1 = resolve_v8_progressive_stage(
-                1,
-                self.total_steps,
-                stage_fracs=config.stage_fracs,
-                stage1b_mhc_weight=float(config.stage1b_mhc_weight),
-            )
-            b1 = min(self.total_steps, int(s1["stage_end"]))
-            b2 = b1
-            if b1 < self.total_steps:
-                s2 = resolve_v8_progressive_stage(
-                    b1 + 1,
-                    self.total_steps,
-                    stage_fracs=config.stage_fracs,
-                    stage1b_mhc_weight=float(config.stage1b_mhc_weight),
-                )
-                b2 = min(self.total_steps, int(s2["stage_end"]))
-            b3 = b2
-            if b2 < self.total_steps:
-                s3 = resolve_v8_progressive_stage(
-                    b2 + 1,
-                    self.total_steps,
-                    stage_fracs=config.stage_fracs,
-                    stage1b_mhc_weight=float(config.stage1b_mhc_weight),
-                )
-                b3 = min(self.total_steps, int(s3["stage_end"]))
-            b4 = b3
-            if b3 < self.total_steps:
-                s4 = resolve_v8_progressive_stage(
-                    b3 + 1,
-                    self.total_steps,
-                    stage_fracs=config.stage_fracs,
-                    stage1b_mhc_weight=float(config.stage1b_mhc_weight),
-                )
-                b4 = min(self.total_steps, int(s4["stage_end"]))
-            self._b1, self._b2, self._b3, self._b4 = b1, b2, b3, b4
-        else:
-            self._b1 = 0
-            self._b2 = 0
-            self._b3 = 0
-            self._b4 = 0
-
-        self._n_stage1 = self._b1
-        self._n_stage2 = max(0, self._b2 - self._b1)
-        self._n_stage3 = max(0, self._b3 - self._b2)
-        self._n_stage4 = max(0, self._b4 - self._b3)
-        self._n_stage5 = max(0, self.total_steps - self._b4) if self._use_progressive else 0
-        self._n_elution_steps = (
-            max(0, self.total_steps - self._b2) if self._use_progressive else self.total_steps
-        )
-        self._n_stab_steps = (
-            max(0, self.total_steps - self._b1) if self._use_progressive else self.total_steps
-        )
-        self._n_tcell_steps = (
-            max(0, self.total_steps - self._b3) if self._use_progressive else self.total_steps
-        )
-
-        # Eligible steps per stream for recipe budget resolution (so epoch caps apply cleanly
-        # across active steps only, e.g. T-cell streams active in Stages 4-5).
         self._eligible_steps_by_stream: dict[str, int] = {
-            name: self._n_elution_steps for name in CANONICAL_STREAM_NAMES
+            name: self.total_steps for name in CANONICAL_STREAM_NAMES
         }
-        self._eligible_steps_by_stream["peptide_mhc_stability"] = self._n_stab_steps
-        self._eligible_steps_by_stream["class1_tcell_response"] = self._n_tcell_steps
-        self._eligible_steps_by_stream["class2_tcell_response"] = self._n_tcell_steps
-        self._eligible_steps_by_stream["nk_receptor_binding"] = self._n_tcell_steps
-        self._eligible_steps_by_stream["paired_tcr_recognition"] = (
-            self._n_stage5 if self._use_progressive else self.total_steps
-        )
-        self._eligible_steps_by_stream["antigen_processing_cleavage"] = self.total_steps
-        self._eligible_steps_by_stream["bulk_proteomics_digests"] = self.total_steps
-        self._eligible_steps_by_stream["paired_dia_vs_dda_ms"] = self.total_steps
-        self._eligible_steps_by_stream["yeast_display_binding"] = self._n_stab_steps
-        self._eligible_steps_by_stream["pdb_crystal_registers"] = self._n_stab_steps
-        self._eligible_steps_by_stream["cross_allele_affinity_pairs"] = self._n_stab_steps
 
         self._recipe_plans = self.recipe.resolve_stream_budgets(
             self.batch_size,
@@ -347,45 +262,15 @@ class RunnerBatchAllocator:
             eligible_steps_by_stream=self._eligible_steps_by_stream,
         )
 
-        # Precompute stability total-budget enforcement across Stage 2 + Stages 3-5
-        self._stab_capped_budget: int | None = None
-        if config.use_multipass_recipe and self.recipe.has("peptide_mhc_stability"):
-            stab_plan = self._recipe_plans.get("peptide_mhc_stability")
-            if (
-                stab_plan is not None
-                and stab_plan.max_total_draws is not None
-                and self._n_stab_steps > 0
-            ):
-                avail_s = self.pool_sizes["peptide_mhc_stability"]
-                st2_uncapped = (
-                    min(avail_s, max(1, int(round(self.batch_size * 0.16)))) if avail_s > 0 else 0
-                )
-                uncapped_tot = (
-                    self._n_stage2 * st2_uncapped
-                    + self._n_elution_steps * stab_plan.desired_per_step
-                )
-                if uncapped_tot > stab_plan.max_total_draws:
-                    self._stab_capped_budget = stab_plan.max_total_draws
-
     def stage_for_step(self, step: int) -> dict[str, Any]:
-        """Resolve stage dictionary for 1-indexed ``step``."""
+        """Resolve joint-training stage dictionary for 1-indexed ``step``."""
         if int(step) < 1:
             raise ValueError(f"step must be >= 1, got {step!r}")
-        if self._use_progressive:
-            return dict(
-                self._resolve_stage(
-                    int(step),
-                    self.total_steps,
-                    stage_fracs=self.config.stage_fracs,
-                    stage1b_mhc_weight=float(self.config.stage1b_mhc_weight),
-                )
-            )
         return {
             "stage_id": 0,
             "stage_name": "joint",
             "q14_lr_scale": 1.0,
             "ms_dedicated_lr_scale": 1.0,
-            "mhc_pretrain_weight": 0.0,
             "dia_dda_weight": 0.10 if self.config.use_wave11_shards else 0.0,
             "enable_q0": True,
             "enable_elution": True,
@@ -399,12 +284,7 @@ class RunnerBatchAllocator:
         """Return streams whose exact per-row exposure cannot be projected deterministically."""
         cfg = self.config
         unproj: dict[str, str] = {}
-        if (
-            cfg.use_wave11_shards
-            and (not cfg.suppress_raw_qms)
-            and self._w11_run_count > 0
-            and self._n_elution_steps > 0
-        ):
+        if cfg.use_wave11_shards and (not cfg.suppress_raw_qms) and self._w11_run_count > 0:
             if not self._w11_run_capped_lens:
                 unproj["quantitative_ms_abundance"] = (
                     "wave11 run-level sampling draws min(len(run), 16) rows per sampled run; "
@@ -419,22 +299,13 @@ class RunnerBatchAllocator:
         if cfg.use_wave11_shards and self._w11_phys_all_rows > 0:
             has_rt = self.pool_sizes["ms_retention_time"] > 0
             has_im = self.pool_sizes["ms_ion_mobility"] > 0
-            if has_rt and has_im and not cfg.balanced_wave11_phys and self._n_elution_steps > 0:
+            if has_rt and has_im and not cfg.balanced_wave11_phys:
                 reason = (
                     "sampled from combined w11_phys_all_pool (balanced_wave11_phys=False); "
                     "individual RT vs IM split is stochastic"
                 )
                 unproj["ms_retention_time"] = reason
                 unproj["ms_ion_mobility"] = reason
-            elif self._use_progressive and self._n_stage1 > 0 and self._w11_phys_bucket_count > 0:
-                reason = (
-                    "Stage 1 samples variable-length buckets from combined w11_phys_buckets; "
-                    "per-stream RT/IM row exposure during Stage 1 is stochastic"
-                )
-                if has_rt:
-                    unproj["ms_retention_time"] = reason
-                if has_im:
-                    unproj["ms_ion_mobility"] = reason
         return unproj
 
     def _recipe_draw_for_elig_step(self, stream_name: str, elig_step: int) -> int:
@@ -466,296 +337,182 @@ class RunnerBatchAllocator:
             "w11_phys_s1_per_bucket": 0,
         }
 
-        if cfg.progressive_curriculum and not stg["enable_q0"]:
-            # Stage 1: MHC-free identifiability pre-anchor
-            counts["antigen_processing_cleavage"] = (
-                min(avail["antigen_processing_cleavage"], max(32, int(round(bs * 0.50))))
-                if avail["antigen_processing_cleavage"] > 0
-                else 0
-            )
-            counts["bulk_proteomics_digests"] = (
-                min(avail["bulk_proteomics_digests"], max(16, int(round(bs * 0.25))))
-                if avail["bulk_proteomics_digests"] > 0
-                else 0
-            )
-            if cfg.use_wave10_shards:
-                sub_counts["w10_ms1_half"] = max(16, int(round(bs * 0.125)))
-            if cfg.use_wave11_shards and self._w11_phys_bucket_count > 0:
-                sub_counts["w11_phys_s1_buckets"] = min(3, self._w11_phys_bucket_count)
-                sub_counts["w11_phys_s1_per_bucket"] = 16
-        elif cfg.progressive_curriculum and not stg["enable_elution"]:
-            # Stage 2: Q0 Binding & Stability warmup + gentle Stage 1 replay
-            n_aq1_raw = max(1, int(round(bs * 0.30)))
-            n_al1_raw = max(1, int(round(bs * 0.05)))
-            n_aq2_raw = max(1, int(round(bs * 0.32)))
-            n_al2_raw = max(1, int(round(bs * 0.05)))
-            n_st2_raw = max(1, int(round(bs * 0.16)))
-            n_pr2_raw = (
-                max(1, int(round(bs * 0.06))) if avail["antigen_processing_cleavage"] > 0 else 0
-            )
-            n_bk2_raw = max(
-                1, bs - n_aq1_raw - n_al1_raw - n_aq2_raw - n_al2_raw - n_st2_raw - n_pr2_raw
-            )
-            counts["class1_quantitative_affinity"] = min(
-                avail["class1_quantitative_affinity"], n_aq1_raw
-            )
-            counts["class1_qualitative_binding"] = min(
-                avail["class1_qualitative_binding"], n_al1_raw
-            )
-            counts["class2_quantitative_affinity"] = min(
-                avail["class2_quantitative_affinity"], n_aq2_raw
-            )
-            counts["class2_qualitative_binding"] = min(
-                avail["class2_qualitative_binding"], n_al2_raw
-            )
-            if self._stab_capped_budget is not None and self._n_stab_steps > 0:
-                stab_elig_idx = max(1, step_i - self._b1)
-                counts["peptide_mhc_stability"] = self._scheduled_draws_for_step(
-                    self._stab_capped_budget, self._n_stab_steps, stab_elig_idx
-                )
-            else:
-                counts["peptide_mhc_stability"] = min(avail["peptide_mhc_stability"], n_st2_raw)
-            counts["antigen_processing_cleavage"] = min(
-                avail["antigen_processing_cleavage"], n_pr2_raw
-            )
-            counts["bulk_proteomics_digests"] = min(avail["bulk_proteomics_digests"], n_bk2_raw)
-            if cfg.use_wave10_shards:
-                if avail["yeast_display_binding"] > 0 and not cfg.suppress_raw_yeast:
-                    counts["yeast_display_binding"] = min(avail["yeast_display_binding"], 48)
-                sub_counts["w10_ms1_half"] = 12
-            if avail["pdb_crystal_registers"] > 0:
-                counts["pdb_crystal_registers"] = min(avail["pdb_crystal_registers"], 16)
-        else:
-            # Joint mode OR Progressive Stages 3 / 4 / 5
-            elut_elig_idx = max(1, step_i - self._b2) if self._use_progressive else step_i
-            stab_elig_idx = max(1, step_i - self._b1) if self._use_progressive else step_i
-            tc_elig_idx = max(1, step_i - self._b3) if self._use_progressive else step_i
-
-            if cfg.use_multipass_recipe:
-                n_elut_i = self._recipe_draw_for_elig_step("class1_elution_ms", elut_elig_idx)
-                n_elut_ii = self._recipe_draw_for_elig_step("class2_elution_ms", elut_elig_idx)
-                n_elut_untyped = (
-                    self._recipe_draw_for_elig_step("untyped_elution_ms", elut_elig_idx)
-                    if cfg.use_untyped_elution_ms
-                    else 0
-                )
-                n_aff_qi = self._recipe_draw_for_elig_step(
-                    "class1_quantitative_affinity", elut_elig_idx
-                )
-                n_aff_li = self._recipe_draw_for_elig_step(
-                    "class1_qualitative_binding", elut_elig_idx
-                )
-                n_aff_qii = self._recipe_draw_for_elig_step(
-                    "class2_quantitative_affinity", elut_elig_idx
-                )
-                n_aff_lii = self._recipe_draw_for_elig_step(
-                    "class2_qualitative_binding", elut_elig_idx
-                )
-                if self._stab_capped_budget is not None and self._n_stab_steps > 0:
-                    n_stab = self._scheduled_draws_for_step(
-                        self._stab_capped_budget, self._n_stab_steps, stab_elig_idx
-                    )
-                else:
-                    n_stab = self._recipe_draw_for_elig_step("peptide_mhc_stability", stab_elig_idx)
-                n_tc_i = (
-                    self._recipe_draw_for_elig_step("class1_tcell_response", tc_elig_idx)
-                    if stg["enable_tcell"]
-                    else 0
-                )
-                n_tc_ii = (
-                    self._recipe_draw_for_elig_step("class2_tcell_response", tc_elig_idx)
-                    if stg["enable_tcell"]
-                    else 0
-                )
-                n_proc = self._recipe_draw_for_elig_step("antigen_processing_cleavage", step_i)
-                n_bulk_recipe = self._recipe_draw_for_elig_step("bulk_proteomics_digests", step_i)
-            elif cfg.protected_core_famo:
-                n_elut_i = max(1, int(round(bs * (0.23 if cfg.boost_cls2_ba else 0.25))))
-                n_elut_ii = max(1, int(round(bs * (0.23 if cfg.boost_cls2_ba else 0.25))))
-                n_elut_untyped = (
-                    max(1, int(round(bs * 0.04)))
-                    if (cfg.use_untyped_elution_ms and avail["untyped_elution_ms"] > 0)
-                    else 0
-                )
-                n_aff_qi = max(1, int(round(bs * 0.14)))
-                n_aff_li = max(1, int(round(bs * 0.02)))
-                n_aff_qii = max(1, int(round(bs * (0.20 if cfg.boost_cls2_ba else 0.16))))
-                n_aff_lii = max(1, int(round(bs * 0.02)))
-                n_stab = max(1, int(round(bs * 0.08)))
-                n_tc_i = max(1, int(round(bs * 0.04))) if stg["enable_tcell"] else 0
-                n_tc_ii = max(1, int(round(bs * 0.03))) if stg["enable_tcell"] else 0
-                n_proc = (
-                    max(1, int(round(bs * 0.03))) if avail["antigen_processing_cleavage"] > 0 else 0
-                )
-                n_bulk_recipe = (
-                    max(16, int(round(bs * 0.02))) if avail["bulk_proteomics_digests"] > 0 else 0
-                )
-            else:
-                n_elut_i = max(1, int(round(bs * 0.22)))
-                n_elut_ii = max(1, int(round(bs * (0.22 if cfg.is_v8 else 0.20))))
-                n_elut_untyped = (
-                    max(1, int(round(bs * 0.04)))
-                    if (cfg.use_untyped_elution_ms and avail["untyped_elution_ms"] > 0)
-                    else 0
-                )
-                n_aff_qi = max(1, int(round(bs * 0.12)))
-                n_aff_li = max(1, int(round(bs * 0.03)))
-                n_aff_qii = max(1, int(round(bs * (0.14 if cfg.is_v8 else 0.11))))
-                n_aff_lii = max(1, int(round(bs * 0.03)))
-                n_stab = max(1, int(round(bs * (0.10 if cfg.is_v8 else 0.08))))
-                n_tc_i = max(1, int(round(bs * 0.07))) if stg["enable_tcell"] else 0
-                n_tc_ii = max(1, int(round(bs * 0.07))) if stg["enable_tcell"] else 0
-                proc_frac = 0.06 if int(cfg.q1_num_buckets) >= 5 else 0.04
-                n_proc = (
-                    max(1, int(round(bs * proc_frac)))
-                    if avail["antigen_processing_cleavage"] > 0
-                    else 0
-                )
-                n_bulk_recipe = 1
-
-            if not stg["enable_tcell"]:
-                extra_s3 = max(0, int(round(bs * 0.07)))
-                n_elut_i += extra_s3 // 3
-                n_elut_ii += extra_s3 // 3
-                n_aff_qii += extra_s3 - 2 * (extra_s3 // 3)
-
-            if cfg.use_multipass_recipe:
-                n_bulk = int(n_bulk_recipe)
-                used_prim = (
-                    n_elut_i
-                    + n_elut_ii
-                    + n_elut_untyped
-                    + n_aff_qi
-                    + n_aff_li
-                    + n_aff_qii
-                    + n_aff_lii
-                    + n_stab
-                    + n_tc_i
-                    + n_tc_ii
-                    + n_proc
-                    + n_bulk
-                )
-                surplus = max(0, bs - used_prim)
-                if surplus > 0:
-                    e1_plan = self._recipe_plans.get("class1_elution_ms")
-                    e2_plan = self._recipe_plans.get("class2_elution_ms")
-                    e1_uncapped = e1_plan is None or e1_plan.max_total_draws is None
-                    e2_uncapped = e2_plan is None or e2_plan.max_total_draws is None
-                    if e1_uncapped and e2_uncapped:
-                        n_elut_i += surplus // 2
-                        n_elut_ii += surplus - (surplus // 2)
-                    elif e1_uncapped:
-                        n_elut_i += surplus
-                    elif e2_uncapped:
-                        n_elut_ii += surplus
-            else:
-                n_bulk = max(
-                    1,
-                    bs
-                    - n_elut_i
-                    - n_elut_ii
-                    - n_elut_untyped
-                    - n_aff_qi
-                    - n_aff_li
-                    - n_aff_qii
-                    - n_aff_lii
-                    - n_stab
-                    - n_tc_i
-                    - n_tc_ii
-                    - n_proc,
-                )
-
-            if float(cfg.enzyme_contrast_weight) > 0.0 and avail["bulk_proteomics_digests"] > 0:
-                n_bulk = max(16, n_bulk)
-
-            counts["class1_elution_ms"] = min(avail["class1_elution_ms"], n_elut_i)
-            counts["class2_elution_ms"] = min(avail["class2_elution_ms"], n_elut_ii)
-            counts["untyped_elution_ms"] = (
-                min(avail["untyped_elution_ms"], n_elut_untyped)
+        if cfg.use_multipass_recipe:
+            n_elut_i = self._recipe_draw_for_elig_step("class1_elution_ms", step_i)
+            n_elut_ii = self._recipe_draw_for_elig_step("class2_elution_ms", step_i)
+            n_elut_untyped = (
+                self._recipe_draw_for_elig_step("untyped_elution_ms", step_i)
                 if cfg.use_untyped_elution_ms
                 else 0
             )
-            counts["class1_quantitative_affinity"] = min(
-                avail["class1_quantitative_affinity"], n_aff_qi
+            n_aff_qi = self._recipe_draw_for_elig_step("class1_quantitative_affinity", step_i)
+            n_aff_li = self._recipe_draw_for_elig_step("class1_qualitative_binding", step_i)
+            n_aff_qii = self._recipe_draw_for_elig_step("class2_quantitative_affinity", step_i)
+            n_aff_lii = self._recipe_draw_for_elig_step("class2_qualitative_binding", step_i)
+            n_stab = self._recipe_draw_for_elig_step("peptide_mhc_stability", step_i)
+            n_tc_i = self._recipe_draw_for_elig_step("class1_tcell_response", step_i)
+            n_tc_ii = self._recipe_draw_for_elig_step("class2_tcell_response", step_i)
+            n_proc = self._recipe_draw_for_elig_step("antigen_processing_cleavage", step_i)
+            n_bulk_recipe = self._recipe_draw_for_elig_step("bulk_proteomics_digests", step_i)
+        elif cfg.protected_core_famo:
+            n_elut_i = max(1, int(round(bs * (0.23 if cfg.boost_cls2_ba else 0.25))))
+            n_elut_ii = max(1, int(round(bs * (0.23 if cfg.boost_cls2_ba else 0.25))))
+            n_elut_untyped = (
+                max(1, int(round(bs * 0.04)))
+                if (cfg.use_untyped_elution_ms and avail["untyped_elution_ms"] > 0)
+                else 0
             )
-            counts["class1_qualitative_binding"] = min(
-                avail["class1_qualitative_binding"], n_aff_li
+            n_aff_qi = max(1, int(round(bs * 0.14)))
+            n_aff_li = max(1, int(round(bs * 0.02)))
+            n_aff_qii = max(1, int(round(bs * (0.20 if cfg.boost_cls2_ba else 0.16))))
+            n_aff_lii = max(1, int(round(bs * 0.02)))
+            n_stab = max(1, int(round(bs * 0.08)))
+            n_tc_i = max(1, int(round(bs * 0.04)))
+            n_tc_ii = max(1, int(round(bs * 0.03)))
+            n_proc = (
+                max(1, int(round(bs * 0.03))) if avail["antigen_processing_cleavage"] > 0 else 0
             )
-            counts["class2_quantitative_affinity"] = min(
-                avail["class2_quantitative_affinity"], n_aff_qii
+            n_bulk_recipe = (
+                max(16, int(round(bs * 0.02))) if avail["bulk_proteomics_digests"] > 0 else 0
             )
-            counts["class2_qualitative_binding"] = min(
-                avail["class2_qualitative_binding"], n_aff_lii
+        else:
+            n_elut_i = max(1, int(round(bs * 0.22)))
+            n_elut_ii = max(1, int(round(bs * (0.22 if cfg.is_v8 else 0.20))))
+            n_elut_untyped = (
+                max(1, int(round(bs * 0.04)))
+                if (cfg.use_untyped_elution_ms and avail["untyped_elution_ms"] > 0)
+                else 0
             )
-            counts["peptide_mhc_stability"] = min(avail["peptide_mhc_stability"], n_stab)
-            counts["class1_tcell_response"] = min(avail["class1_tcell_response"], n_tc_i)
-            counts["class2_tcell_response"] = min(avail["class2_tcell_response"], n_tc_ii)
-            counts["antigen_processing_cleavage"] = min(
-                avail["antigen_processing_cleavage"], n_proc
+            n_aff_qi = max(1, int(round(bs * 0.12)))
+            n_aff_li = max(1, int(round(bs * 0.03)))
+            n_aff_qii = max(1, int(round(bs * (0.14 if cfg.is_v8 else 0.11))))
+            n_aff_lii = max(1, int(round(bs * 0.03)))
+            n_stab = max(1, int(round(bs * (0.10 if cfg.is_v8 else 0.08))))
+            n_tc_i = max(1, int(round(bs * 0.07)))
+            n_tc_ii = max(1, int(round(bs * 0.07)))
+            proc_frac = 0.06 if int(cfg.q1_num_buckets) >= 5 else 0.04
+            n_proc = (
+                max(1, int(round(bs * proc_frac)))
+                if avail["antigen_processing_cleavage"] > 0
+                else 0
             )
-            counts["bulk_proteomics_digests"] = min(avail["bulk_proteomics_digests"], n_bulk)
+            n_bulk_recipe = 1
 
-            # Auxiliary streams gated by stage and configured CLI overrides
-            if stg["enable_tcr"] and avail["paired_tcr_recognition"] > 0:
-                n_tp = max(1, int(round(int(cfg.tcr_paired_batch_size) * aux_scale)))
-                counts["paired_tcr_recognition"] = min(avail["paired_tcr_recognition"], n_tp)
-            if cfg.use_wave10_shards:
-                if avail["yeast_display_binding"] > 0 and not cfg.suppress_raw_yeast:
-                    n_yeast_base = (
-                        72 if cfg.use_multipass_recipe else (48 if cfg.protected_core_famo else 80)
-                    )
-                    n_yeast = max(1, int(round(n_yeast_base * aux_scale)))
-                    counts["yeast_display_binding"] = min(avail["yeast_display_binding"], n_yeast)
-                sub_counts["w10_ms1_half"] = max(1, int(round(16 * aux_scale)))
-                if (
-                    avail["nk_receptor_binding"] > 0
-                    and stg["enable_tcell"]
-                    and not cfg.suppress_raw_nk
-                ):
-                    n_nk = max(1, int(round((24 if cfg.protected_core_famo else 32) * aux_scale)))
-                    counts["nk_receptor_binding"] = min(avail["nk_receptor_binding"], n_nk)
-                if self._qabund_w10_rows > 0 and not cfg.suppress_raw_qms:
-                    n_qa = max(1, int(round((16 if cfg.protected_core_famo else 24) * aux_scale)))
-                    sub_counts["qabund_w10"] = min(self._qabund_w10_rows, n_qa)
-            if (
-                cfg.use_wave11_shards
-                and stg["enable_wave11_intensity"]
-                and self._w11_run_count > 0
-                and not cfg.suppress_raw_qms
-            ):
-                sub_counts["w11_runs"] = min(self._w11_run_count, max(2, int(round(2 * aux_scale))))
-            w11_rows_exact = 0
-            if sub_counts["w11_runs"] > 0 and self._w11_run_capped_lens:
-                if len(set(self._w11_run_capped_lens)) == 1:
-                    w11_rows_exact = sub_counts["w11_runs"] * self._w11_run_capped_lens[0]
-            counts["quantitative_ms_abundance"] = sub_counts["qabund_w10"] + w11_rows_exact
+        if cfg.use_multipass_recipe:
+            n_bulk = int(n_bulk_recipe)
+            used_prim = (
+                n_elut_i
+                + n_elut_ii
+                + n_elut_untyped
+                + n_aff_qi
+                + n_aff_li
+                + n_aff_qii
+                + n_aff_lii
+                + n_stab
+                + n_tc_i
+                + n_tc_ii
+                + n_proc
+                + n_bulk
+            )
+            surplus = max(0, bs - used_prim)
+            if surplus > 0:
+                e1_plan = self._recipe_plans.get("class1_elution_ms")
+                e2_plan = self._recipe_plans.get("class2_elution_ms")
+                e1_uncapped = e1_plan is None or e1_plan.max_total_draws is None
+                e2_uncapped = e2_plan is None or e2_plan.max_total_draws is None
+                if e1_uncapped and e2_uncapped:
+                    n_elut_i += surplus // 2
+                    n_elut_ii += surplus - (surplus // 2)
+                elif e1_uncapped:
+                    n_elut_i += surplus
+                elif e2_uncapped:
+                    n_elut_ii += surplus
+        else:
+            n_bulk = max(
+                1,
+                bs
+                - n_elut_i
+                - n_elut_ii
+                - n_elut_untyped
+                - n_aff_qi
+                - n_aff_li
+                - n_aff_qii
+                - n_aff_lii
+                - n_stab
+                - n_tc_i
+                - n_tc_ii
+                - n_proc,
+            )
 
-            if cfg.use_wave11_shards and self._w11_phys_all_rows > 0:
-                if cfg.balanced_wave11_phys:
-                    n_phys = max(32, int(round(32 * aux_scale)))
-                    counts["ms_retention_time"] = min(avail["ms_retention_time"], n_phys)
-                    counts["ms_ion_mobility"] = min(avail["ms_ion_mobility"], n_phys)
-                else:
-                    sub_counts["w11_phys_all"] = min(self._w11_phys_all_rows, 24)
-                    if avail["ms_retention_time"] > 0 and avail["ms_ion_mobility"] == 0:
-                        counts["ms_retention_time"] = sub_counts["w11_phys_all"]
-                    elif avail["ms_ion_mobility"] > 0 and avail["ms_retention_time"] == 0:
-                        counts["ms_ion_mobility"] = sub_counts["w11_phys_all"]
+        if float(cfg.enzyme_contrast_weight) > 0.0 and avail["bulk_proteomics_digests"] > 0:
+            n_bulk = max(16, n_bulk)
 
-            aux_k = max(1, int(cfg.aux_every_k_steps))
-            run_aux_step = (aux_k <= 1) or (((step_i - 1) % aux_k) == 0)
-            if avail["pdb_crystal_registers"] > 0:
-                counts["pdb_crystal_registers"] = min(avail["pdb_crystal_registers"], 16)
-            if run_aux_step and avail["apc_perturbation_contrasts"] > 0:
-                n_apc = max(1, int(round(int(cfg.apc_batch_size) * aux_scale)))
-                counts["apc_perturbation_contrasts"] = min(
-                    avail["apc_perturbation_contrasts"], n_apc
+        counts["class1_elution_ms"] = min(avail["class1_elution_ms"], n_elut_i)
+        counts["class2_elution_ms"] = min(avail["class2_elution_ms"], n_elut_ii)
+        counts["untyped_elution_ms"] = (
+            min(avail["untyped_elution_ms"], n_elut_untyped) if cfg.use_untyped_elution_ms else 0
+        )
+        counts["class1_quantitative_affinity"] = min(
+            avail["class1_quantitative_affinity"], n_aff_qi
+        )
+        counts["class1_qualitative_binding"] = min(avail["class1_qualitative_binding"], n_aff_li)
+        counts["class2_quantitative_affinity"] = min(
+            avail["class2_quantitative_affinity"], n_aff_qii
+        )
+        counts["class2_qualitative_binding"] = min(avail["class2_qualitative_binding"], n_aff_lii)
+        counts["peptide_mhc_stability"] = min(avail["peptide_mhc_stability"], n_stab)
+        counts["class1_tcell_response"] = min(avail["class1_tcell_response"], n_tc_i)
+        counts["class2_tcell_response"] = min(avail["class2_tcell_response"], n_tc_ii)
+        counts["antigen_processing_cleavage"] = min(avail["antigen_processing_cleavage"], n_proc)
+        counts["bulk_proteomics_digests"] = min(avail["bulk_proteomics_digests"], n_bulk)
+
+        # Auxiliary streams gated by configured CLI overrides
+        if avail["paired_tcr_recognition"] > 0:
+            n_tp = max(1, int(round(int(cfg.tcr_paired_batch_size) * aux_scale)))
+            counts["paired_tcr_recognition"] = min(avail["paired_tcr_recognition"], n_tp)
+        if cfg.use_wave10_shards:
+            if avail["yeast_display_binding"] > 0 and not cfg.suppress_raw_yeast:
+                n_yeast_base = (
+                    72 if cfg.use_multipass_recipe else (48 if cfg.protected_core_famo else 80)
                 )
+                n_yeast = max(1, int(round(n_yeast_base * aux_scale)))
+                counts["yeast_display_binding"] = min(avail["yeast_display_binding"], n_yeast)
+            sub_counts["w10_ms1_half"] = max(1, int(round(16 * aux_scale)))
+            if avail["nk_receptor_binding"] > 0 and not cfg.suppress_raw_nk:
+                n_nk = max(1, int(round((24 if cfg.protected_core_famo else 32) * aux_scale)))
+                counts["nk_receptor_binding"] = min(avail["nk_receptor_binding"], n_nk)
+            if self._qabund_w10_rows > 0 and not cfg.suppress_raw_qms:
+                n_qa = max(1, int(round((16 if cfg.protected_core_famo else 24) * aux_scale)))
+                sub_counts["qabund_w10"] = min(self._qabund_w10_rows, n_qa)
+        if cfg.use_wave11_shards and self._w11_run_count > 0 and not cfg.suppress_raw_qms:
+            sub_counts["w11_runs"] = min(self._w11_run_count, max(2, int(round(2 * aux_scale))))
+        w11_rows_exact = 0
+        if sub_counts["w11_runs"] > 0 and self._w11_run_capped_lens:
+            if len(set(self._w11_run_capped_lens)) == 1:
+                w11_rows_exact = sub_counts["w11_runs"] * self._w11_run_capped_lens[0]
+        counts["quantitative_ms_abundance"] = sub_counts["qabund_w10"] + w11_rows_exact
+
+        if cfg.use_wave11_shards and self._w11_phys_all_rows > 0:
+            if cfg.balanced_wave11_phys:
+                n_phys = max(32, int(round(32 * aux_scale)))
+                counts["ms_retention_time"] = min(avail["ms_retention_time"], n_phys)
+                counts["ms_ion_mobility"] = min(avail["ms_ion_mobility"], n_phys)
+            else:
+                sub_counts["w11_phys_all"] = min(self._w11_phys_all_rows, 24)
+                if avail["ms_retention_time"] > 0 and avail["ms_ion_mobility"] == 0:
+                    counts["ms_retention_time"] = sub_counts["w11_phys_all"]
+                elif avail["ms_ion_mobility"] > 0 and avail["ms_retention_time"] == 0:
+                    counts["ms_ion_mobility"] = sub_counts["w11_phys_all"]
 
         aux_k = max(1, int(cfg.aux_every_k_steps))
         run_aux_step = (aux_k <= 1) or (((step_i - 1) % aux_k) == 0)
+        if avail["pdb_crystal_registers"] > 0:
+            counts["pdb_crystal_registers"] = min(avail["pdb_crystal_registers"], 16)
+        if run_aux_step and avail["apc_perturbation_contrasts"] > 0:
+            n_apc = max(1, int(round(int(cfg.apc_batch_size) * aux_scale)))
+            counts["apc_perturbation_contrasts"] = min(avail["apc_perturbation_contrasts"], n_apc)
 
-        # Pair / contrast streams shared across stages (each gated by its own stage flag)
+        # Pair / contrast streams
         if (
             run_aux_step
             and cfg.use_wave11_shards
@@ -767,12 +524,11 @@ class RunnerBatchAllocator:
         if (
             run_aux_step
             and float(cfg.nested_consistency_weight) > 0.0
-            and stg["enable_elution"]
             and avail["class2_nested_set_pairs"] > 0
         ):
             n_nested = max(1, int(round(int(cfg.nested_batch_pairs) * aux_scale)))
             counts["class2_nested_set_pairs"] = min(avail["class2_nested_set_pairs"], n_nested)
-        if run_aux_step and stg["enable_q0"] and float(cfg.quant_allele_diff_weight) > 0.0:
+        if run_aux_step and float(cfg.quant_allele_diff_weight) > 0.0:
             if self._qad_i_rows > 0 and int(cfg.quant_allele_diff_pairs_i) > 0:
                 n_qad_i = max(1, int(round(int(cfg.quant_allele_diff_pairs_i) * aux_scale)))
                 sub_counts["qad_i"] = min(self._qad_i_rows, n_qad_i)

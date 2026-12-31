@@ -33,7 +33,6 @@ from presto.training.train_v8 import (
     build_v8_optimizer,
     compute_v8_allele_swap_loss,
     compute_v8_enzyme_contrast_loss,
-    compute_v8_mhc_pretrain_loss,
     compute_v8_nested_consistency_loss,
     compute_v8_tcr_infonce_loss,
     train_step_v8,
@@ -123,7 +122,6 @@ def _base_v9_cfg(
     q5_tcr_kir_rim: bool = True,
     coupled_boltzmann_kd: bool = True,
     boltzmann_em_energy: bool = False,
-    use_lean_aligned_encoder: bool = False,
 ) -> PrestoV8Config:
     return PrestoV8Config(
         d_model=d_model,
@@ -146,7 +144,6 @@ def _base_v9_cfg(
         topology_gated_aff_offset=True,
         coupled_boltzmann_kd=coupled_boltzmann_kd,
         boltzmann_em_energy=boltzmann_em_energy,
-        use_lean_aligned_encoder=use_lean_aligned_encoder,
         enable_identity_heads=True,
     )
 
@@ -205,7 +202,6 @@ def test_plain_english_naming_hygiene_and_backward_compatibility() -> None:
     assert model.binding_head is model.q0_sliding_head
     assert model.tcr_kir_rim_encoder is model.q5_rim_encoder
     assert model.ms_encoder is model.ms_backbone
-    assert model.protein_encoder is None
 
     v9 = PrestoV9Unified(model, checkpoint_id="naming_test")
     s_no_tcr = Sample("s_no_tcr", peptide="GILGFVFTL", mhc=(a2,), coreceptor="CD8")
@@ -348,49 +344,8 @@ def test_boltzmann_em_energy_fixes_openness_cap_entropy_bias_and_beta_leak(
     assert math.isclose(ans.value, float(fb_flat["primary_mu"][1].item()), abs_tol=1e-5)
 
 
-def test_lean_aligned_encoder_param_savings_and_full_training_loop(tmp_path: Path) -> None:
-    # 1. Config validation rejects incompatible q0_arch or non-IMGT grid mode
-    with pytest.raises(ValueError, match="use_lean_aligned_encoder=True requires"):
-        PrestoV8Config(
-            q0_arch="sliding_softpocket_fixed",
-            groove_grid_mode="binding_groove",
-            use_lean_aligned_encoder=True,
-        )
-    with pytest.raises(ValueError, match="use_lean_aligned_encoder=True requires"):
-        PrestoV8Config(
-            q0_arch="sliding_softpocket",
-            groove_grid_mode="resample",
-            use_lean_aligned_encoder=True,
-        )
-
-    # 2. Parameter reduction check at real M_5.3M scale (d=256, n_layers=4, d_ff=1024)
-    full_m = PrestoV8(
-        _base_v9_cfg(
-            d_model=256,
-            n_layers=4,
-            n_heads=8,
-            d_ff=1024,
-            boltzmann_em_energy=True,
-            use_lean_aligned_encoder=False,
-        )
-    )
-    lean_m = PrestoV8(
-        _base_v9_cfg(
-            d_model=256,
-            n_layers=4,
-            n_heads=8,
-            d_ff=1024,
-            boltzmann_em_energy=True,
-            use_lean_aligned_encoder=True,
-        )
-    )
-    n_full = sum(p.numel() for p in full_m.parameters())
-    n_lean = sum(p.numel() for p in lean_m.parameters())
-    assert n_full - n_lean > 1_800_000, f"Expected >1.8M param reduction, got {n_full - n_lean:,}"
-    assert lean_m.protein_encoder is lean_m.aux_protein_encoder
-    assert lean_m.protein_encoder is not None
-
-    # 3. Full small-d end-to-end training + aux losses + Muon-AdamW + parity + checkpoint round-trip
+def test_v9_full_training_loop_and_aux_losses(tmp_path: Path) -> None:
+    # Full small-d end-to-end training + aux losses + Muon-AdamW + parity + checkpoint round-trip
     torch.manual_seed(11)
     cfg = _base_v9_cfg(
         d_model=64,
@@ -400,14 +355,13 @@ def test_lean_aligned_encoder_param_savings_and_full_training_loop(tmp_path: Pat
         groove_grid_mode="binding_groove",
         q5_tcr_kir_rim=True,
         boltzmann_em_energy=True,
-        use_lean_aligned_encoder=True,
     )
     model = PrestoV8(cfg)
     catalog = [_mhc_a2(), _mhc_b7(), _mhc_dr1(), _mhc_dr4()]
     receipt = initialize_v8_structural_priors(model, catalog)
     assert receipt["blosum_applied"] and receipt["geom_ridge_applied"]
 
-    a2, b7, dr1, dr4 = _mhc_a2(), _mhc_b7(), _mhc_dr1(), _mhc_dr4()
+    a2, dr1 = _mhc_a2(), _mhc_dr1()
     rows = [
         Observation(
             observation_id="ic1",
@@ -484,7 +438,7 @@ def test_lean_aligned_encoder_param_savings_and_full_training_loop(tmp_path: Pat
         ),
     ]
 
-    # Verify ridge init holds through lean aux_protein_encoder
+    # Verify ridge init holds cleanly
     model.eval()
     fb0 = model.forward_batch(rows[:3], compute_receptors=True)
     geom0 = fb0["binding"]["geom"]
@@ -536,24 +490,12 @@ def test_lean_aligned_encoder_param_savings_and_full_training_loop(tmp_path: Pat
     )
     l_tcr, _ = compute_v8_tcr_infonce_loss(model, [rows[3], rows[4]])
     l_enz, _ = compute_v8_enzyme_contrast_loss(model, [rows[5], rows[6]])
-    l_mhc, _ = compute_v8_mhc_pretrain_loss(model, [a2, b7, dr1, dr4])
-    for loss_t in (l_swap, l_nest, l_tcr, l_enz, l_mhc):
+    for loss_t in (l_swap, l_nest, l_tcr, l_enz):
         assert loss_t is not None and torch.isfinite(loss_t)
-    assert (
-        l_swap is not None
-        and l_nest is not None
-        and l_tcr is not None
-        and l_enz is not None
-        and l_mhc is not None
-    )
-    (l_swap + l_nest + l_tcr + l_enz + l_mhc).backward()
+    assert l_swap is not None and l_nest is not None and l_tcr is not None and l_enz is not None
+    (l_swap + l_nest + l_tcr + l_enz).backward()
     gnorms = v8_stage_grad_norms(model)
     assert gnorms["grad_encoder"] > 0.0 and gnorms["grad_binding"] > 0.0
-    assert model.aux_protein_encoder is not None
-    assert any(
-        p.grad is not None and p.grad.abs().max().item() > 0.0
-        for p in model.aux_protein_encoder.parameters()
-    )
     assert model.q5_rim_encoder is not None
     assert any(
         p.grad is not None and p.grad.abs().max().item() > 0.0

@@ -6,7 +6,7 @@ Provides 100% vectorized, zero-allele-loop, ``torch.compile``-friendly building 
   - Openness-gated bounded dual-terminus peptide features (``DualTerminusEncoder``)
   - Global-to-local ``(z_pep_global, z_mhc_global)`` AdaLN conditioning (``GlobalSummaryAdaLN``)
   - Canonical IMGT MHC groove 3D/structural coordinates (``build_imgt_groove_coords``,
-    ``build_imgt_groove_3d_tensors``, ``Groove3DRBFBias``, ``GrooveCrossChainBlock``)
+    ``build_imgt_groove_3d_tensors``, ``Groove3DRBFBias``)
   - Core-relative peptide positional frames (``CoreRelativePositionEncoder``)
   - Residue-level PFR <-> MHC groove-rim cross-attention (``PFRGrooveRimAttention``)
 """
@@ -496,62 +496,6 @@ class Groove3DRBFBias(nn.Module):
         return out
 
 
-class GrooveCrossChainBlock(nn.Module):
-    """Pre-LN QK-Norm + optional 3D pairwise distance-biased groove Transformer block."""
-
-    def __init__(
-        self,
-        d_model: int,
-        n_heads: int,
-        d_ff: int,
-        *,
-        dropout: float = 0.1,
-        use_3d_pair_bias: bool = True,
-        use_rmsnorm: bool = True,
-    ) -> None:
-        super().__init__()
-        self.n_heads = int(n_heads)
-        self.dh = d_model // self.n_heads
-        self.sa_norm = make_norm_layer(d_model, use_rmsnorm=use_rmsnorm)
-        self.qkv = nn.Linear(d_model, 3 * d_model)
-        self.q_qk_norm = nn.RMSNorm(self.dh, eps=1e-6)
-        self.k_qk_norm = nn.RMSNorm(self.dh, eps=1e-6)
-        self.out_proj = nn.Linear(d_model, d_model)
-        self.drop1 = nn.Dropout(dropout)
-        self.pair_rbf: Groove3DRBFBias | None = (
-            Groove3DRBFBias(self.n_heads) if use_3d_pair_bias else None
-        )
-        self.ffn_norm = make_norm_layer(d_model, use_rmsnorm=use_rmsnorm)
-        self.w_gate = nn.Linear(d_model, d_ff)
-        self.w_up = nn.Linear(d_model, d_ff)
-        self.w_down = nn.Linear(d_ff, d_model)
-        self.drop2 = nn.Dropout(dropout)
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        *,
-        dist_pair: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        bs, k_len, d = x.shape
-        xn = self.sa_norm(x)
-        q, k, v = self.qkv(xn).chunk(3, dim=-1)
-        q = self.q_qk_norm(q.view(bs, k_len, self.n_heads, self.dh).transpose(1, 2))
-        k = self.k_qk_norm(k.view(bs, k_len, self.n_heads, self.dh).transpose(1, 2))
-        v = v.view(bs, k_len, self.n_heads, self.dh).transpose(1, 2)
-        attn_bias: torch.Tensor | None = None
-        if self.pair_rbf is not None and dist_pair is not None:
-            # [K, K, H] -> [1, H, K, K]
-            attn_bias = self.pair_rbf(dist_pair).permute(2, 0, 1).unsqueeze(0).to(dtype=q.dtype)
-        out = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=attn_bias, dropout_p=self.drop1.p if self.training else 0.0
-        )
-        x = x + self.drop1(self.out_proj(out.transpose(1, 2).reshape(bs, k_len, d)))
-        fn = self.ffn_norm(x)
-        x = x + self.drop2(self.w_down(F.silu(self.w_gate(fn)) * self.w_up(fn)))
-        return x
-
-
 def build_imgt_groove_coords(
     n_grid: int,
     groove_grid_slots: tuple[tuple[str, int | str], ...] = (),
@@ -716,11 +660,9 @@ class DualTerminusEncoder(nn.Module):
         d_model: int,
         *,
         suppress_open_groove: bool = False,
-        discrete_closed_slots: bool = False,
     ) -> None:
         super().__init__()
         self.suppress_open_groove = bool(suppress_open_groove)
-        self.discrete_closed_slots = bool(discrete_closed_slots)
         out_closed = nn.Linear(d_model, d_model)
         out_open = nn.Linear(d_model, d_model)
         self.proj_closed = nn.Sequential(nn.Linear(7, d_model), nn.GELU(), out_closed)
@@ -730,18 +672,6 @@ class DualTerminusEncoder(nn.Module):
         nn.init.zeros_(out_closed.bias)
         nn.init.normal_(out_open.weight, std=0.05)
         nn.init.zeros_(out_open.bias)
-        if self.discrete_closed_slots:
-            # High-resolution closed-groove N-term (P1..P6, P7+), C-term (PΩ..PΩ-5, PΩ-6+),
-            # and peptide-length (<8, 8..14, >=15) orthogonal embeddings (exact 0 on Class II).
-            self.closed_n_slot_emb: nn.Embedding | None = nn.Embedding(7, d_model)
-            self.closed_c_slot_emb: nn.Embedding | None = nn.Embedding(7, d_model)
-            self.closed_len_emb: nn.Embedding | None = nn.Embedding(9, d_model)
-            for emb_m in (self.closed_n_slot_emb, self.closed_c_slot_emb, self.closed_len_emb):
-                nn.init.normal_(emb_m.weight, std=0.05)
-        else:
-            self.closed_n_slot_emb = None
-            self.closed_c_slot_emb = None
-            self.closed_len_emb = None
 
     def forward(
         self,
@@ -755,21 +685,6 @@ class DualTerminusEncoder(nn.Module):
         dt = p_valid.dtype
         feats = compute_dual_terminus_features(pep_lens, max_p, dtype=dt)
         closed_emb = self.proj_closed(feats)
-        if (
-            self.closed_n_slot_emb is not None
-            and self.closed_c_slot_emb is not None
-            and self.closed_len_emb is not None
-        ):
-            pos = get_cached_arange(max_p, device=pep_lens.device, dtype=torch.long).unsqueeze(0)
-            dn_idx = pos.clamp(0, 6).expand(pep_lens.size(0), max_p)
-            dc_idx = (pep_lens.unsqueeze(1) - 1 - pos).clamp(0, 6)
-            len_idx = (pep_lens - 7).clamp(0, 8)
-            closed_emb = (
-                closed_emb
-                + self.closed_n_slot_emb(dn_idx).to(dtype=dt)
-                + self.closed_c_slot_emb(dc_idx).to(dtype=dt)
-                + self.closed_len_emb(len_idx).to(dtype=dt).unsqueeze(1)
-            )
         oa = open_prob_pair.to(dtype=dt).view(-1, 1, 1)
         if self.suppress_open_groove:
             # Never bake N/C-terminal absolute coordinates into open-groove Class II peptides:
@@ -875,7 +790,6 @@ class RoPESelfAttentionBlock(nn.Module):
 
 VALID_PFR_POS_MODES: tuple[str, ...] = (
     "default",
-    "discrete_slots",
     "exp_decay_hbond",
 )
 
@@ -894,7 +808,6 @@ class PFRGrooveRimAttention(nn.Module):
         n_heads: int = 4,
         dropout: float = 0.1,
         *,
-        core_relative_pfr_pos: bool = False,
         pfr_pos_mode: str = "default",
         use_qk_norm: bool = False,
         use_rmsnorm: bool = False,
@@ -907,14 +820,11 @@ class PFRGrooveRimAttention(nn.Module):
         self.use_rmsnorm = bool(use_rmsnorm)
         self.use_3d_rim_bias = bool(use_3d_rim_bias)
         eff_mode = str(pfr_pos_mode or "default").strip()
-        if eff_mode == "default" and bool(core_relative_pfr_pos):
-            eff_mode = "discrete_slots"
         if eff_mode not in VALID_PFR_POS_MODES:
             raise ValueError(
                 f"Unknown pfr_pos_mode={eff_mode!r}; expected one of {VALID_PFR_POS_MODES}"
             )
         self.pfr_pos_mode = eff_mode
-        self.core_relative_pfr_pos = eff_mode == "discrete_slots"
         self.q_norm = make_norm_layer(d_model, use_rmsnorm=self.use_rmsnorm)
         self.kv_norm = make_norm_layer(d_model, use_rmsnorm=self.use_rmsnorm)
         self.q_proj = nn.Linear(d_model, d_model)
@@ -933,34 +843,6 @@ class PFRGrooveRimAttention(nn.Module):
         self.c_dist_proj = nn.Linear(1, d_model)
         self.n_fuse = nn.Linear(d_model, d_model)
         self.c_fuse = nn.Linear(d_model, d_model)
-        if self.pfr_pos_mode == "discrete_slots":
-            # Explicit core-relative PFR slots: N-flank {P-1, P-2, P-3+}, C-flank {P10, P11, P12+}
-            # Zero-initialized residual projections preserve exact Step-0 behavior.
-            self.n_rel_slot_emb: nn.Parameter | None = nn.Parameter(torch.randn(3, d_model) * 0.05)
-            self.c_rel_slot_emb: nn.Parameter | None = nn.Parameter(torch.randn(3, d_model) * 0.05)
-            n_cr_out = nn.Linear(d_model, d_model)
-            c_cr_out = nn.Linear(d_model, d_model)
-            nn.init.zeros_(n_cr_out.weight)
-            nn.init.zeros_(n_cr_out.bias)
-            nn.init.zeros_(c_cr_out.weight)
-            nn.init.zeros_(c_cr_out.bias)
-            self.n_core_rel_fuse: nn.Sequential | None = nn.Sequential(
-                nn.LayerNorm(3 * d_model + 4),
-                nn.Linear(3 * d_model + 4, d_model),
-                nn.GELU(),
-                n_cr_out,
-            )
-            self.c_core_rel_fuse: nn.Sequential | None = nn.Sequential(
-                nn.LayerNorm(3 * d_model + 4),
-                nn.Linear(3 * d_model + 4, d_model),
-                nn.GELU(),
-                c_cr_out,
-            )
-        else:
-            self.n_rel_slot_emb = None
-            self.c_rel_slot_emb = None
-            self.n_core_rel_fuse = None
-            self.c_core_rel_fuse = None
         if self.pfr_pos_mode == "exp_decay_hbond":
             # Continuous multi-scale exponential-decay rim kernels (init decay rates 0.15, 0.50,
             # 1.50 via softplus) + dedicated conserved P-1 / P10 H-bond contact readout (M3b).
@@ -1194,81 +1076,6 @@ class PFRGrooveRimAttention(nn.Module):
 
         if layout is not None:
             if (
-                self.core_relative_pfr_pos
-                and self.n_rel_slot_emb is not None
-                and self.c_rel_slot_emb is not None
-                and self.n_core_rel_fuse is not None
-                and self.c_core_rel_fuse is not None
-            ):
-                # Extract explicit P-1, P-2, P-3+ and P10, P11, P12+ in ONE fused projection!
-                w_pm1 = (n_mask & ((dist_n_raw - 1.0).abs() < 0.5)).float()
-                w_pm2 = (n_mask & ((dist_n_raw - 2.0).abs() < 0.5)).float()
-                w_pm3p_raw = (n_mask & (dist_n_raw >= 2.5)).float() * torch.exp(
-                    -0.35 * (dist_n - 3.0).clamp_min(0.0)
-                )
-                w_pm3p = w_pm3p_raw / w_pm3p_raw.sum(dim=1, keepdim=True).clamp_min(1e-6)
-                w_p10 = (c_mask & ((dist_c_raw - 1.0).abs() < 0.5)).float()
-                w_p11 = (c_mask & ((dist_c_raw - 2.0).abs() < 0.5)).float()
-                w_p12p_raw = (c_mask & (dist_c_raw >= 2.5)).float() * torch.exp(
-                    -0.35 * (dist_c - 3.0).clamp_min(0.0)
-                )
-                w_p12p = w_p12p_raw / w_p12p_raw.sum(dim=1, keepdim=True).clamp_min(1e-6)
-
-                templates = torch.stack(
-                    (
-                        w_n_norm,
-                        w_c_norm,
-                        w_pm1.to(dtype=dt),
-                        w_pm2.to(dtype=dt),
-                        w_pm3p.to(dtype=dt),
-                        w_p10.to(dtype=dt),
-                        w_p11.to(dtype=dt),
-                        w_p12p.to(dtype=dt),
-                    ),
-                    dim=1,
-                )
-                pooled = layout.project(p_rim, templates)
-                fin_fn = (
-                    self._compiled_finalize
-                    if self._compiled_finalize is not None
-                    else self._finalize_pfr_impl
-                )
-                z_n, z_c = fin_fn(
-                    pooled[:, 0], pooled[:, 1], n_cnt, c_cnt, pfr_n_scale, pfr_c_scale
-                )
-                p_dt = z_n.dtype
-                has_n1 = (n_cnt >= 0.5).to(dtype=p_dt)
-                has_n2 = (n_cnt >= 1.5).to(dtype=p_dt)
-                has_n3 = (n_cnt >= 2.5).to(dtype=p_dt)
-                n_emb = self.n_rel_slot_emb.to(dtype=p_dt)
-                n_s1 = (pooled[:, 2].to(dtype=p_dt) + n_emb[0]) * has_n1
-                n_s2 = (pooled[:, 3].to(dtype=p_dt) + n_emb[1]) * has_n2
-                n_s3 = (pooled[:, 4].to(dtype=p_dt) + n_emb[2]) * has_n3
-                n_cr_in = torch.cat(
-                    (n_s1, n_s2, n_s3, has_n1, has_n2, has_n3, torch.log1p(n_cnt).to(dtype=p_dt)),
-                    dim=-1,
-                )
-                z_n = z_n + self.n_core_rel_fuse(n_cr_in) * has_n1 * pfr_n_scale.to(
-                    dtype=p_dt
-                ).unsqueeze(-1)
-
-                has_c1 = (c_cnt >= 0.5).to(dtype=p_dt)
-                has_c2 = (c_cnt >= 1.5).to(dtype=p_dt)
-                has_c3 = (c_cnt >= 2.5).to(dtype=p_dt)
-                c_emb = self.c_rel_slot_emb.to(dtype=p_dt)
-                c_s1 = (pooled[:, 5].to(dtype=p_dt) + c_emb[0]) * has_c1
-                c_s2 = (pooled[:, 6].to(dtype=p_dt) + c_emb[1]) * has_c2
-                c_s3 = (pooled[:, 7].to(dtype=p_dt) + c_emb[2]) * has_c3
-                c_cr_in = torch.cat(
-                    (c_s1, c_s2, c_s3, has_c1, has_c2, has_c3, torch.log1p(c_cnt).to(dtype=p_dt)),
-                    dim=-1,
-                )
-                z_c = z_c + self.c_core_rel_fuse(c_cr_in) * has_c1 * pfr_c_scale.to(
-                    dtype=p_dt
-                ).unsqueeze(-1)
-                return z_n, z_c
-
-            if (
                 self.pfr_pos_mode == "exp_decay_hbond"
                 and self.n_decay_raw is not None
                 and self.c_decay_raw is not None
@@ -1387,7 +1194,6 @@ __all__ = [
     "DualTerminusEncoder",
     "GlobalSummaryAdaLN",
     "Groove3DRBFBias",
-    "GrooveCrossChainBlock",
     "PFRGrooveRimAttention",
     "RegisterLayout",
     "RoPESelfAttentionBlock",

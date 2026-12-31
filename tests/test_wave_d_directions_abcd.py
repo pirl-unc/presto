@@ -148,40 +148,6 @@ def _make_sample_rows() -> list[Observation]:
     ]
 
 
-def test_dir_a_discrete_terminus_class1_and_ms_invariance() -> None:
-    torch.manual_seed(11)
-    m_a1 = PrestoV8(_base_cfg(discrete_terminus_mode="class1"))
-    m_a2 = PrestoV8(_base_cfg(discrete_terminus_mode="class1_and_ms"))
-    assert m_a1.q0_sliding_head is not None
-    assert m_a1.q0_sliding_head.pep_closed_early_sa is None  # Strictly NO extra SA block!
-    assert m_a1.q0_sliding_head.dual_term_enc is not None
-    assert m_a1.q0_sliding_head.dual_term_enc.closed_n_slot_emb is not None
-    assert m_a1.ms_backbone is not None and m_a1.ms_backbone.dual_term_enc is not None
-    assert m_a1.ms_backbone.dual_term_enc.closed_n_slot_emb is None
-    assert m_a2.ms_backbone is not None and m_a2.ms_backbone.dual_term_enc is not None
-    assert m_a2.ms_backbone.dual_term_enc.closed_n_slot_emb is not None
-    assert m_a2.proc_n_disc_proj is not None and m_a2.proc_c_disc_proj is not None
-
-    # Open-groove Class II (open_prob = 0.95) gets exact 0.0 from discrete DualTerminusEncoder
-    dte = m_a1.q0_sliding_head.dual_term_enc
-    lens = torch.tensor([13, 15], dtype=torch.long)
-    p_val = torch.ones((2, 15, 1), dtype=torch.float32)
-    open_out = dte(lens, 15, torch.tensor([0.95, 0.99]), p_valid=p_val)
-    closed_out = dte(lens, 15, torch.tensor([0.05, 0.10]), p_valid=p_val)
-    assert float(open_out.abs().max().item()) == 0.0
-    assert float(closed_out.abs().max().item()) > 1e-4
-
-    # Forward + collated parity on both A1 and A2
-    rows = _make_sample_rows()
-    for mdl in (m_a1, m_a2):
-        mdl.eval()
-        out_raw = mdl.forward_batch(rows)
-        coll = collate_observations_to_v8_batch(rows, mdl, pin_memory=False)
-        out_col = mdl.forward_collated(coll)
-        diff = float((out_raw["primary_mu"] - out_col["primary_mu"]).abs().max().item())
-        assert diff < 1e-4, f"Collated parity drift {diff}"
-
-
 def test_dir_b_shared_rope_adapter_and_detach_fly_grad_routing() -> None:
     torch.manual_seed(22)
     m_b2 = PrestoV8(_base_cfg(ms_encoder_mode="shared_rope_adapter"))
@@ -261,7 +227,6 @@ def test_dir_c_3d_groove_contact_bias_and_transformer_hygiene() -> None:
     rows = _make_sample_rows()
     for cfg in (
         _base_cfg(groove_3d_contact_bias=True),
-        _base_cfg(groove_3d_contact_bias=True, groove_cross_layers=2),
         _base_cfg(use_qk_norm=True, use_rmsnorm=True, dropout=0.02),
         _base_cfg(use_qk_norm=True, use_rmsnorm=True, dropout=0.02, conformer_kernel_size=3),
     ):
@@ -281,14 +246,6 @@ def test_dir_c_3d_groove_contact_bias_and_transformer_hygiene() -> None:
             assert mdl.q0_sliding_head.pocket_3d_rbf_closed is not None
             g_c = mdl.q0_sliding_head.pocket_3d_rbf_closed.proj.weight.grad
             assert g_c is not None and float(g_c.abs().sum().item()) > 0.0
-        if cfg.groove_cross_layers > 1:
-            assert mdl.groove_cross_blocks is not None and len(mdl.groove_cross_blocks) == 2
-            gc_g = sum(
-                float(p.grad.abs().sum().item())
-                for p in mdl.groove_cross_blocks.parameters()
-                if p.grad is not None
-            )
-            assert gc_g > 0.0
 
 
 def test_dir_d_unpaired_tcell_surface_and_strict_upstream_detachment() -> None:

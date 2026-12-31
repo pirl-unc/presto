@@ -93,7 +93,7 @@ def _tiny_cfg(**overrides: Any) -> PrestoV8Config:
         "distinct_binding_assay_heads": True,
         "topology_gated_aff_offset": True,
         "coupled_boltzmann_kd": True,
-        "boltzmann_detached_geom": True,
+        "boltzmann_em_energy": True,
         "direct_bilinear_rank": 32,
         "openness_gated_direct_bilinear": True,
         "topology_split_presentation": True,
@@ -113,59 +113,6 @@ def _ridge_catalog() -> list[MHCInput]:
         _mhc_ii(_DRB1_0101_G2),
         _mhc_ii(_DRB1_0401_G2),
     ]
-
-
-def test_boltzmann_detached_geom_zero_leak_and_uncapped_openness() -> None:
-    torch.manual_seed(7)
-    model = PrestoV8(_tiny_cfg()).eval()
-    initialize_v8_structural_priors(model, _ridge_catalog())
-
-    obs = [
-        Observation(
-            observation_id="c1_12",
-            source="test",
-            endpoint="ic50",
-            peptide="GILGFVFTLAAA",
-            mhc=(_mhc_i(),),
-            value=100.0,
-            unit="nM",
-            qualifier="=",
-        ),
-        Observation(
-            observation_id="c2_15",
-            source="test",
-            endpoint="ic50",
-            peptide="AAAPKYVKQNTLKLA",
-            mhc=(_mhc_ii(),),
-            value=50.0,
-            unit="nM",
-            qualifier="=",
-        ),
-    ]
-    model.zero_grad(set_to_none=True)
-    fb = model.forward_batch(obs, compute_receptors=False)
-    op = fb["q0"]["pair_open_prob"].detach()
-    assert float(op[0]) < 0.08, f"Expected closed Class I openness < 0.08, got {float(op[0])}"
-    assert float(op[1]) > 0.90, f"Expected open Class II openness > 0.90, got {float(op[1])}"
-
-    # Differentiate boltzmann_fe directly: ZERO leak into steric penalty (w0/gamma_short/gamma_long)
-    # and ZERO leak into groove_beta_mlp; NON-ZERO EM gradients into pocket energy heads!
-    bfe = fb["q0"]["boltzmann_fe"].sum()
-    bfe.backward()
-    sh = model.q0_sliding_head
-    assert sh is not None and sh.direct_bilinear is not None
-    geom_out = sh.groove_geom_mlp[-1]
-    assert isinstance(geom_out, torch.nn.Linear)
-    assert geom_out.bias.grad is None or float(geom_out.bias.grad[2:5].abs().max().item()) == 0.0
-    for p in model.groove_beta_mlp.parameters():
-        assert p.grad is None or float(p.grad.abs().max().item()) == 0.0
-    assert sh.cand_energy_head.weight.grad is not None
-    assert float(sh.cand_energy_head.weight.grad.abs().max().item()) > 0.0
-    assert sh.direct_bilinear.energy_head.weight.grad is not None
-    assert float(sh.direct_bilinear.energy_head.weight.grad.abs().max().item()) > 0.0
-    assert sh.direct_bilinear.energy_head_open is not None
-    assert sh.direct_bilinear.energy_head_open.weight.grad is not None
-    assert float(sh.direct_bilinear.energy_head_open.weight.grad.abs().max().item()) > 0.0
 
 
 def test_openness_gated_direct_bilinear_pfr_zero_at_closed_and_panel_parity() -> None:

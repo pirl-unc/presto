@@ -45,7 +45,6 @@ from ..data.tensor_batch import (
     CollatedBindingPairs,
     CollatedJunctions,
     CollatedSeqBuckets,
-    _cached_surface_alignment,
     _pin,
     _tokenize_seq_buckets,
 )
@@ -1041,10 +1040,9 @@ class SharedBankNegativeEngine:
         # Pre-tokenize unique bank decoy peptides into CollatedSeqBuckets + CollatedJunctions
         decoy_peps = tuple(e.peptide for e in unique_decoys)
         main_seqs_extra: list[str] = list(decoy_peps)
-        if getattr(model, "groove_surface_encoder", None) is None:
-            for g1, g2, _sc in unique_alleles:
-                main_seqs_extra.append(g1)
-                main_seqs_extra.append(g2)
+        for g1, g2, _sc in unique_alleles:
+            main_seqs_extra.append(g1)
+            main_seqs_extra.append(g2)
         main_buckets = _tokenize_seq_buckets(main_seqs_extra, _AA_ASCII_LUT, pin_memory=pin_memory)
         ded_ms = bool(getattr(model.config, "dedicated_ms_encoder", False))
         ms_buckets = (
@@ -1137,27 +1135,6 @@ class SharedBankNegativeEngine:
             bp = np.frombuffer(pair[0].encode("ascii"), dtype=np.uint8)
             p_raw_arr[p_i, : bp.size] = _AA_ASCII_LUT[bp]
 
-        pair_surf_aa_t: torch.Tensor | None = None
-        pair_surf_ins_t: torch.Tensor | None = None
-        pair_surf_topo_t: torch.Tensor | None = None
-        gse = getattr(model, "groove_surface_encoder", None)
-        if gse is not None and unique_alleles:
-            surf_idx = tuple(int(x) for x in gse.surface_indices)
-            aa_l: list[np.ndarray] = []
-            ins_l: list[np.ndarray] = []
-            topo_l: list[int] = []
-            for g1, g2, sc in unique_alleles:
-                aa_i, ins_i = _cached_surface_alignment(g1, g2, surf_idx)
-                aa_l.append(aa_i)
-                ins_l.append(ins_i)
-                topo_l.append(-1 if sc is None else (1 if sc else 0))
-            pair_surf_aa_t = _pin(torch.from_numpy(np.stack(aa_l, axis=0)), pin_memory)
-            pair_surf_ins_t = _pin(torch.from_numpy(np.stack(ins_l, axis=0)), pin_memory)
-            pair_surf_topo_t = _pin(
-                torch.tensor(topo_l, dtype=torch.long),
-                pin_memory,
-            )
-
         binding = CollatedBindingPairs(
             n_cands=len(unique_pairs_str),
             unique_pairs=tuple(unique_pairs_str),
@@ -1175,11 +1152,6 @@ class SharedBankNegativeEngine:
             pair_al_idx=_pin(torch.tensor(pair_allele_ids, dtype=torch.long), pin_memory),
             pair_pep_lens=_pin(torch.tensor(u_pair_lens, dtype=torch.long), pin_memory),
             pair_pep_raw_ids=_pin(torch.from_numpy(p_raw_arr), pin_memory),
-            pair_surf_aa_ids=pair_surf_aa_t,
-            pair_surf_ins=pair_surf_ins_t,
-            pair_surf_topo_ids=pair_surf_topo_t,
-            mhc4d_surf_aa_ids=None,
-            mhc4d_surf_ins=None,
         )
 
         # Deduplicated, pre-collated ERAP tensor bundle built on the CPU prefetch thread

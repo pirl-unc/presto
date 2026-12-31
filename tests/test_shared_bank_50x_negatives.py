@@ -151,7 +151,6 @@ def _make_model(*, use_erap: bool = False) -> PrestoV8:
         dropout=0.0,
         q0_arch="sliding_softpocket",
         groove_grid_mode="imgt_groove87",
-        use_streamlined_groove_surface=True,
         dedicated_ms_encoder=True,
         detach_q5_upstream=True,
         distinct_binding_assay_heads=True,
@@ -711,7 +710,8 @@ def test_residue_buckets_survive_intervening_encode_and_match_plain_mapping() ->
         (seq, mhc.groove1, mhc.groove2, mhc.grooves_on_same_chain)
         for seq, mhc in zip(sequences, (a, d, b, q), strict=True)
     ]
-    pooled, states = model._encode_all(sequences)
+    mhc_seqs = [g for p in pairs for g in (p[1], p[2])]
+    pooled, states = model._encode_all(sequences, aux_seqs=mhc_seqs)
     assert len(states.buckets) > 1
     model._encode_all(["ACDEFG"])
     fast = model._encode_binding_pairs(pairs, pooled, states)["z_bind"]
@@ -721,7 +721,7 @@ def test_residue_buckets_survive_intervening_encode_and_match_plain_mapping() ->
     torch.testing.assert_close(fast, reference)
     grad = torch.randn_like(fast)
     torch.testing.assert_close(
-        torch.autograd.grad(fast, states.buckets, grad),
+        torch.autograd.grad(fast, states.buckets, grad, retain_graph=True),
         torch.autograd.grad(reference, states.buckets, grad),
     )
 
@@ -1067,7 +1067,9 @@ def test_fused_aux_and_phase_a_shared_bank_exact_loss_and_gradient_parity(
         bwd_counts[0] += 1
         orig_bwd(loss_t, grad_scaler=grad_scaler)
 
-    monkeypatch.setattr(tv8, "backward_v8_loss", _counting_bwd)
+    from presto.training import v8_step
+
+    monkeypatch.setattr(v8_step, "backward_v8_loss", _counting_bwd)
 
     def _run_step(
         m: PrestoV8,
@@ -1235,7 +1237,9 @@ def test_sliding_head_2d_layout_bucketed_width_and_unpadded_rope_parity() -> Non
         ("GILGFVFTL", a02.groove1, a02.groove2, True),
         ("PKYVKQNTLKLAT", dr1.groove1, dr1.groove2, False),
     ]
-    ep, es = model._encode_all([p[0] for p in pairs])
+    ep, es = model._encode_all(
+        [p[0] for p in pairs], aux_seqs=[g for p in pairs for g in (p[1], p[2])]
+    )
     q0 = model._encode_binding_pairs(pairs, ep, es)
     assert q0["pos_w"].shape == (2, 13), f"expected raw pos_w width 13, got {q0['pos_w'].shape}"
     assert torch.isfinite(q0["z_bind"]).all()

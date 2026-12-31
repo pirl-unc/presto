@@ -381,9 +381,6 @@ def run_presto_v6(
     apc_stratify_by_target: bool = False,
     use_wave10_shards: bool = True,
     use_wave11_shards: bool = True,
-    progressive_curriculum: bool = False,
-    stage_fracs: str = "0.05,0.17,0.54,0.12,0.12",
-    stage1b_mhc_weight: float = 0.0,
     coreceptor_swap_weight: float = 0.08,
     tcr_infonce_weight: float = 0.15,
     use_fp16_amp: bool = True,
@@ -397,7 +394,6 @@ def run_presto_v6(
     protected_core_famo: bool = False,
     dedicated_ms_encoder: bool = False,
     detach_q5_upstream: bool = False,
-    stage_anchor_weight: float = 0.0,
     distinct_binding_assay_heads: bool = False,
     use_dual_processing: bool = False,
     anchor_pinned_bulge: bool = False,
@@ -425,30 +421,23 @@ def run_presto_v6(
     pres_kd_nonbinder_cap: float = 0.0,
     separate_nk_head: bool = False,
     sequence_pos_encoding: str = "sinusoidal",
-    discrete_terminus_mode: str = "none",
     ms_encoder_mode: str = "default",
     groove_3d_contact_bias: bool = False,
-    groove_cross_layers: int = 1,
     use_qk_norm: bool = False,
     use_rmsnorm: bool = False,
     dropout: float = 0.1,
     tcr_pep_surface_mode: str = "default",
-    core_relative_pfr_pos: bool = False,
     pfr_pos_mode: str = "default",
     register_preserving_presentation: bool = False,
     core_relative_recognition: bool = False,
     mixed_affinity_dispersion: bool = False,
-    apply_curated_band_intervals: bool = False,
     coupled_boltzmann_kd: bool = False,
     boltzmann_kd_residual_bound: float = 0.0,
     boltzmann_em_energy: bool = False,
-    boltzmann_detached_geom: bool = False,
     flank_dropout_p: float = 0.0,
     direct_bilinear_rank: int = 16,
     openness_gated_direct_bilinear: bool = False,
     topology_gated_stab_offset: bool = False,
-    use_lean_aligned_encoder: bool = False,
-    use_streamlined_groove_surface: bool = False,
     thermodynamic_half_life_anchor: bool = False,
     half_life_kinetic_residual_bound: float = 1.5,
     thermodynamic_thermal_anchor: bool = False,
@@ -629,7 +618,6 @@ def run_presto_v6(
     from presto.training.train_v8 import (
         UNIFIED_FAMO_FAMILIES_SPLIT_AFFINITY,
         CompositeMuonAdamW,
-        StageAnchorRegularizer,
         build_v8_optimizer,
         compute_v8_lr,
         train_step_v8,
@@ -696,7 +684,6 @@ def run_presto_v6(
         if (
             exact_ligand_batch_size < 1
             or not hitlist_export_dir
-            or progressive_curriculum
             or use_shared_bank_negatives
             or pool_cap_mode != "uncapped"
             or int(k_hard_cls2_max) >= 0
@@ -704,8 +691,8 @@ def run_presto_v6(
             != (6, 6, 2, 1)
         ):
             raise ValueError(
-                "Exact ligand traversal requires uncapped Hitlist V8, no progressive "
-                "curriculum or listwise bank, and fixed 6+2+2 decoys mined every step"
+                "Exact ligand traversal requires uncapped Hitlist V8, no listwise bank, "
+                "and fixed 6+2+2 decoys mined every step"
             )
     extra_id_cfg = build_run_id_extra_config(
         call_params,
@@ -1098,7 +1085,6 @@ def run_presto_v6(
         max_reference_year=(int(max_reference_year) if int(max_reference_year) > 0 else None),
         include_unknown_reference_year=bool(include_unknown_reference_year),
         il_holdout_modalities=_v2_il_holdout_mods,
-        apply_curated_band_intervals=bool(apply_curated_band_intervals),
         shared_ctx=hl_v2_shared_ctx,
         cache_dir=pool_cache_dir,
     )
@@ -1114,7 +1100,6 @@ def run_presto_v6(
         max_reference_year=(int(max_reference_year) if int(max_reference_year) > 0 else None),
         include_unknown_reference_year=bool(include_unknown_reference_year),
         il_holdout_modalities=_v2_il_holdout_mods,
-        apply_curated_band_intervals=bool(apply_curated_band_intervals),
         shared_ctx=hl_v2_shared_ctx,
         cache_dir=pool_cache_dir,
     )
@@ -1372,22 +1357,11 @@ def run_presto_v6(
             return str(tt["family"])
         return "soluble_factor_release"
 
-    def _tcell_pop_fam_key(_i: int, d: dict[str, Any]) -> str | None:
-        if d.get("tcr_a") or d.get("tcr_b"):
-            return None
-        return _tcell_fam_key(_i, d)
-
     def _tcell_paired_key(_i: int, d: dict[str, Any]) -> int | None:
         return 1 if (d.get("tcr_a") or d.get("tcr_b")) else None
 
     tc_i_buckets: list[Sequence[Observation]] = list(tcell_i.group_views_by_key(_tcell_fam_key))
     tc_ii_buckets: list[Sequence[Observation]] = list(tcell_ii.group_views_by_key(_tcell_fam_key))
-    tc_i_pop_buckets: list[Sequence[Observation]] = (
-        list(tcell_i.group_views_by_key(_tcell_pop_fam_key)) or tc_i_buckets
-    )
-    tc_ii_pop_buckets: list[Sequence[Observation]] = (
-        list(tcell_ii.group_views_by_key(_tcell_pop_fam_key)) or tc_ii_buckets
-    )
     tc_paired_parts: list[Sequence[Observation]] = [
         *tcell_i.group_views_by_key(_tcell_paired_key),
         *tcell_ii.group_views_by_key(_tcell_paired_key),
@@ -1879,20 +1853,6 @@ def run_presto_v6(
         cyclic_without_replacement=_cyc,
         seed=int(seed) + 504,
     )
-    tc_i_pop_pool = StratifiedCyclicPool(
-        tc_i_pop_buckets,
-        stream_name="class1_tcell_response",
-        stratum_temperature=0.70,
-        cyclic_without_replacement=_cyc,
-        seed=int(seed) + 505,
-    )
-    tc_ii_pop_pool = StratifiedCyclicPool(
-        tc_ii_pop_buckets,
-        stream_name="class2_tcell_response",
-        stratum_temperature=0.70,
-        cyclic_without_replacement=_cyc,
-        seed=int(seed) + 506,
-    )
     tc_paired_pool = StratifiedCyclicPool.from_flat(
         tc_paired_rows,
         stream_name="paired_tcr_recognition",
@@ -2375,16 +2335,6 @@ def run_presto_v6(
         cyclic_without_replacement=_cyc,
         seed=int(seed) + 519,
     )
-    parsed_stage_fracs_list = [float(x.strip()) for x in str(stage_fracs).split(",") if x.strip()]
-    if len(parsed_stage_fracs_list) != 5:
-        raise ValueError(f"stage_fracs must have 5 comma-separated floats, got: {stage_fracs!r}")
-    parsed_stage_fracs: tuple[float, float, float, float, float] = (
-        parsed_stage_fracs_list[0],
-        parsed_stage_fracs_list[1],
-        parsed_stage_fracs_list[2],
-        parsed_stage_fracs_list[3],
-        parsed_stage_fracs_list[4],
-    )
     batch_recipe = BatchRecipe.default_multipass_recipe(
         protected_core_famo=bool(protected_core_famo),
         boost_class2_affinity=bool(boost_cls2_ba),
@@ -2470,9 +2420,6 @@ def run_presto_v6(
             use_wave11_shards=bool(use_wave11_shards),
             balanced_wave11_phys=bool(balanced_wave11_phys),
             scale_aux_with_batch_size=bool(scale_aux_with_batch_size),
-            progressive_curriculum=bool(progressive_curriculum),
-            stage_fracs=parsed_stage_fracs,
-            stage1b_mhc_weight=float(stage1b_mhc_weight),
             apc_batch_size=int(apc_batch_size),
             tcr_paired_batch_size=int(tcr_paired_batch_size),
             nested_consistency_weight=float(nested_consistency_weight),
@@ -2764,12 +2711,9 @@ def run_presto_v6(
         coupled_boltzmann_kd=bool(coupled_boltzmann_kd),
         boltzmann_kd_residual_bound=float(boltzmann_kd_residual_bound),
         boltzmann_em_energy=bool(boltzmann_em_energy),
-        boltzmann_detached_geom=bool(boltzmann_detached_geom),
         direct_bilinear_rank=int(direct_bilinear_rank),
         openness_gated_direct_bilinear=bool(openness_gated_direct_bilinear),
         topology_gated_stab_offset=bool(topology_gated_stab_offset),
-        use_lean_aligned_encoder=bool(use_lean_aligned_encoder),
-        use_streamlined_groove_surface=bool(use_streamlined_groove_surface),
         thermodynamic_half_life_anchor=bool(thermodynamic_half_life_anchor),
         half_life_kinetic_residual_bound=float(half_life_kinetic_residual_bound),
         thermodynamic_thermal_anchor=bool(thermodynamic_thermal_anchor),
@@ -2789,20 +2733,17 @@ def run_presto_v6(
         pres_kd_nonbinder_cap=float(pres_kd_nonbinder_cap),
         separate_nk_head=bool(separate_nk_head),
         sequence_pos_encoding=str(sequence_pos_encoding or "sinusoidal"),
-        discrete_terminus_mode=str(discrete_terminus_mode or "none"),
         ms_encoder_mode=str(ms_encoder_mode or "default"),
         groove_3d_contact_bias=bool(groove_3d_contact_bias),
-        groove_cross_layers=int(groove_cross_layers),
         use_qk_norm=bool(use_qk_norm),
         use_rmsnorm=bool(use_rmsnorm),
         tcr_pep_surface_mode=str(tcr_pep_surface_mode or "default"),
-        core_relative_pfr_pos=bool(core_relative_pfr_pos),
         pfr_pos_mode=str(pfr_pos_mode or "default"),
         register_preserving_presentation=bool(register_preserving_presentation),
         core_relative_recognition=bool(core_relative_recognition),
         mixed_affinity_dispersion=bool(mixed_affinity_dispersion),
         conformer_kernel_size=int(conformer_kernel_size),
-        enable_identity_heads=not bool(use_streamlined_groove_surface),
+        enable_identity_heads=True,
         enable_teacher_heads=bool(enable_teacher_heads or float(teacher_distill_weight) > 0.0),
         teacher_names=eff_teacher_names
         or ("netmhcpan_4_2", "netmhciipan_4_3", "mhcflurry_2", "pepsickle"),
@@ -3048,15 +2989,12 @@ def run_presto_v6(
     amp_mode_str = "bf16" if can_bf16 else ("fp16+GradScaler" if use_fp16_cuda else "fp32")
     print(f"[v6] Execution plan: {train_exec_plan.summary()}", flush=True)
     print(
-        f"[v6] AMP precision={amp_mode_str} progressive_curriculum={bool(progressive_curriculum)} "
-        f"wave11={bool(use_wave11_shards)} stage1b_mhc_w={float(stage1b_mhc_weight):.3f}",
+        f"[v6] AMP precision={amp_mode_str} wave11={bool(use_wave11_shards)}",
         flush=True,
     )
     # Build unique 4-domain MHC catalog in O(1) directly from Arrow shard metadata!
     mhc_catalog: list[MHCInput] = []
-    if (progressive_curriculum and float(stage1b_mhc_weight) > 0.0) or (
-        bool(init_structural_priors) and start_step == 0
-    ):
+    if bool(init_structural_priors) and start_step == 0:
         seen_m_cat: dict[tuple[str, str], MHCInput] = {}
         for pool_src in (bind_i, bind_ii, elut_i, elut_ii):
             for m0 in pool_src.unique_mhc_catalog():
@@ -3135,10 +3073,6 @@ def run_presto_v6(
                 fh.write(json.dumps(prev_rec) + "\n")
 
     t_train = time.monotonic()
-    last_stage_id = -1
-    stage_anchor: StageAnchorRegularizer | None = (
-        StageAnchorRegularizer() if float(stage_anchor_weight) > 0.0 else None
-    )
 
     ligand_epoch = None
     if exact_ligand_batch_size:
@@ -3201,375 +3135,287 @@ def run_presto_v6(
         nested_batch: list[tuple[Observation, Observation]] = aux_draws["nested_batch"]
         qad_batch: list[tuple[Observation, Observation]] = aux_draws["qad_batch"]
 
-        if progressive_curriculum and not stg["enable_q0"]:
-            # Stage 1 (MHC-free identifiability pre-anchor: Q1 cleavage/TAP + Q4 MS1 + bulk)
-            n_proc_s1 = ac["antigen_processing_cleavage"]
-            n_bulk_s1 = ac["bulk_proteomics_digests"]
-            raw_batch = (
-                (q1_proc_pool.sample(rng, n_proc_s1) if n_proc_s1 > 0 else [])
-                + (bulk_pool.sample(rng, n_bulk_s1) if n_bulk_s1 > 0 else [])
-                + aux_draws["raw_aux"]
-            )
-            as_groups = []
-            batch = list(raw_batch)
-            focal_g = 0.0
-        elif progressive_curriculum and not stg["enable_elution"]:
-            # Stage 2 (Q0 Binding & Stability warmup + gentle Stage 1 replay, zero elution/TC!)
-            n_aq1 = ac["class1_quantitative_affinity"]
-            n_al1 = ac["class1_qualitative_binding"]
-            n_aq2 = ac["class2_quantitative_affinity"]
-            n_al2 = ac["class2_qualitative_binding"]
-            n_st2 = ac["peptide_mhc_stability"]
-            n_pr2 = ac["antigen_processing_cleavage"]
-            n_bk2 = ac["bulk_proteomics_digests"]
-            raw_batch = (
-                (
-                    (
-                        aff_qi_div.sample(rng, min(n_aq1, len(aff_qi_div)))
-                        if aff_qi_div is not None and len(aff_qi_div) > 0
-                        else rng.sample(aff_quant_i, min(n_aq1, len(aff_quant_i)))
-                    )
-                    if n_aq1 > 0
-                    else []
-                )
-                + (
-                    (
-                        aff_li_div.sample(rng, min(n_al1, len(aff_li_div)))
-                        if aff_li_div is not None and len(aff_li_div) > 0
-                        else rng.sample(aff_qual_i, min(n_al1, len(aff_qual_i)))
-                    )
-                    if n_al1 > 0
-                    else []
-                )
-                + (
-                    (
-                        aff_qii_div.sample(rng, min(n_aq2, len(aff_qii_div)))
-                        if aff_qii_div is not None and len(aff_qii_div) > 0
-                        else rng.sample(aff_quant_ii, min(n_aq2, len(aff_quant_ii)))
-                    )
-                    if n_aq2 > 0
-                    else []
-                )
-                + (
-                    (
-                        aff_lii_div.sample(rng, min(n_al2, len(aff_lii_div)))
-                        if aff_lii_div is not None and len(aff_lii_div) > 0
-                        else rng.sample(aff_qual_ii, min(n_al2, len(aff_qual_ii)))
-                    )
-                    if n_al2 > 0
-                    else []
-                )
-                + (stab_pool.sample(rng, n_st2) if n_st2 > 0 else [])
-                + (q1_proc_pool.sample(rng, n_pr2) if n_pr2 > 0 else [])
-                + (bulk_pool.sample(rng, n_bk2) if n_bk2 > 0 else [])
-                + aux_draws["raw_aux"]
-            )
-            as_anchors = 24 if batch_size >= 512 else 16
-            as_negs = 20 if batch_size >= 512 else 16
-            as_groups = allele_swap_pool.sample_groups(
-                raw_batch, rng, anchors_per_class=as_anchors, negatives_per_anchor=as_negs
-            )
-            synth_aug, _ = synth_layerer.augment_batch(
-                raw_batch, step=step, total_steps=steps, rng=rng
-            )
-            batch = list(raw_batch) + [
-                r for r in synth_aug[len(raw_batch) :] if len(r.peptide) >= 5
-            ]
-            focal_g = 0.0
-        else:
-            # Joint mode OR Progressive Stages 3 / 4 / 5
-            n_elut_i = ac["class1_elution_ms"]
-            n_elut_ii = ac["class2_elution_ms"]
-            n_elut_untyped = ac["untyped_elution_ms"]
-            n_aff_qi = ac["class1_quantitative_affinity"]
-            n_aff_li = ac["class1_qualitative_binding"]
-            n_aff_qii = ac["class2_quantitative_affinity"]
-            n_aff_lii = ac["class2_qualitative_binding"]
-            n_stab = ac["peptide_mhc_stability"]
-            n_tc_i = ac["class1_tcell_response"]
-            n_tc_ii = ac["class2_tcell_response"]
-            n_proc = ac["antigen_processing_cleavage"]
-            n_bulk = ac["bulk_proteomics_digests"]
-            n_e2_req = 0 if ligand_epoch else min(n_elut_ii, len(elut_ii))
-            use_mono_e2 = (
-                float(monoallelic_cls2_warmup_frac) > 0.0
-                and len(elut_ii_mono) >= max(32, n_e2_req)
-                and elut_step < int(float(monoallelic_cls2_warmup_frac) * elut_total)
-            )
-            if n_e2_req <= 0:
-                elut_ii_batch: list[Observation] = []
-            elif elut_ii_div is not None:
-                if use_mono_e2:
-                    prog_m = float(elut_step) / float(
-                        max(1, int(float(monoallelic_cls2_warmup_frac) * elut_total))
-                    )
-                    mono_frac = 0.80 - 0.30 * prog_m  # 80% -> 50% mono-allelic over warmup
-                    n_mono = min(len(elut_ii_mono), max(1, int(round(n_e2_req * mono_frac))))
-                    n_rest = max(0, n_e2_req - n_mono)
-                    e2_mono_part = (
-                        sample_class2_curriculum_stratified(
-                            elut_ii_div["mono_short"],
-                            elut_ii_div["mono_long"],
-                            n_mono,
-                            rng,
-                            step=elut_step,
-                            warmup_steps=max(1, int(0.40 * elut_total)),
-                            start_short_frac=0.65,
-                        )
-                        if (
-                            use_class2_short_curriculum
-                            and len(elut_ii_div["mono_short"]) > 0
-                            and len(elut_ii_div["mono_long"]) > 0
-                        )
-                        else elut_ii_div["mono_any"].sample(rng, n_mono)
-                    )
-                    e2_rest_part = (
-                        sample_class2_curriculum_stratified(
-                            elut_ii_div["all_short"],
-                            elut_ii_div["all_long"],
-                            n_rest,
-                            rng,
-                            step=elut_step,
-                            warmup_steps=max(1, int(0.40 * elut_total)),
-                            start_short_frac=0.65,
-                        )
-                        if (
-                            n_rest > 0
-                            and use_class2_short_curriculum
-                            and len(elut_ii_div["all_short"]) > 0
-                            and len(elut_ii_div["all_long"]) > 0
-                        )
-                        else (elut_ii_div["all_any"].sample(rng, n_rest) if n_rest > 0 else [])
-                    )
-                    elut_ii_batch = e2_mono_part + e2_rest_part
-                else:
-                    elut_ii_batch = (
-                        sample_class2_curriculum_stratified(
-                            elut_ii_div["all_short"],
-                            elut_ii_div["all_long"],
-                            n_e2_req,
-                            rng,
-                            step=elut_step,
-                            warmup_steps=max(1, int(0.40 * elut_total)),
-                            start_short_frac=0.65,
-                        )
-                        if (
-                            use_class2_short_curriculum
-                            and len(elut_ii_div["all_short"]) > 0
-                            and len(elut_ii_div["all_long"]) > 0
-                        )
-                        else elut_ii_div["all_any"].sample(rng, n_e2_req)
-                    )
-            elif use_mono_e2:
+        # Joint multi-modal batch assembly
+        n_elut_i = ac["class1_elution_ms"]
+        n_elut_ii = ac["class2_elution_ms"]
+        n_elut_untyped = ac["untyped_elution_ms"]
+        n_aff_qi = ac["class1_quantitative_affinity"]
+        n_aff_li = ac["class1_qualitative_binding"]
+        n_aff_qii = ac["class2_quantitative_affinity"]
+        n_aff_lii = ac["class2_qualitative_binding"]
+        n_stab = ac["peptide_mhc_stability"]
+        n_tc_i = ac["class1_tcell_response"]
+        n_tc_ii = ac["class2_tcell_response"]
+        n_proc = ac["antigen_processing_cleavage"]
+        n_bulk = ac["bulk_proteomics_digests"]
+        n_e2_req = 0 if ligand_epoch else min(n_elut_ii, len(elut_ii))
+        use_mono_e2 = (
+            float(monoallelic_cls2_warmup_frac) > 0.0
+            and len(elut_ii_mono) >= max(32, n_e2_req)
+            and elut_step < int(float(monoallelic_cls2_warmup_frac) * elut_total)
+        )
+        if n_e2_req <= 0:
+            elut_ii_batch: list[Observation] = []
+        elif elut_ii_div is not None:
+            if use_mono_e2:
                 prog_m = float(elut_step) / float(
                     max(1, int(float(monoallelic_cls2_warmup_frac) * elut_total))
                 )
                 mono_frac = 0.80 - 0.30 * prog_m  # 80% -> 50% mono-allelic over warmup
                 n_mono = min(len(elut_ii_mono), max(1, int(round(n_e2_req * mono_frac))))
                 n_rest = max(0, n_e2_req - n_mono)
-                _e2_draw_fn = (
-                    (lambda s, k: cyclic_decks.draw(s, k, name="elut_ii_curric"))
-                    if cyclic_decks is not None
-                    else None
-                )
                 e2_mono_part = (
-                    sample_class2_curriculum(
-                        elut_ii_mono_short,
-                        elut_ii_mono_long,
+                    sample_class2_curriculum_stratified(
+                        elut_ii_div["mono_short"],
+                        elut_ii_div["mono_long"],
                         n_mono,
                         rng,
                         step=elut_step,
                         warmup_steps=max(1, int(0.40 * elut_total)),
                         start_short_frac=0.65,
-                        draw_fn=_e2_draw_fn,
                     )
-                    if (use_class2_short_curriculum and elut_ii_mono_short and elut_ii_mono_long)
-                    else _draw_seq(elut_ii_mono, n_mono, rng, name="elut_ii_mono")
+                    if (
+                        use_class2_short_curriculum
+                        and len(elut_ii_div["mono_short"]) > 0
+                        and len(elut_ii_div["mono_long"]) > 0
+                    )
+                    else elut_ii_div["mono_any"].sample(rng, n_mono)
                 )
                 e2_rest_part = (
-                    sample_class2_curriculum(
-                        elut_ii_short,
-                        elut_ii_long,
+                    sample_class2_curriculum_stratified(
+                        elut_ii_div["all_short"],
+                        elut_ii_div["all_long"],
                         n_rest,
                         rng,
                         step=elut_step,
                         warmup_steps=max(1, int(0.40 * elut_total)),
                         start_short_frac=0.65,
-                        draw_fn=_e2_draw_fn,
                     )
                     if (
                         n_rest > 0
                         and use_class2_short_curriculum
-                        and elut_ii_short
-                        and elut_ii_long
+                        and len(elut_ii_div["all_short"]) > 0
+                        and len(elut_ii_div["all_long"]) > 0
                     )
-                    else (_draw_seq(elut_ii, n_rest, rng, name="elut_ii") if n_rest > 0 else [])
+                    else (elut_ii_div["all_any"].sample(rng, n_rest) if n_rest > 0 else [])
                 )
                 elut_ii_batch = e2_mono_part + e2_rest_part
             else:
-                _e2_draw_fn = (
-                    (lambda s, k: cyclic_decks.draw(s, k, name="elut_ii_curric"))
-                    if cyclic_decks is not None
-                    else None
-                )
                 elut_ii_batch = (
-                    sample_class2_curriculum(
-                        elut_ii_short,
-                        elut_ii_long,
+                    sample_class2_curriculum_stratified(
+                        elut_ii_div["all_short"],
+                        elut_ii_div["all_long"],
                         n_e2_req,
                         rng,
                         step=elut_step,
                         warmup_steps=max(1, int(0.40 * elut_total)),
                         start_short_frac=0.65,
-                        draw_fn=_e2_draw_fn,
                     )
-                    if (use_class2_short_curriculum and elut_ii_short and elut_ii_long)
-                    else _draw_seq(elut_ii, n_e2_req, rng, name="elut_ii")
-                )
-            tc_i_pool_eff = tc_i_pool if stg["enable_tcr"] else tc_i_pop_pool
-            tc_ii_pool_eff = tc_ii_pool if stg["enable_tcr"] else tc_ii_pop_pool
-            bulk_batch = bulk_pool.sample(rng, n_bulk) if n_bulk > 0 else []
-            mapp_batch = (
-                mapp_pool.sample(rng, min(len(mapp_pool), max(8, n_proc // 2)))
-                if (mapp_pool is not None and len(mapp_pool) > 0 and n_proc > 0)
-                else []
-            )
-            untyped_batch = (
-                untyped_elut_pool.sample(rng, n_elut_untyped)
-                if (untyped_elut_pool is not None and n_elut_untyped > 0)
-                else []
-            )
-            n_e1_req = 0 if ligand_epoch else min(n_elut_i, len(elut_i))
-            if n_e1_req <= 0:
-                elut_i_batch: list[Observation] = []
-            elif elut_i_mono_div is not None and elut_i_multi_div is not None:
-                if len(elut_i_mono_div) > 0 and len(elut_i_multi_div) > 0:
-                    n_e1_m = max(1, min(n_e1_req, int(round(n_e1_req * float(elut_i_mono_frac)))))
-                    n_e1_p = max(0, n_e1_req - n_e1_m)
-                    elut_i_batch = elut_i_mono_div.sample(rng, n_e1_m) + elut_i_multi_div.sample(
-                        rng, n_e1_p
+                    if (
+                        use_class2_short_curriculum
+                        and len(elut_ii_div["all_short"]) > 0
+                        and len(elut_ii_div["all_long"]) > 0
                     )
-                elif len(elut_i_mono_div) > 0:
-                    elut_i_batch = elut_i_mono_div.sample(rng, n_e1_req)
-                else:
-                    elut_i_batch = elut_i_multi_div.sample(rng, n_e1_req)
-            else:
-                elut_i_batch = _draw_seq(elut_i, n_e1_req, rng, name="elut_i")
-            if ligand_epoch:
-                idx_i, idx_ii = ligand_epoch.indices(step)
-                elut_i_batch = elut_i.materialize_indices(idx_i)
-                elut_ii_batch = elut_ii.materialize_indices(idx_ii)
-            raw_batch = (
-                elut_i_batch
-                + elut_ii_batch
-                + untyped_batch
-                + (
-                    (
-                        aff_qi_div.sample(rng, min(n_aff_qi, len(aff_qi_div)))
-                        if aff_qi_div is not None and len(aff_qi_div) > 0
-                        else _draw_seq(aff_quant_i, n_aff_qi, rng, name="aff_quant_i")
-                    )
-                    if n_aff_qi > 0
-                    else []
+                    else elut_ii_div["all_any"].sample(rng, n_e2_req)
                 )
-                + (
-                    (
-                        aff_li_div.sample(rng, min(n_aff_li, len(aff_li_div)))
-                        if aff_li_div is not None and len(aff_li_div) > 0
-                        else _draw_seq(aff_qual_i, n_aff_li, rng, name="aff_qual_i")
-                    )
-                    if n_aff_li > 0
-                    else []
+        elif use_mono_e2:
+            prog_m = float(elut_step) / float(
+                max(1, int(float(monoallelic_cls2_warmup_frac) * elut_total))
+            )
+            mono_frac = 0.80 - 0.30 * prog_m  # 80% -> 50% mono-allelic over warmup
+            n_mono = min(len(elut_ii_mono), max(1, int(round(n_e2_req * mono_frac))))
+            n_rest = max(0, n_e2_req - n_mono)
+            _e2_draw_fn = (
+                (lambda s, k: cyclic_decks.draw(s, k, name="elut_ii_curric"))
+                if cyclic_decks is not None
+                else None
+            )
+            e2_mono_part = (
+                sample_class2_curriculum(
+                    elut_ii_mono_short,
+                    elut_ii_mono_long,
+                    n_mono,
+                    rng,
+                    step=elut_step,
+                    warmup_steps=max(1, int(0.40 * elut_total)),
+                    start_short_frac=0.65,
+                    draw_fn=_e2_draw_fn,
                 )
-                + (
-                    (
-                        (
-                            aff_qii_div.sample_blocks(
-                                rng,
-                                min(n_aff_qii, len(aff_qii_div)),
-                                block_size=(
-                                    int(aff_qii_block_size)
-                                    if int(aff_qii_block_size) > 0
-                                    else (4 if bool(use_multipass_recipe) else 1)
-                                ),
-                            )
-                            if (int(aff_qii_block_size) > 1 or bool(use_multipass_recipe))
-                            else aff_qii_div.sample(rng, min(n_aff_qii, len(aff_qii_div)))
-                        )
-                        if aff_qii_div is not None and len(aff_qii_div) > 0
-                        else _draw_seq(aff_quant_ii, n_aff_qii, rng, name="aff_quant_ii")
-                    )
-                    if n_aff_qii > 0
-                    else []
+                if (use_class2_short_curriculum and elut_ii_mono_short and elut_ii_mono_long)
+                else _draw_seq(elut_ii_mono, n_mono, rng, name="elut_ii_mono")
+            )
+            e2_rest_part = (
+                sample_class2_curriculum(
+                    elut_ii_short,
+                    elut_ii_long,
+                    n_rest,
+                    rng,
+                    step=elut_step,
+                    warmup_steps=max(1, int(0.40 * elut_total)),
+                    start_short_frac=0.65,
+                    draw_fn=_e2_draw_fn,
                 )
-                + (
-                    (
-                        aff_lii_div.sample(rng, min(n_aff_lii, len(aff_lii_div)))
-                        if aff_lii_div is not None and len(aff_lii_div) > 0
-                        else _draw_seq(aff_qual_ii, n_aff_lii, rng, name="aff_qual_ii")
-                    )
-                    if n_aff_lii > 0
-                    else []
+                if (n_rest > 0 and use_class2_short_curriculum and elut_ii_short and elut_ii_long)
+                else (_draw_seq(elut_ii, n_rest, rng, name="elut_ii") if n_rest > 0 else [])
+            )
+            elut_ii_batch = e2_mono_part + e2_rest_part
+        else:
+            _e2_draw_fn = (
+                (lambda s, k: cyclic_decks.draw(s, k, name="elut_ii_curric"))
+                if cyclic_decks is not None
+                else None
+            )
+            elut_ii_batch = (
+                sample_class2_curriculum(
+                    elut_ii_short,
+                    elut_ii_long,
+                    n_e2_req,
+                    rng,
+                    step=elut_step,
+                    warmup_steps=max(1, int(0.40 * elut_total)),
+                    start_short_frac=0.65,
+                    draw_fn=_e2_draw_fn,
                 )
-                + (stab_pool.sample(rng, n_stab) if n_stab > 0 else [])
-                + (tc_i_pool_eff.sample(rng, n_tc_i) if n_tc_i > 0 else [])
-                + (tc_ii_pool_eff.sample(rng, n_tc_ii) if n_tc_ii > 0 else [])
-                + (q1_proc_pool.sample(rng, n_proc) if n_proc > 0 else [])
-                + mapp_batch
-                + bulk_batch
-                + aux_draws["raw_aux"]
+                if (use_class2_short_curriculum and elut_ii_short and elut_ii_long)
+                else _draw_seq(elut_ii, n_e2_req, rng, name="elut_ii")
             )
-            # Smart cross-allele MS binding InfoNCE groups (pure Q0 pocket specificity)
-            as_anchors = max(16, int(round(24 * aux_scale))) if batch_size >= 512 else 16
-            as_negs = 20 if batch_size >= 512 else 16
-            as_groups = (
-                allele_swap_pool.sample_groups(
-                    raw_batch, rng, anchors_per_class=as_anchors, negatives_per_anchor=as_negs
-                )
-                if run_aux_step
-                else []
-            )
-            # Smart biologically grounded negatives: OTF proteome + balanced causal +
-            # full-catalog pocket-scrambled binding & cross-class swaps (all cosine-decayed!)
-            synth_aug, _ = synth_layerer.augment_batch(
-                raw_batch, step=elut_step, total_steps=elut_total, rng=rng
-            )
-            synth_only = [r for r in synth_aug[len(raw_batch) :] if len(r.peptide) >= 5]
-            batch = otf.augment_batch(
-                raw_batch,
-                rng,
-                step=elut_step,
-                total_steps=elut_total,
-                include_uniform_elution=(sb_engine is None),
-            )
-            matched_parents = batch[: len(raw_batch)]
-            batch, _ = causal_neg_gen.augment_batch(
-                batch, step=elut_step, total_steps=elut_total, rng=rng
-            )
-            batch.extend(synth_only)
-            if sb_engine is not None:
-                eff_k_hard = 0
-            else:
-                _, eff_k_hard = otf.effective_counts(step=elut_step, total_steps=elut_total)
-                hnm_every = max(1, int(hard_decoy_every_k_steps))
-                do_mine_hard = (hnm_every <= 1) or (((step - 1) % hnm_every) == 0)
-                if eff_k_hard > 0:
-                    if do_mine_hard:
-                        if int(hard_decoy_shared_bank_size) > 0:
-                            hard_mine_parents = list(matched_parents)
-                        else:
-                            hard_groups = otf.sample_hard_candidates(
-                                matched_parents, rng, step=elut_step, total_steps=elut_total
-                            )
-                    else:
-                        hard_cache_parents = list(matched_parents)
-            focal_g = 0.0 if elut_step < int(0.30 * elut_total) else 1.5
-
-        mhc_pre_batch = (
-            rng.sample(mhc_catalog, min(32, len(mhc_catalog)))
-            if (run_aux_step and mhc_catalog and float(stg["mhc_pretrain_weight"]) > 0.0)
+        bulk_batch = bulk_pool.sample(rng, n_bulk) if n_bulk > 0 else []
+        mapp_batch = (
+            mapp_pool.sample(rng, min(len(mapp_pool), max(8, n_proc // 2)))
+            if (mapp_pool is not None and len(mapp_pool) > 0 and n_proc > 0)
             else []
         )
+        untyped_batch = (
+            untyped_elut_pool.sample(rng, n_elut_untyped)
+            if (untyped_elut_pool is not None and n_elut_untyped > 0)
+            else []
+        )
+        n_e1_req = 0 if ligand_epoch else min(n_elut_i, len(elut_i))
+        if n_e1_req <= 0:
+            elut_i_batch: list[Observation] = []
+        elif elut_i_mono_div is not None and elut_i_multi_div is not None:
+            if len(elut_i_mono_div) > 0 and len(elut_i_multi_div) > 0:
+                n_e1_m = max(1, min(n_e1_req, int(round(n_e1_req * float(elut_i_mono_frac)))))
+                n_e1_p = max(0, n_e1_req - n_e1_m)
+                elut_i_batch = elut_i_mono_div.sample(rng, n_e1_m) + elut_i_multi_div.sample(
+                    rng, n_e1_p
+                )
+            elif len(elut_i_mono_div) > 0:
+                elut_i_batch = elut_i_mono_div.sample(rng, n_e1_req)
+            else:
+                elut_i_batch = elut_i_multi_div.sample(rng, n_e1_req)
+        else:
+            elut_i_batch = _draw_seq(elut_i, n_e1_req, rng, name="elut_i")
+        if ligand_epoch:
+            idx_i, idx_ii = ligand_epoch.indices(step)
+            elut_i_batch = elut_i.materialize_indices(idx_i)
+            elut_ii_batch = elut_ii.materialize_indices(idx_ii)
+        raw_batch = (
+            elut_i_batch
+            + elut_ii_batch
+            + untyped_batch
+            + (
+                (
+                    aff_qi_div.sample(rng, min(n_aff_qi, len(aff_qi_div)))
+                    if aff_qi_div is not None and len(aff_qi_div) > 0
+                    else _draw_seq(aff_quant_i, n_aff_qi, rng, name="aff_quant_i")
+                )
+                if n_aff_qi > 0
+                else []
+            )
+            + (
+                (
+                    aff_li_div.sample(rng, min(n_aff_li, len(aff_li_div)))
+                    if aff_li_div is not None and len(aff_li_div) > 0
+                    else _draw_seq(aff_qual_i, n_aff_li, rng, name="aff_qual_i")
+                )
+                if n_aff_li > 0
+                else []
+            )
+            + (
+                (
+                    (
+                        aff_qii_div.sample_blocks(
+                            rng,
+                            min(n_aff_qii, len(aff_qii_div)),
+                            block_size=(
+                                int(aff_qii_block_size)
+                                if int(aff_qii_block_size) > 0
+                                else (4 if bool(use_multipass_recipe) else 1)
+                            ),
+                        )
+                        if (int(aff_qii_block_size) > 1 or bool(use_multipass_recipe))
+                        else aff_qii_div.sample(rng, min(n_aff_qii, len(aff_qii_div)))
+                    )
+                    if aff_qii_div is not None and len(aff_qii_div) > 0
+                    else _draw_seq(aff_quant_ii, n_aff_qii, rng, name="aff_quant_ii")
+                )
+                if n_aff_qii > 0
+                else []
+            )
+            + (
+                (
+                    aff_lii_div.sample(rng, min(n_aff_lii, len(aff_lii_div)))
+                    if aff_lii_div is not None and len(aff_lii_div) > 0
+                    else _draw_seq(aff_qual_ii, n_aff_lii, rng, name="aff_qual_ii")
+                )
+                if n_aff_lii > 0
+                else []
+            )
+            + (stab_pool.sample(rng, n_stab) if n_stab > 0 else [])
+            + (tc_i_pool.sample(rng, n_tc_i) if n_tc_i > 0 else [])
+            + (tc_ii_pool.sample(rng, n_tc_ii) if n_tc_ii > 0 else [])
+            + (q1_proc_pool.sample(rng, n_proc) if n_proc > 0 else [])
+            + mapp_batch
+            + bulk_batch
+            + aux_draws["raw_aux"]
+        )
+        # Smart cross-allele MS binding InfoNCE groups (pure Q0 pocket specificity)
+        as_anchors = max(16, int(round(24 * aux_scale))) if batch_size >= 512 else 16
+        as_negs = 20 if batch_size >= 512 else 16
+        as_groups = (
+            allele_swap_pool.sample_groups(
+                raw_batch, rng, anchors_per_class=as_anchors, negatives_per_anchor=as_negs
+            )
+            if run_aux_step
+            else []
+        )
+        # Smart biologically grounded negatives: OTF proteome + balanced causal +
+        # full-catalog pocket-scrambled binding & cross-class swaps (all cosine-decayed!)
+        synth_aug, _ = synth_layerer.augment_batch(
+            raw_batch, step=elut_step, total_steps=elut_total, rng=rng
+        )
+        synth_only = [r for r in synth_aug[len(raw_batch) :] if len(r.peptide) >= 5]
+        batch = otf.augment_batch(
+            raw_batch,
+            rng,
+            step=elut_step,
+            total_steps=elut_total,
+            include_uniform_elution=(sb_engine is None),
+        )
+        matched_parents = batch[: len(raw_batch)]
+        batch, _ = causal_neg_gen.augment_batch(
+            batch, step=elut_step, total_steps=elut_total, rng=rng
+        )
+        batch.extend(synth_only)
+        if sb_engine is not None:
+            eff_k_hard = 0
+        else:
+            _, eff_k_hard = otf.effective_counts(step=elut_step, total_steps=elut_total)
+            hnm_every = max(1, int(hard_decoy_every_k_steps))
+            do_mine_hard = (hnm_every <= 1) or (((step - 1) % hnm_every) == 0)
+            if eff_k_hard > 0:
+                if do_mine_hard:
+                    if int(hard_decoy_shared_bank_size) > 0:
+                        hard_mine_parents = list(matched_parents)
+                    else:
+                        hard_groups = otf.sample_hard_candidates(
+                            matched_parents, rng, step=elut_step, total_steps=elut_total
+                        )
+                else:
+                    hard_cache_parents = list(matched_parents)
+        focal_g = 0.0 if elut_step < int(0.30 * elut_total) else 1.5
+
         teacher_batch: list[TeacherDistillRecord] = (
             teacher_pool.sample(rng, int(teacher_distill_batch_size))
             if (
@@ -3718,7 +3564,6 @@ def run_presto_v6(
             "apc_batch": apc_batch,
             "apc_cswap_collated": apc_cswap_collated_cpu,
             "focal_g": float(focal_g),
-            "mhc_pre_batch": mhc_pre_batch,
             "dia_dda_batch": dia_dda_batch,
             "nested_batch": nested_batch,
             "qad_batch": qad_batch,
@@ -3733,7 +3578,7 @@ def run_presto_v6(
         }
 
     def _run_gpu_step(step: int, payload: dict[str, Any], wait_ms: float) -> None:
-        nonlocal last_stage_id, micro_cap
+        nonlocal micro_cap
         stg = payload["stg"]
         batch = payload["batch"]
         collated_batch = payload.get("collated_batch")
@@ -3746,7 +3591,6 @@ def run_presto_v6(
         apc_batch = payload["apc_batch"]
         apc_cswap_collated = payload.get("apc_cswap_collated")
         focal_g = float(payload["focal_g"])
-        mhc_pre_batch = payload["mhc_pre_batch"]
         dia_dda_batch = payload["dia_dda_batch"]
         nested_batch = payload["nested_batch"]
         qad_batch = payload["qad_batch"]
@@ -3788,24 +3632,6 @@ def run_presto_v6(
             )
             corpus_manifest["step1_label_integrity"] = step_audit
             print(format_step0_endpoint_truth_table(step_audit), flush=True)
-
-        if stg["stage_id"] != last_stage_id and progressive_curriculum:
-            prev_stg_id = last_stage_id
-            last_stage_id = int(stg["stage_id"])
-            if stage_anchor is not None and prev_stg_id == 2 and last_stage_id == 3:
-                n_anc = stage_anchor.snapshot(model)
-                print(
-                    f"[v6] Snapshotted Stage-2 Q0 anchor ({n_anc} tensors, w={stage_anchor_weight})",  # noqa: E501
-                    flush=True,
-                )
-            print(
-                f"[v6] >>> Progressive Stage {stg['stage_id']}: {stg['stage_name']} "
-                f"(step={step}/{steps}, q14_lr_scale={stg['q14_lr_scale']}, "
-                f"ms_lr_scale={stg.get('ms_dedicated_lr_scale', stg['q14_lr_scale'])}, "
-                f"q0={stg['enable_q0']}, elut={stg['enable_elution']}, "
-                f"tc={stg['enable_tcell']}, tcr={stg['enable_tcr']})",
-                flush=True,
-            )
 
         cur_lr = compute_v8_lr(
             step,
@@ -3940,8 +3766,6 @@ def run_presto_v6(
                     allele_swap_margin=allele_swap_margin,
                     coreceptor_swap_weight=eff_cswap_w,
                     tcr_infonce_weight=eff_tcr_w,
-                    mhc_pretrain_inputs=mhc_pre_batch,
-                    mhc_pretrain_weight=float(stg["mhc_pretrain_weight"]) * aux_w_mult,
                     dia_dda_pairs=dia_dda_batch,
                     dia_dda_weight=float(stg["dia_dda_weight"]) * aux_w_mult,
                     indirect_ms_batch=indirect_ms_batch,
@@ -3954,10 +3778,6 @@ def run_presto_v6(
                     fast_peptide_ms_collated=fast_peptide_ms_collated,
                     fast_peptide_ms_weight=float(fast_peptide_ms_weight),
                     apc_cswap_collated=apc_cswap_collated,
-                    stage_anchor=stage_anchor if stg["stage_id"] >= 3 else None,
-                    stage_anchor_weight=(
-                        float(stage_anchor_weight) if stg["stage_id"] >= 3 else 0.0
-                    ),
                     micro_batch_max_rows=micro_cap,
                     use_bf16=can_bf16,
                     use_fp16=use_fp16_cuda,
@@ -4923,9 +4743,6 @@ def main(
     apc_stratify_by_target: bool = False,
     use_wave10_shards: bool = True,
     use_wave11_shards: bool = True,
-    progressive_curriculum: bool = False,
-    stage_fracs: str = "0.05,0.17,0.54,0.12,0.12",
-    stage1b_mhc_weight: float = 0.0,
     coreceptor_swap_weight: float = 0.08,
     tcr_infonce_weight: float = 0.15,
     use_fp16_amp: bool = True,
@@ -4939,7 +4756,6 @@ def main(
     protected_core_famo: bool = False,
     dedicated_ms_encoder: bool = False,
     detach_q5_upstream: bool = False,
-    stage_anchor_weight: float = 0.0,
     distinct_binding_assay_heads: bool = False,
     use_dual_processing: bool = False,
     anchor_pinned_bulge: bool = False,
@@ -4967,30 +4783,23 @@ def main(
     pres_kd_nonbinder_cap: float = 0.0,
     separate_nk_head: bool = False,
     sequence_pos_encoding: str = "sinusoidal",
-    discrete_terminus_mode: str = "none",
     ms_encoder_mode: str = "default",
     groove_3d_contact_bias: bool = False,
-    groove_cross_layers: int = 1,
     use_qk_norm: bool = False,
     use_rmsnorm: bool = False,
     dropout: float = 0.1,
     tcr_pep_surface_mode: str = "default",
-    core_relative_pfr_pos: bool = False,
     pfr_pos_mode: str = "default",
     register_preserving_presentation: bool = False,
     core_relative_recognition: bool = False,
     mixed_affinity_dispersion: bool = False,
-    apply_curated_band_intervals: bool = False,
     coupled_boltzmann_kd: bool = False,
     boltzmann_kd_residual_bound: float = 0.0,
     boltzmann_em_energy: bool = False,
-    boltzmann_detached_geom: bool = False,
     flank_dropout_p: float = 0.0,
     direct_bilinear_rank: int = 16,
     openness_gated_direct_bilinear: bool = False,
     topology_gated_stab_offset: bool = False,
-    use_lean_aligned_encoder: bool = False,
-    use_streamlined_groove_surface: bool = False,
     thermodynamic_half_life_anchor: bool = False,
     half_life_kinetic_residual_bound: float = 1.5,
     thermodynamic_thermal_anchor: bool = False,
@@ -5130,9 +4939,6 @@ def main(
         apc_stratify_by_target=apc_stratify_by_target,
         use_wave10_shards=use_wave10_shards,
         use_wave11_shards=use_wave11_shards,
-        progressive_curriculum=progressive_curriculum,
-        stage_fracs=stage_fracs,
-        stage1b_mhc_weight=stage1b_mhc_weight,
         coreceptor_swap_weight=coreceptor_swap_weight,
         tcr_infonce_weight=tcr_infonce_weight,
         use_fp16_amp=use_fp16_amp,
@@ -5146,7 +4952,6 @@ def main(
         protected_core_famo=protected_core_famo,
         dedicated_ms_encoder=dedicated_ms_encoder,
         detach_q5_upstream=detach_q5_upstream,
-        stage_anchor_weight=stage_anchor_weight,
         distinct_binding_assay_heads=distinct_binding_assay_heads,
         use_dual_processing=use_dual_processing,
         anchor_pinned_bulge=anchor_pinned_bulge,
@@ -5174,30 +4979,23 @@ def main(
         pres_kd_nonbinder_cap=pres_kd_nonbinder_cap,
         separate_nk_head=separate_nk_head,
         sequence_pos_encoding=sequence_pos_encoding,
-        discrete_terminus_mode=discrete_terminus_mode,
         ms_encoder_mode=ms_encoder_mode,
         groove_3d_contact_bias=groove_3d_contact_bias,
-        groove_cross_layers=groove_cross_layers,
         use_qk_norm=use_qk_norm,
         use_rmsnorm=use_rmsnorm,
         dropout=dropout,
         tcr_pep_surface_mode=tcr_pep_surface_mode,
-        core_relative_pfr_pos=core_relative_pfr_pos,
         pfr_pos_mode=pfr_pos_mode,
         register_preserving_presentation=register_preserving_presentation,
         core_relative_recognition=core_relative_recognition,
         mixed_affinity_dispersion=mixed_affinity_dispersion,
-        apply_curated_band_intervals=apply_curated_band_intervals,
         coupled_boltzmann_kd=coupled_boltzmann_kd,
         boltzmann_kd_residual_bound=boltzmann_kd_residual_bound,
         boltzmann_em_energy=boltzmann_em_energy,
-        boltzmann_detached_geom=boltzmann_detached_geom,
         flank_dropout_p=flank_dropout_p,
         direct_bilinear_rank=direct_bilinear_rank,
         openness_gated_direct_bilinear=openness_gated_direct_bilinear,
         topology_gated_stab_offset=topology_gated_stab_offset,
-        use_lean_aligned_encoder=use_lean_aligned_encoder,
-        use_streamlined_groove_surface=use_streamlined_groove_surface,
         thermodynamic_half_life_anchor=thermodynamic_half_life_anchor,
         half_life_kinetic_residual_bound=half_life_kinetic_residual_bound,
         thermodynamic_thermal_anchor=thermodynamic_thermal_anchor,

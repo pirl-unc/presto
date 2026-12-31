@@ -15,7 +15,7 @@ from ..models.presto_v8 import PrestoV8
 def v8_stage_grad_norms(model: PrestoV8) -> dict[str, float]:
     """Per-stage L2 gradient norms across all causal stages (for InteractionNode benchmarks)."""
     stage_prefixes = {
-        "encoder": ("encoder.", "aux_protein_encoder."),
+        "encoder": ("encoder.",),
         "binding": (
             "groove_",
             "q0_",
@@ -170,10 +170,6 @@ def _classify_v8_param(
         or "emb" in name.lower()
         or name.startswith("output_types.")
     )
-    # Shared 100-slot GrooveSurfaceTransformer is the backbone MHC encoder -> 1.0x core LR
-    # (never 1.5x q0 LR, which caused Class I groove-closure kappa_n collapse in C5!).
-    if name.startswith("groove_surface_encoder."):
-        return ("core", no_wd)
     if name.startswith(q0_prefixes):
         return ("q0", no_wd)
     if bool(model.config.dedicated_ms_encoder) and name.startswith(ms_ded_prefixes):

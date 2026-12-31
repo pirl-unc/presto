@@ -221,7 +221,6 @@ class Q5RimEncoder(nn.Module):
         *,
         n_heads: int = 8,
         dropout: float = 0.1,
-        use_surface_states_only: bool = False,
     ) -> None:
         super().__init__()
         norm_slots, rim_indices, _ = resolve_pan_grid_slots(rim_slots)
@@ -231,18 +230,12 @@ class Q5RimEncoder(nn.Module):
         self.rim_slots: tuple[tuple[str, str], ...] = norm_slots
         self.rim_indices: tuple[int, ...] = rim_indices
         self.n_rim: int = len(norm_slots)
-        self.use_surface_states_only: bool = bool(use_surface_states_only)
 
-        if self.use_surface_states_only:
-            self.rim_aa_emb: nn.Embedding | None = None
-            self.rim_aa_proj: nn.Linear | None = None
-            self.rim_slot_emb: nn.Embedding | None = None
-        else:
-            self.rim_aa_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, self.d_model)
-            nn.init.normal_(self.rim_aa_emb.weight, std=1.0 / math.sqrt(float(self.d_model)))
-            self.rim_aa_proj = nn.Linear(self.d_model, self.d_model, bias=False)
-            self.rim_slot_emb = nn.Embedding(self.n_rim, self.d_model)
-            nn.init.normal_(self.rim_slot_emb.weight, std=0.2)
+        self.rim_aa_emb = nn.Embedding(IMGT_AA_VOCAB_SIZE, self.d_model)
+        nn.init.normal_(self.rim_aa_emb.weight, std=1.0 / math.sqrt(float(self.d_model)))
+        self.rim_aa_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.rim_slot_emb = nn.Embedding(self.n_rim, self.d_model)
+        nn.init.normal_(self.rim_slot_emb.weight, std=0.2)
         self.rim_norm = nn.LayerNorm(self.d_model)
 
         # Ordered slot-preserving MHC rim summary (zero-init residual into z_mhc_q5)
@@ -269,23 +262,6 @@ class Q5RimEncoder(nn.Module):
         self.attn_out = nn.Linear(self.d_model, self.d_model)
         nn.init.zeros_(self.attn_out.weight)
         nn.init.zeros_(self.attn_out.bias)
-
-    def encode_from_surface_tokens(
-        self,
-        rim_states: torch.Tensor,
-        rim_pad: torch.Tensor,
-        *,
-        detach_encoder: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Build ``(rim_summary, rim_bank, rim_pad)`` directly from contextual surface tokens."""
-        st = rim_states.detach() if detach_encoder else rim_states
-        rim_bank = self.rim_norm(st)
-        dt = rim_bank.dtype
-        u = rim_bank.size(0)
-        slot_valid = (~rim_pad).to(dtype=dt).unsqueeze(-1)
-        flat = (self.slot_compress(rim_bank) * slot_valid).reshape(u, -1)
-        rim_summary = self.summary_mlp(flat).to(dtype=dt)
-        return rim_summary, rim_bank, rim_pad
 
     def encode_mhc_rim(
         self,
@@ -1811,40 +1787,6 @@ class _WideFlankConv(nn.Module):
         h_loc = self.local_conv(x)
         h_wide = self.dilated_block(h_loc)
         return h_loc + 0.5 * self.fuse(torch.cat([h_loc, h_wide], dim=1))
-
-
-class ProteinPoolCNN(nn.Module):
-    """Lightweight O(L) multi-scale 1D-CNN protein summary encoder (~135k params at d=256).
-
-    Encodes variable-length auxiliary proteins (MHC domain summaries, stalks, CD8/CD4/NK chains,
-    proteases, APM perturbation targets, and cytokines) in linear time without O(L^2) attention.
-    """
-
-    def __init__(self, d_model: int, *, dropout: float = 0.1, vocab_size: int = 21) -> None:
-        super().__init__()
-        self.d_model = int(d_model)
-        self.embedding = nn.Embedding(int(vocab_size), 64, padding_idx=0)
-        self.conv1 = nn.Conv1d(64, 96, kernel_size=5, padding=2)
-        self.conv2 = nn.Conv1d(96, 128, kernel_size=3, padding=1)
-        self.out_proj = nn.Sequential(
-            nn.LayerNorm(256),
-            nn.Linear(256, self.d_model),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.LayerNorm(self.d_model),
-        )
-
-    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
-        mask = tokens != 0  # (B, L)
-        x = self.embedding(tokens).transpose(1, 2)  # (B, 64, L)
-        h = F.gelu(self.conv1(x))
-        h = F.gelu(self.conv2(h))  # (B, 128, L)
-        m_f = mask.unsqueeze(1).to(dtype=h.dtype)
-        h_m = h * m_f
-        mean_p = h_m.sum(dim=2) / m_f.sum(dim=2).clamp_min(1.0)
-        max_p = h.masked_fill(~mask.unsqueeze(1), -1e4).max(dim=2).values
-        max_p = max_p * mask.any(dim=1, keepdim=True).to(dtype=h.dtype)
-        return self.out_proj(torch.cat([mean_p, max_p], dim=-1))
 
 
 class _PackedResidues(dict[str, torch.Tensor]):

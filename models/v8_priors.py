@@ -349,8 +349,6 @@ def initialize_v8_structural_priors(
             w[0].zero_()
 
         _init_aa_emb(model.encoder.embedding)
-        if model.aux_protein_encoder is not None:
-            _init_aa_emb(model.aux_protein_encoder.embedding)
         if model.ms_backbone is not None:
             _init_aa_emb(model.ms_backbone.embedding)
 
@@ -379,9 +377,6 @@ def initialize_v8_structural_priors(
                     if v_rms > 1e-6:
                         w_imgt[sp_idx].copy_((v_sp * (target_rms / v_rms)).to(dtype=w_imgt.dtype))
 
-        if model.groove_surface_encoder is not None:
-            _init_imgt_aa_emb(model.groove_surface_encoder.aa_emb, 20261224)
-            receipt["groove_surface_slots"] = int(model.groove_surface_encoder.n_surface)
         if model.q0_imgt_aa_emb is not None:
             _init_imgt_aa_emb(model.q0_imgt_aa_emb, 20261221)
         if model.q5_rim_encoder is not None:
@@ -482,39 +477,26 @@ def initialize_v8_structural_priors(
                     dtype=torch.float32,
                 )  # [kappa_n_raw, kappa_c_raw, w0_raw]
                 n_t = 3
-            if model.groove_surface_encoder is not None:
-                # Strictly same_chain=None so ridge learns purely from aligned groove sequences!
-                sf_r = model.groove_surface_encoder(
-                    [(g1, g2, None) for g1, g2 in sampled],
-                    device=dev,
-                    dtype=dt,
-                    top_drop_p=0.0,
-                )
-                g_ctx_u = torch.cat([sf_r["z_g1"], sf_r["z_g2"]], dim=-1)
-                g_grid = sf_r["g_bind"]
-            else:
-                seqs = [s for p in sampled for s in p]
-                enc_p, enc_s = model._encode_all((), aux_seqs=seqs)
-                c0 = model.groove_chain_emb.weight[0].to(dtype=dt)
-                c1 = model.groove_chain_emb.weight[1].to(dtype=dt)
-                # Strictly same_chain=None so ridge learns purely from groove sequences!
-                g_ctx_u = torch.stack(
-                    [torch.cat([enc_p[g1], enc_p[g2]], dim=-1) for g1, g2 in sampled]
-                )
-                g_grid = model._build_groove_grid(
-                    [(g1, g2, None) for g1, g2 in sampled],
-                    enc_s,
-                    c0,
-                    c1,
-                    device=dev,
-                    dtype=dt,
-                    top_drop_p=0.0,
-                    apply_g_norm=True,
-                )
-                if model.groove_cross_sa is not None and model.groove_cross_norm is not None:
-                    gn = model.groove_cross_norm(g_grid)
-                    g_sa, _ = model.groove_cross_sa(gn, gn, gn, need_weights=False)
-                    g_grid = g_grid + g_sa
+            seqs = [s for p in sampled for s in p]
+            enc_p, enc_s = model._encode_all((), aux_seqs=seqs)
+            c0 = model.groove_chain_emb.weight[0].to(dtype=dt)
+            c1 = model.groove_chain_emb.weight[1].to(dtype=dt)
+            # Strictly same_chain=None so ridge learns purely from groove sequences!
+            g_ctx_u = torch.stack([torch.cat([enc_p[g1], enc_p[g2]], dim=-1) for g1, g2 in sampled])
+            g_grid = model._build_groove_grid(
+                [(g1, g2, None) for g1, g2 in sampled],
+                enc_s,
+                c0,
+                c1,
+                device=dev,
+                dtype=dt,
+                top_drop_p=0.0,
+                apply_g_norm=True,
+            )
+            if model.groove_cross_sa is not None and model.groove_cross_norm is not None:
+                gn = model.groove_cross_norm(g_grid)
+                g_sa, _ = model.groove_cross_sa(gn, gn, gn, need_weights=False)
+                g_grid = g_grid + g_sa
 
             ga = geom_holder
             g_loc = ga.groove_grid_geom_proj(g_grid).reshape(g_grid.size(0), -1)

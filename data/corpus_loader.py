@@ -1962,7 +1962,6 @@ def load_hitlist_unified_export(
     compute_rank_gauss_scores: bool = False,
     il_holdout_modalities: Iterable[str] = (),
     il_holdout_val_mod: int = 10,
-    apply_curated_band_intervals: bool = False,
     shared_ctx: Any | None = None,
     cache_dir: str | Path | None = None,
 ) -> HitlistUnifiedExport:
@@ -2003,7 +2002,6 @@ def load_hitlist_unified_export(
         compute_rank_gauss_scores=bool(compute_rank_gauss_scores),
         il_holdout_modalities=tuple(str(m) for m in il_holdout_modalities),
         il_holdout_val_mod=int(il_holdout_val_mod),
-        apply_curated_band_intervals=bool(apply_curated_band_intervals),
     )
     return load_hitlist_v2_release(
         d,

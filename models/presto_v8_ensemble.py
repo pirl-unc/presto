@@ -131,7 +131,6 @@ def load_v8_checkpoint_strict(
         "q0_arch": cfg.q0_arch,
         "used_ema": bool(ema_shadow is not None),
         "sequence_pos_encoding": cfg.sequence_pos_encoding,
-        "core_relative_pfr_pos": cfg.core_relative_pfr_pos,
         "pfr_pos_mode": cfg.pfr_pos_mode,
         "bag_agg_mode": cfg.bag_agg_mode,
         "register_free_energy_mode": cfg.register_free_energy_mode,

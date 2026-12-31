@@ -277,20 +277,13 @@ def test_recog_supply_anchor_and_peptide_tcr_surface_causality_and_parity() -> N
     model2.load_state_dict(sd, strict=True)
 
 
-def test_groove_surface_encoder_and_wave_d_scalar_optimizer_buckets() -> None:
+def test_wave_d_scalar_optimizer_buckets() -> None:
     cfg = _tiny_cfg(
-        use_streamlined_groove_surface=True,
         thermodynamic_half_life_anchor=True,
         recog_supply_anchor=True,
         recog_peptide_tcr_surface=True,
     )
     model = PrestoV8(cfg)
-    surf_buckets = {
-        _classify_v8_param(model, n, p)[0]
-        for n, p in model.named_parameters()
-        if n.startswith("groove_surface_encoder.")
-    }
-    assert surf_buckets == {"core"}, f"Expected groove_surface_encoder in core, got {surf_buckets}"
 
     params_by_name = dict(model.named_parameters())
     for sname in (

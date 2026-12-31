@@ -41,7 +41,7 @@ def _dummy_mhc(
 def _make_v8(
     *,
     q0_arch: str = "sliding_softpocket_fixed",
-    rfe_mode: str = "exact_equilibrium_partition",
+    rfe_mode: str = "occupancy_weighted_pocket_energy",
     readout_mode: str = "split_linear",
     use_ms_biophys_protocol: bool = False,
     use_mechanistic_erap_module: bool = False,
@@ -65,112 +65,6 @@ def _make_v8(
         use_mechanistic_erap_module=use_mechanistic_erap_module,
     )
     return PrestoV8(cfg)
-
-
-def test_exact_equilibrium_partition_g1_math_invariance_and_zero_wall_grad() -> None:
-    """Verify exact logsumexp Kd identity, class invariance, and zero open-groove wall grad."""
-    torch.manual_seed(0)
-    model = _make_v8(q0_arch="sliding_softpocket_fixed", rfe_mode="exact_equilibrium_partition")
-    model.eval()
-
-    # Force open groove (kappa_raw = -3.0 -> relu == 0.0) on groove_geom_mlp output bias
-    sl = model.q0_sliding_head
-    assert sl is not None
-    with torch.no_grad():
-        out_lin = sl.groove_geom_mlp[-1]
-        assert isinstance(out_lin, torch.nn.Linear)
-        out_lin.weight.zero_()
-        out_lin.bias.copy_(torch.tensor([-3.0, -3.0, 0.0, 1.0, 1.0, 0.0, 0.0]))
-
-    m_i = _dummy_mhc(allele="TEST-MHC", mhc_class="I")
-    m_ii = _dummy_mhc(allele="TEST-MHC", mhc_class="II")
-    m_none = _dummy_mhc(allele="TEST-MHC", mhc_class=None)
-
-    rows_i = [
-        Observation(
-            observation_id="p1",
-            source="test",
-            endpoint="ic50",
-            peptide="PKYVKQNTLKLAT",
-            mhc=(m_i,),
-            value=50000.0,
-            qualifier="=",
-            context=Context(),
-        )
-    ]
-    rows_ii = [
-        Observation(
-            observation_id="p1",
-            source="test",
-            endpoint="ic50",
-            peptide="PKYVKQNTLKLAT",
-            mhc=(m_ii,),
-            value=50000.0,
-            qualifier="=",
-            context=Context(),
-        )
-    ]
-    rows_none = [
-        Observation(
-            observation_id="p1",
-            source="test",
-            endpoint="ic50",
-            peptide="PKYVKQNTLKLAT",
-            mhc=(m_none,),
-            value=50000.0,
-            qualifier="=",
-            context=Context(),
-        )
-    ]
-
-    with torch.no_grad():
-        out_i = model.forward_batch(rows_i, compute_receptors=False)
-        out_ii = model.forward_batch(rows_ii, compute_receptors=False)
-        out_none = model.forward_batch(rows_none, compute_receptors=False)
-
-    # 1. Exact sequence-only invariance across mhc_class in {"I", "II", None}
-    for key in ("log10_kd", "boltzmann_fe", "z_bind"):
-        assert torch.allclose(out_i["binding"][key], out_ii["binding"][key], atol=1e-6)
-        assert torch.allclose(out_i["binding"][key], out_none["binding"][key], atol=1e-6)
-
-    # 2. Exact mathematical identity: canonical_kd == b_kd - (1/ln10) logsumexp(-ln10 * e_cand)
-    ri = out_i["binding"]["reg_info"]
-    beta_phys = math.log(10.0)
-    e_cand = ri["cand_energies"].float()
-    expected_fe = -torch.logsumexp(-beta_phys * e_cand, dim=0) / beta_phys
-    b_kd = model.output_types.prior_bias("ic50", device=e_cand.device, dtype=torch.float32)
-    assert torch.allclose(out_i["binding"]["boltzmann_fe"][0].float(), expected_fe, atol=1e-4)
-    assert torch.allclose(out_i["binding"]["log10_kd"][0].float(), b_kd + expected_fe, atol=1e-4)
-
-    # 3. Verify exact steric wall == 0.0 & steric gradient == 0.0 on open grooves, AND
-    # exact responsibility focusing: d(log10_kd)/d(e_cand) == reg_w (softmax(-ln10 * e_cand))!
-    model.train()
-    model.zero_grad()
-    out_tr = model.forward_batch(rows_ii, compute_receptors=False)
-    e_cand_tr = out_tr["binding"]["reg_info"]["cand_energies"]
-    reg_w_tr = out_tr["binding"]["reg_info"]["cand_probs"]
-    e_cand_tr.retain_grad()
-    kd_pred = out_tr["binding"]["log10_kd"]
-    kd_pred.sum().backward()
-    assert e_cand_tr.grad is not None
-    assert torch.allclose(e_cand_tr.grad.float(), reg_w_tr.detach().float(), atol=1e-4)
-
-    # Verify kappa_n / kappa_c on open groove are exact 0.0 (zero steric wall on sliding 9-mers!)
-    g_u_check = out_tr["binding"]["geom"]
-    assert float(g_u_check["kappa_n_u"].max().item()) == 0.0
-    assert float(g_u_check["kappa_c_u"].max().item()) == 0.0
-    # Cooperative pocket energy + nonlinear cand_energy_head MUST receive nonzero gradients!
-    assert sl.direct_bilinear is not None and sl.direct_bilinear.energy_coop_mlp is not None
-    coop_g = sum(
-        p.grad.abs().sum().item()
-        for p in sl.direct_bilinear.energy_coop_mlp.parameters()
-        if p.grad is not None
-    )
-    cand_g = sum(
-        p.grad.abs().sum().item() for p in sl.cand_energy_head.parameters() if p.grad is not None
-    )
-    assert coop_g > 0.0
-    assert cand_g > 0.0
 
 
 def test_binding_mlp_readout_mode_no_double_decode_and_step0_parity() -> None:
@@ -320,7 +214,7 @@ def test_erap_precollation_parity_and_missing_flank_neutralization() -> None:
 def test_largen_v16_tcell_and_elution_evaluators() -> None:
     """Verify Large-N native T-cell macro-AUROC and unseen-study 1:99 elution evaluators."""
     torch.manual_seed(5)
-    model = _make_v8(rfe_mode="exact_equilibrium_partition")
+    model = _make_v8(rfe_mode="occupancy_weighted_pocket_energy")
     m = _dummy_mhc()
 
     # 1. Native T-cell panel across 2 families
@@ -432,14 +326,13 @@ def test_multiallele_bag_agg_logsumexp_monotonicity_and_deconvolution_panel() ->
         n_heads=4,
         d_ff=64,
         q0_arch="sliding_softpocket_fixed",
-        register_free_energy_mode="exact_equilibrium_partition",
+        register_free_energy_mode="occupancy_weighted_pocket_energy",
         bag_agg_mode="logsumexp",
         direct_pocket_bilinear=True,
         direct_bilinear_rank=8,
         use_dual_processing=True,
         dedicated_ms_encoder=True,
         groove_grid_mode="binding_groove",
-        use_streamlined_groove_surface=True,
     )
     model = PrestoV8(cfg)
     model.eval()
@@ -546,7 +439,6 @@ def test_shared_bank_round_robin_multiallele_hard_decoys_and_logsumexp_parity() 
         bag_agg_mode="logsumexp",
         dedicated_ms_encoder=True,
         groove_grid_mode="binding_groove",
-        use_streamlined_groove_surface=True,
     )
     model = PrestoV8(cfg)
     model.eval()
@@ -734,14 +626,13 @@ def test_pres_kd_nonbinder_cap_and_separate_nk_peptide_attention_and_cached_coor
         n_heads=4,
         d_ff=64,
         q0_arch="sliding_softpocket_fixed",
-        register_free_energy_mode="exact_equilibrium_partition",
+        register_free_energy_mode="occupancy_weighted_pocket_energy",
         bag_agg_mode="logsumexp",
         pres_kd_nonbinder_cap=5.0,
         separate_nk_head=True,
         detach_q5_upstream=True,
         dedicated_ms_encoder=True,
         groove_grid_mode="binding_groove",
-        use_streamlined_groove_surface=True,
     )
     model = PrestoV8(cfg)
     model.train()
@@ -796,7 +687,7 @@ def test_langmuir_occupancy_presentation_physics_and_param_groups() -> None:
         n_heads=4,
         d_ff=64,
         q0_arch="sliding_softpocket_fixed",
-        register_free_energy_mode="exact_equilibrium_partition",
+        register_free_energy_mode="occupancy_weighted_pocket_energy",
         bag_agg_mode="logsumexp",
         presentation_binding_model="langmuir_occupancy",
         loading_half_max_kd_nm_init=500.0,
@@ -804,7 +695,6 @@ def test_langmuir_occupancy_presentation_physics_and_param_groups() -> None:
         detach_q5_upstream=True,
         dedicated_ms_encoder=True,
         groove_grid_mode="binding_groove",
-        use_streamlined_groove_surface=True,
         recog_supply_anchor=True,
     )
     model = PrestoV8(cfg)
@@ -889,7 +779,6 @@ def test_langmuir_occupancy_presentation_physics_and_param_groups() -> None:
         presentation_binding_model="linear",
         nonspecific_binding_kd_nm=100_000.0,
         groove_grid_mode="binding_groove",
-        use_streamlined_groove_surface=True,
     )
     m_ns = PrestoV8(cfg_ns)
     lk = torch.tensor([1.0, 2.7, 6.5], requires_grad=True)

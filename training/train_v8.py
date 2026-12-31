@@ -4,7 +4,7 @@ Modular implementation split across:
   - ``presto.training.v8_losses``    : Tobit/interval NLL, batch plan, atomic chunk loss, fast MS
   - ``presto.training.v8_contrasts`` : APC, binding, coreceptor, TCR, enzyme, DIA/DDA & evals
   - ``presto.training.v8_optimizer`` : AdamW / Muon+AdamW param groups, LR schedule, grad norms
-  - ``presto.training.v8_step``      : ``train_step_v8`` and progressive stage helpers
+  - ``presto.training.v8_step``      : ``train_step_v8`` and backward helper
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from .v8_contrasts import (
     evaluate_v8_cysteine_debiasing_gate as evaluate_v8_cysteine_debiasing_gate,
     evaluate_v8_structural_registers as evaluate_v8_structural_registers,
 )
+from .v8_helpers import QUANT_CONTRAST_KEY as QUANT_CONTRAST_KEY
 from .v8_losses import (
     UNIFIED_FAMO_FAMILIES_SPLIT_AFFINITY as UNIFIED_FAMO_FAMILIES_SPLIT_AFFINITY,
     _V8BatchPlan as _V8BatchPlan,
@@ -55,16 +56,13 @@ from .v8_optimizer import (
     v8_stage_grad_norms as v8_stage_grad_norms,
 )
 from .v8_step import (
-    StageAnchorRegularizer as StageAnchorRegularizer,
     backward_v8_loss as backward_v8_loss,
-    compute_v8_mhc_pretrain_loss as compute_v8_mhc_pretrain_loss,
-    resolve_v8_progressive_stage as resolve_v8_progressive_stage,
     train_step_v8 as train_step_v8,
 )
 
 __all__ = [
     "CompositeMuonAdamW",
-    "StageAnchorRegularizer",
+    "QUANT_CONTRAST_KEY",
     "UNIFIED_FAMO_FAMILIES_SPLIT_AFFINITY",
     "backward_v8_loss",
     "build_v8_muon_adamw_param_groups",
@@ -77,7 +75,6 @@ __all__ = [
     "compute_v8_enzyme_contrast_loss",
     "compute_v8_fast_peptide_ms_loss",
     "compute_v8_lr",
-    "compute_v8_mhc_pretrain_loss",
     "compute_v8_nested_consistency_loss",
     "compute_v8_quant_allele_diff_loss",
     "compute_v8_tcr_infonce_loss",
@@ -85,7 +82,6 @@ __all__ = [
     "evaluate_v8_cysteine_debiasing_gate",
     "evaluate_v8_structural_registers",
     "heteroscedastic_tobit_loss",
-    "resolve_v8_progressive_stage",
     "train_step_v8",
     "v8_stage_grad_norms",
 ]

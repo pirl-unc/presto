@@ -120,7 +120,6 @@ class SequenceEncoder(nn.Module):
         conformer_kernel_size: int = 0,
         pos_encoding: str = "sinusoidal",
         use_dual_terminus: bool = False,
-        discrete_dual_terminus: bool = False,
         use_qk_norm: bool = False,
         use_rmsnorm: bool = False,
     ):
@@ -136,7 +135,6 @@ class SequenceEncoder(nn.Module):
             vocab_size: Vocabulary size (default: len(AA_VOCAB))
             pos_encoding: "sinusoidal" (N-term absolute) or "rope" (shift-equivariant 1D RoPE)
             use_dual_terminus: Add closed-terminus DualTerminusEncoder (e.g. for MS backbone)
-            discrete_dual_terminus: Enable discrete d_N/d_C/length lookup tables in DualTerminus
             use_qk_norm: Apply per-head RMSNorm on Q and K in RoPE self-attention blocks
             use_rmsnorm: Use RMSNorm instead of LayerNorm in RoPE blocks and final norm
         """
@@ -149,7 +147,6 @@ class SequenceEncoder(nn.Module):
         self.pool = pool
         self.pos_encoding = str(pos_encoding)
         self.use_dual_terminus = bool(use_dual_terminus)
-        self.discrete_dual_terminus = bool(discrete_dual_terminus)
         self.use_qk_norm = bool(use_qk_norm)
         self.use_rmsnorm = bool(use_rmsnorm)
 
@@ -164,7 +161,6 @@ class SequenceEncoder(nn.Module):
             self.dual_term_enc = DualTerminusEncoder(
                 d_model,
                 suppress_open_groove=False,
-                discrete_closed_slots=self.discrete_dual_terminus,
             )
 
         if self.pos_encoding == "rope":
@@ -381,7 +377,6 @@ class MSDualTerminusAdapter(nn.Module):
         d_ff: Optional[int] = None,
         dropout: float = 0.1,
         *,
-        discrete_dual_terminus: bool = False,
         use_qk_norm: bool = False,
         use_rmsnorm: bool = False,
     ) -> None:
@@ -397,7 +392,6 @@ class MSDualTerminusAdapter(nn.Module):
         self.dual_term_enc = DualTerminusEncoder(
             self.d_model,
             suppress_open_groove=False,
-            discrete_closed_slots=bool(discrete_dual_terminus),
         )
         self.in_drop = nn.Dropout(p=dropout)
         self.layers = nn.ModuleList(

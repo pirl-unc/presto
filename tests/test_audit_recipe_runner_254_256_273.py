@@ -479,7 +479,6 @@ def test_issue_256_apc_override_and_joint_step_recording_pool_parity() -> None:
             use_wave11_shards=True,
             balanced_wave11_phys=True,
             scale_aux_with_batch_size=scale_aux,
-            progressive_curriculum=False,
             apc_batch_size=apc_bs,
             tcr_paired_batch_size=12,
             nested_consistency_weight=0.1,
@@ -536,125 +535,6 @@ def test_issue_256_apc_override_and_joint_step_recording_pool_parity() -> None:
             rec["qad_i"].total_requested + rec["qad_ii"].total_requested
             == proj_by["cross_allele_affinity_pairs"]["projected_total_draws"]
         )
-
-
-def test_issue_256_progressive_stage_disabled_auxiliaries_and_full_run_parity() -> None:
-    """Progressive curriculum stages disable gated auxiliaries and match Step-0 projections."""
-    recipe = BatchRecipe.default_multipass_recipe(
-        protected_core_famo=True,
-        include_wave10=True,
-        include_wave11=True,
-    )
-    pool_sizes = _make_full_pool_sizes()
-    # 100 steps with (0.10, 0.20, 0.40, 0.15, 0.15):
-    # Stage 1: 1..10, Stage 2: 11..30, Stage 3: 31..70, Stage 4: 71..85, Stage 5: 86..100
-    cfg = RunnerBatchAllocationConfig(
-        batch_size=512,
-        total_steps=100,
-        use_multipass_recipe=True,
-        protected_core_famo=True,
-        is_v8=True,
-        use_wave10_shards=True,
-        use_wave11_shards=True,
-        balanced_wave11_phys=True,
-        progressive_curriculum=True,
-        stage_fracs=(0.10, 0.20, 0.40, 0.15, 0.15),
-        apc_batch_size=10,
-        tcr_paired_batch_size=14,
-        nested_consistency_weight=0.1,
-        nested_batch_pairs=20,
-        quant_allele_diff_weight=0.2,
-        quant_allele_diff_pairs_i=8,
-        quant_allele_diff_pairs_ii=16,
-        qabund_w10_rows=pool_sizes["quantitative_ms_abundance"],
-        w11_run_count=0,
-        w11_phys_bucket_count=0,
-        qad_i_rows=6_000,
-        qad_ii_rows=12_000,
-    )
-    allocator = RunnerBatchAllocator(recipe, pool_sizes, cfg)
-    proj_by = {r["stream_name"]: r for r in allocator.project_epoch_coverage()}
-
-    # Inspect a Stage 2 step (step=15): elution/APC/NK/TCR/nested/RT/IM/qabund MUST be disabled!
-    rec_s2 = _make_recording_aux_pools(pool_sizes)
-    alloc_s2 = allocator.step_allocation(15)
-    assert alloc_s2.stage["stage_id"] == 2
-    sample_auxiliary_streams_for_step(
-        alloc_s2,
-        rng=random.Random(1),
-        tc_paired_pool=rec_s2["paired_tcr_recognition"],
-        yeast_pool=rec_s2["yeast_display_binding"],
-        nk_pool=rec_s2["nk_receptor_binding"],
-        qabund_pool=rec_s2["quantitative_ms_abundance"],
-        w11_rt_pool=rec_s2["ms_retention_time"],
-        w11_im_pool=rec_s2["ms_ion_mobility"],
-        crystal_pool=rec_s2["pdb_crystal_registers"],
-        apc_pool=rec_s2["apc_perturbation_contrasts"],
-        w11_diadda_pool=rec_s2["paired_dia_vs_dda_ms"],
-        nested_sampler=rec_s2["class2_nested_set_pairs"],
-        qad_sampler_i=rec_s2["qad_i"],
-        qad_sampler_ii=rec_s2["qad_ii"],
-    )
-    for disabled in (
-        "apc_perturbation_contrasts",
-        "nk_receptor_binding",
-        "paired_tcr_recognition",
-        "quantitative_ms_abundance",
-        "ms_retention_time",
-        "ms_ion_mobility",
-        "class2_nested_set_pairs",
-    ):
-        assert alloc_s2.counts[disabled] == 0
-        assert rec_s2[disabled].requests == []
-    assert rec_s2["yeast_display_binding"].requests == [48]
-    assert rec_s2["pdb_crystal_registers"].requests == [16]
-    assert rec_s2["qad_i"].requests == [8]
-    assert rec_s2["qad_ii"].requests == [16]
-
-    # Full 100-step progressive run: every single projectable auxiliary stream matches Step-0!
-    rec_all = _make_recording_aux_pools(pool_sizes)
-    rng = random.Random(2)
-    for s in range(1, 101):
-        sample_auxiliary_streams_for_step(
-            allocator.step_allocation(s),
-            rng=rng,
-            tc_paired_pool=rec_all["paired_tcr_recognition"],
-            yeast_pool=rec_all["yeast_display_binding"],
-            nk_pool=rec_all["nk_receptor_binding"],
-            qabund_pool=rec_all["quantitative_ms_abundance"],
-            w11_rt_pool=rec_all["ms_retention_time"],
-            w11_im_pool=rec_all["ms_ion_mobility"],
-            crystal_pool=rec_all["pdb_crystal_registers"],
-            apc_pool=rec_all["apc_perturbation_contrasts"],
-            w11_diadda_pool=rec_all["paired_dia_vs_dda_ms"],
-            nested_sampler=rec_all["class2_nested_set_pairs"],
-            qad_sampler_i=rec_all["qad_i"],
-            qad_sampler_ii=rec_all["qad_ii"],
-        )
-
-    # Exact stage-gated totals: APC active Stages 3-5 (70 steps * 10 = 700),
-    # NK active Stages 4-5 (30 steps * 24 = 720), paired_tcr active Stage 5 (15 steps * 14 = 210)
-    assert rec_all["apc_perturbation_contrasts"].total_requested == 700
-    assert rec_all["nk_receptor_binding"].total_requested == 720
-    assert rec_all["paired_tcr_recognition"].total_requested == 210
-    for stream in (
-        "paired_tcr_recognition",
-        "yeast_display_binding",
-        "nk_receptor_binding",
-        "quantitative_ms_abundance",
-        "ms_retention_time",
-        "ms_ion_mobility",
-        "pdb_crystal_registers",
-        "apc_perturbation_contrasts",
-        "paired_dia_vs_dda_ms",
-        "class2_nested_set_pairs",
-    ):
-        assert proj_by[stream]["projectable"] is True
-        assert rec_all[stream].total_requested == proj_by[stream]["projected_total_draws"]
-    assert (
-        rec_all["qad_i"].total_requested + rec_all["qad_ii"].total_requested
-        == proj_by["cross_allele_affinity_pairs"]["projected_total_draws"]
-    )
 
 
 def test_issue_256_unprojectable_streams_marked_explicitly() -> None:
