@@ -76,7 +76,7 @@ from presto.training.isolated_assay_eval import (  # noqa: E402
     require_parquet_columns,
 )
 from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler  # noqa: E402
-from presto.training.v6_release_gates import expected_top_k_ppv  # noqa: E402
+from presto.training.release_gates import expected_top_k_ppv  # noqa: E402
 
 V16_DIR = Path.home() / ".hitlist" / "releases" / "v16"
 PF289_PATH = (

@@ -722,7 +722,7 @@ def test_v8_held_out_indirect_ms_and_assay_evaluators(tmp_path: Path) -> None:
 
 
 def test_runner_v15_wiring_ast_guard() -> None:
-    runner_path = Path(__file__).resolve().parents[1] / "scripts" / "runplz_presto_v6.py"
+    runner_path = Path(__file__).resolve().parents[1] / "scripts" / "train_presto.py"
     src = runner_path.read_text(encoding="utf-8")
     ast.parse(src)
     for required_sym in (

@@ -1,11 +1,12 @@
-"""Unified Presto V9 inference interface."""
+"""Unified Presto inference interface."""
 
-from .v9_unified import (
+from .predictor import (
     V9_ENDPOINT_ALIASES,
     V9_OUTPUT_UNITS,
     Answer,
     CellState,
     Measurement,
+    PrestoPredictor,
     PrestoV9Unified,
     Question,
     Sample,
@@ -16,6 +17,7 @@ __all__ = [
     "Answer",
     "CellState",
     "Measurement",
+    "PrestoPredictor",
     "PrestoV9Unified",
     "Question",
     "Sample",

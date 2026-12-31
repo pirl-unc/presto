@@ -25,12 +25,12 @@ import torch
 
 from presto.data.modular import Observation
 from presto.data.modular_sources import read_observations_parquet
-from presto.models.presto_v8 import (
-    PrestoV8,
+from presto.models.ensemble import load_checkpoint_strict as load_v8_checkpoint_strict
+from presto.models.presto import (
+    Presto as PrestoV8,
     _extract_reg_info_cpu,
     decode_binding_register,
 )
-from presto.models.presto_v8_ensemble import load_v8_checkpoint_strict
 from presto.training.class2_core_bootstrap import load_crystal_register_observations
 
 _AAS = "ACDEFGHIKLMNPQRSTVWY"

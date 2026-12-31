@@ -22,7 +22,7 @@ from ..data.hitlist_v2_loader import (
     is_hitlist_v2_release_dir,
     verify_hitlist_v2_release_integrity,
 )
-from .runner_checkpoints import (
+from .checkpoints import (
     PPV_EXP_NAME,
     VAL_PARQUET_VOL_DIR,
     WAVE9B_VOL_DIR,

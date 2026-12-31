@@ -1,4 +1,4 @@
-"""Presto V8/V9 training engine and helpers."""
+"""Presto training engine, optimizer, checkpointing, and evaluation helpers."""
 
 from __future__ import annotations
 
@@ -9,18 +9,24 @@ __all__ = [
     "AdaptiveMicrobatchController",
     "EMA",
     "UNIFIED_FAMO_FAMILIES",
+    "build_optimizer",
+    "build_param_groups",
     "build_v8_optimizer",
     "build_v8_param_groups",
+    "train_step",
     "train_step_v8",
 ]
 
 _EXPORTS = {
-    "AdaptiveMicrobatchController": (".v8_helpers", "AdaptiveMicrobatchController"),
-    "EMA": (".v8_helpers", "EMA"),
-    "UNIFIED_FAMO_FAMILIES": (".v8_helpers", "UNIFIED_FAMO_FAMILIES"),
-    "build_v8_optimizer": (".train_v8", "build_v8_optimizer"),
-    "build_v8_param_groups": (".train_v8", "build_v8_param_groups"),
-    "train_step_v8": (".train_v8", "train_step_v8"),
+    "AdaptiveMicrobatchController": (".helpers", "AdaptiveMicrobatchController"),
+    "EMA": (".helpers", "EMA"),
+    "UNIFIED_FAMO_FAMILIES": (".helpers", "UNIFIED_FAMO_FAMILIES"),
+    "build_optimizer": (".optimizer", "build_optimizer"),
+    "build_param_groups": (".optimizer", "build_param_groups"),
+    "build_v8_optimizer": (".optimizer", "build_optimizer"),
+    "build_v8_param_groups": (".optimizer", "build_param_groups"),
+    "train_step": (".step", "train_step"),
+    "train_step_v8": (".step", "train_step"),
 }
 
 

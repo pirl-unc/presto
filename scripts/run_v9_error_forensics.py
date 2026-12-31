@@ -25,13 +25,13 @@ import torch
 from presto.data.biological_context import enrich_tcell_observation_context
 from presto.data.modular import Context, MHCInput, Observation, observation_target
 from presto.data.modular_sources import read_observations_parquet
-from presto.models.presto_v8 import PrestoV8
+from presto.models.presto import Presto as PrestoV8
 from presto.training.isolated_assay_eval import (
     compute_isolated_half_life_metrics,
     compute_isolated_tcell_metrics,
 )
+from presto.training.release_gates import expected_top_k_ppv
 from presto.training.sota_scoreboard import clean_hl74_correlation, tcell_family_macro_auc
-from presto.training.v6_release_gates import expected_top_k_ppv
 
 VAL_DIR = Path("artifacts/2026-12-10_canonical-val-parquet/parquet")
 PART_B_DIR = Path(
@@ -58,9 +58,9 @@ SOTA_REFS = {
 
 
 def load_v8_checkpoint(ckpt_path: Path, *, use_ema: bool = True) -> tuple[PrestoV8, dict[str, Any]]:
-    from presto.models.presto_v8_ensemble import load_v8_checkpoint_strict
+    from presto.models.ensemble import load_checkpoint_strict
 
-    return load_v8_checkpoint_strict(ckpt_path, device="cpu", use_ema=use_ema)
+    return load_checkpoint_strict(ckpt_path, device="cpu", use_ema=use_ema)
 
 
 def _catalog_mhc(allele_cat: dict[str, Any], cls_k: str, allele: str) -> MHCInput:

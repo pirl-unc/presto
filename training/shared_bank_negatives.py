@@ -314,7 +314,7 @@ def _base_bio_ctx_signature(row: Observation) -> tuple[Any, ...]:
 
 def _ms_ctx_signature(row: Observation) -> tuple[Any, ...]:
     """Hashable MS detection context key matching ``PrestoV8.forward_batch``."""
-    from ..models.presto_v8 import ContinuousAssayModulator
+    from ..models.presto import ContinuousAssayModulator
 
     ctx = row.context
     paradigm = infer_ms_acquisition_paradigm(row.endpoint, ctx.ms_assay)
@@ -544,7 +544,7 @@ class SharedBankNegativeEngine:
         training: bool = True,
     ) -> CollatedSharedBankDecoys | None:
         """Assemble and pre-collate ``K_neg:1`` rotating + hard-replayed negatives on CPU."""
-        from ..models.presto_v8 import _AA_ASCII_LUT, _FLANK_AA_LUT, _LOC_TO_IDX
+        from ..models.presto import _AA_ASCII_LUT, _FLANK_AA_LUT, _LOC_TO_IDX
 
         pos_row_indices: list[int] = []
         for r_i, row in enumerate(rows):

@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields, replace
 from typing import Any
 
-from ..models.v8_config import (
+from ..models.config import (
     MODEL_SIZE_PRESETS,
     PrestoConfig,
     _SIZE_PRESET_ALIASES,

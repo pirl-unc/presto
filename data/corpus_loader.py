@@ -1149,7 +1149,7 @@ def build_apc_contrast_pool_from_contrasts(
     import pyarrow.compute as _pc_mod
 
     from .biological_context import map_perturbation_to_context as _map_perturbation_to_context
-    from ..training.v8_helpers import QUANT_CONTRAST_KEY
+    from ..training.helpers import QUANT_CONTRAST_KEY
 
     pc: Any = _pc_mod
     policy = curation_policy if curation_policy is not None else ContrastCurationPolicy()

@@ -9,7 +9,7 @@ Modular implementation split across:
 
 from __future__ import annotations
 
-from .v8_contrasts import (
+from .contrasts import (
     _compute_v8_fused_binding_contrasts as _compute_v8_fused_binding_contrasts,
     _prepare_apc_contrast_pairs as _prepare_apc_contrast_pairs,
     _prepare_coreceptor_swap_rows as _prepare_coreceptor_swap_rows,
@@ -30,8 +30,8 @@ from .v8_contrasts import (
     evaluate_v8_cysteine_debiasing_gate as evaluate_v8_cysteine_debiasing_gate,
     evaluate_v8_structural_registers as evaluate_v8_structural_registers,
 )
-from .v8_helpers import QUANT_CONTRAST_KEY as QUANT_CONTRAST_KEY
-from .v8_losses import (
+from .helpers import QUANT_CONTRAST_KEY as QUANT_CONTRAST_KEY
+from .losses import (
     UNIFIED_FAMO_FAMILIES_SPLIT_AFFINITY as UNIFIED_FAMO_FAMILIES_SPLIT_AFFINITY,
     _V8BatchPlan as _V8BatchPlan,
     _build_v8_plan as _build_v8_plan,
@@ -46,7 +46,7 @@ from .v8_losses import (
     compute_v8_fast_peptide_ms_loss as compute_v8_fast_peptide_ms_loss,
     heteroscedastic_tobit_loss as heteroscedastic_tobit_loss,
 )
-from .v8_optimizer import (
+from .optimizer import (
     CompositeMuonAdamW as CompositeMuonAdamW,
     _classify_v8_param as _classify_v8_param,
     build_v8_muon_adamw_param_groups as build_v8_muon_adamw_param_groups,
@@ -55,7 +55,7 @@ from .v8_optimizer import (
     compute_v8_lr as compute_v8_lr,
     v8_stage_grad_norms as v8_stage_grad_norms,
 )
-from .v8_step import (
+from .step import (
     backward_v8_loss as backward_v8_loss,
     train_step_v8 as train_step_v8,
 )

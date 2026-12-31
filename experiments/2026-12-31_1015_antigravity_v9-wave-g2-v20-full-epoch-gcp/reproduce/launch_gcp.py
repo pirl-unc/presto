@@ -152,6 +152,7 @@ def _package_code(work_dir: Path, launch_meta: dict[str, Any]) -> tuple[Path, st
         "models",
         "training",
         "inference",
+        "scripts/train_presto.py",
         "scripts/runplz_presto_v6.py",
         "scripts/eval_v16_disjoint_checkpoints.py",
     )

@@ -258,3 +258,104 @@ def test_oom_controller_resets_backoff_on_split_recovers_on_low_vram_and_keeps_l
         plan.fuse_shared_bank_phase_a_max_rows
     )
     assert plan.backoff_for_oom(2).fuse_shared_bank_phase_a_max_rows == 0
+
+
+def test_deversioned_canonical_modules_model_version_and_compat_aliases(tmp_path: Path) -> None:
+    """Verify Presto/model_version='9.0' canonical modules, compat aliases, and CLI #300."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import presto.inference.predictor as pred_mod
+    import presto.inference.v9_unified as v9_mod
+    import presto.models.config as cfg_mod
+    import presto.models.ensemble as ens_mod
+    import presto.models.presto as presto_mod
+    import presto.models.presto_v8 as presto_v8_mod
+    import presto.models.presto_v8_ensemble as ens_v8_mod
+    import presto.models.v8_config as v8_cfg_mod
+    import presto.scripts.runplz_presto_v6 as runner_v6
+    import presto.scripts.train_presto as runner_canon
+    import presto.training.checkpoints as ckpt_mod
+    import presto.training.runner_checkpoints as ckpt_v6_mod
+    import presto.training.step as step_mod
+    import presto.training.v8_step as step_v8_mod
+    from presto.cli.main import main as cli_main
+
+    # Single module identity across canonical and legacy compat paths
+    assert presto_v8_mod is presto_mod
+    assert v8_cfg_mod is cfg_mod
+    assert ens_v8_mod is ens_mod
+    assert step_v8_mod is step_mod
+    assert ckpt_v6_mod is ckpt_mod
+    assert runner_v6 is runner_canon
+    assert v9_mod is pred_mod
+
+    assert presto_mod.Presto is presto_mod.PrestoV8
+    assert ens_mod.PrestoEnsemble is ens_mod.PrestoV8Ensemble
+    assert pred_mod.PrestoPredictor is pred_mod.PrestoV9Unified
+    assert step_mod.train_step is step_mod.train_step_v8
+
+    # Explicit model_version on PrestoConfig + checkpoint metadata + legacy fingerprint compat
+    cfg = _tiny_cfg()
+    assert cfg.model_version == "9.0"
+    cfg_d = cfg.to_dict()
+    assert cfg_d["model_version"] == "9.0"
+    assert PrestoConfig.from_dict({k: v for k, v in cfg_d.items() if k != "model_version"}) == cfg
+
+    m = presto_mod.Presto(cfg)
+    opt = build_v8_optimizer(m, optimizer_type="adamw", lr=1e-3, fused_adamw=False)
+    ckpt_p = tmp_path / "v9_meta.pt"
+    legacy_mc = {k: v for k, v in cfg_d.items() if k != "model_version"}
+    ckpt_mod.save_checkpoint(
+        ckpt_p,
+        step=10,
+        run_id="r1",
+        run_name="r1",
+        size_preset="XS",
+        model_config=cfg_d,
+        model=m,
+        optimizer=opt,
+        famo=None,
+        rng=random.Random(1),
+        val_history=[],
+        continuation_fingerprint={"run_id": "r1", "model_config": legacy_mc},
+    )
+    saved = torch.load(ckpt_p, map_location="cpu", weights_only=False)
+    assert saved["model_version"] == "9.0"
+    assert saved["checkpoint_schema_version"] == ckpt_mod.CHECKPOINT_SCHEMA_VERSION
+
+    # Resuming a legacy fingerprint without model_version succeeds against active '9.0'
+    m2 = presto_mod.Presto(cfg)
+    opt2 = build_v8_optimizer(m2, optimizer_type="adamw", lr=1e-3, fused_adamw=False)
+    st, _, _ = ckpt_mod.restore_checkpoint(
+        ckpt_p,
+        model=m2,
+        optimizer=opt2,
+        famo=None,
+        rng=random.Random(2),
+        device=torch.device("cpu"),
+        expected_fingerprint={"run_id": "r1", "model_config": cfg_d},
+    )
+    assert st == 10
+    # Actual model_version mismatch still fails loudly!
+    with pytest.raises(ValueError, match="model_config"):
+        ckpt_mod.restore_checkpoint(
+            ckpt_p,
+            model=m2,
+            optimizer=None,
+            famo=None,
+            rng=None,
+            device=torch.device("cpu"),
+            expected_fingerprint={
+                "run_id": "r1",
+                "model_config": {**cfg_d, "model_version": "10.0"},
+            },
+        )
+
+    # Issue #300 exact reproduction: patching runplz_presto_v6.run_presto_v6 intercepts CLI dispatch
+    calls: list[dict[str, object]] = []
+    fake = SimpleNamespace(remote=lambda **kw: calls.append(kw) or {})
+    with patch.object(runner_v6, "run_presto_v6", fake):
+        assert cli_main(["train", "--help"]) == 0
+        assert cli_main(["train", "--steps", "7", "--hitlist-export-dir", "release"]) == 0
+    assert [(c["steps"], c["hitlist_export_dir"]) for c in calls] == [(7, "release")]

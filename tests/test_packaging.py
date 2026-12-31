@@ -139,7 +139,10 @@ def test_pytest_uses_importlib_mode(pytestconfig):
 @pytest.mark.parametrize(
     "module",
     [
+        "presto.models.presto",
         "presto.models.presto_v8",
+        "presto.scripts.train_presto",
+        "presto.scripts.runplz_presto_v6",
         "presto.data.hitlist_v2_loader",
     ],
 )

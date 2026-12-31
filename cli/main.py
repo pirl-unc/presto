@@ -68,15 +68,20 @@ def cmd_train(args: argparse.Namespace) -> int:
     if kwargs.get("bilinear_lr_mult", 0.0) <= 0.0:
         kwargs["bilinear_lr_mult"] = None
 
-    from ..scripts import runplz_presto_v6 as runner
+    from ..scripts import train_presto as runner
 
-    target = runner.run_presto_v6
+    canonical_run = getattr(runner, "_CANONICAL_RUN_PRESTO", None)
+    legacy_run = getattr(runner, "run_presto_v6", None)
+    if canonical_run is not None and legacy_run is not None and legacy_run is not canonical_run:
+        target = legacy_run
+    else:
+        target = runner.run_presto
     remote_fn = getattr(target, "remote", None)
     if backend == "remote":
         if not callable(remote_fn):
             raise RuntimeError(
                 "Remote backend requested (--backend remote) but runplz/Modal is not installed "
-                "(no `.remote` handle on run_presto_v6). Install runplz (`pip install runplz`) "
+                "(no `.remote` handle on run_presto). Install runplz (`pip install runplz`) "
                 "or pass `--backend local` to train in-process."
             )
         res = remote_fn(**kwargs)

@@ -44,11 +44,11 @@ from presto.data.peptide_family_validation import (  # noqa: E402
     _weighted_pearson,
     _weighted_spearman,
 )
-from presto.models.presto_v8 import PrestoV8  # noqa: E402
-from presto.models.presto_v8_ensemble import (  # noqa: E402
-    PrestoV8Ensemble,
-    load_v8_checkpoint_strict,
+from presto.models.ensemble import (  # noqa: E402
+    PrestoEnsemble as PrestoV8Ensemble,
+    load_checkpoint_strict as load_v8_checkpoint_strict,
 )
+from presto.models.presto import Presto as PrestoV8  # noqa: E402
 from presto.training.isolated_assay_eval import (  # noqa: E402
     DISJOINT_CLASS1_ELUTION_EXCL,
     DISJOINT_CLASS1_TCELL_EXCL,

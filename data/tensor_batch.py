@@ -373,8 +373,8 @@ def collate_observations_to_v8_batch(
     rng: random.Random | None = None,
 ) -> CollatedV8Batch:
     """Pre-collate ``rows`` into a pinned numeric ``CollatedV8Batch`` on CPU."""
-    from ..models.v8_config import resolve_row_immune_species
-    from ..models.presto_v8 import (
+    from ..models.config import resolve_row_immune_species
+    from ..models.presto import (
         _AA_ASCII_LUT,
         _CELL_TO_IDX,
         _FLANK_AA_LUT,
@@ -1120,7 +1120,7 @@ def collate_binding_pairs_only(
     consistency, allele-swap) into ONE collated ``_encode_all_collated`` + ONE
     ``_encode_binding_pairs`` call with LRU-cached IMGT surface alignment and bucket-gather.
     """
-    from ..models.presto_v8 import _AA_ASCII_LUT
+    from ..models.presto import _AA_ASCII_LUT
 
     pairs_t = tuple(unique_pairs)
     n_pairs = len(pairs_t)
