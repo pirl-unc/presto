@@ -1,5 +1,13 @@
 # Lessons
 
+## 2026-12-31
+
+- **Never compile multiple `nn.Sequential` modules directly onto shared `Sequential.forward` (Dynamo Frame 1), never run eval in FP32 while training in BF16 on compiled models, and cast `RMSNorm.weight` to `x.dtype` under PyTorch 2.9 BF16 autocast:** Compiling 8 `nn.Sequential` leaves onto one Frame-1 code object plus FP32 eval at Step 800 exhausted `recompile_limit=32` and ejected BF16 training to eager mode, while `nn.RMSNorm` kept FP32 weights under BF16 autocast and fell back to unfused kernels. Give each compiled `nn.Sequential` its own isolated `CodeType`, raise Dynamo limits to `128`, run in-loop eval under the same BF16 autocast context, and use `FastRMSNorm` (`weight.to(dtype=x.dtype)` before `F.rms_norm`, identical `*.weight` keys).
+- **Reset `torch.cuda.reset_peak_memory_stats` INSIDE the OOM retry loop, and escalate OOMs through `sb_skip_ckpt -> chunk backoff -> micro_cap` rather than immediately latching `mb=2`:** Resetting peak memory outside the retry loop caused successful retry attempt 1 to read attempt 0's stale 78 GB peak and permanently latch `max_safe_cap < batch_rows` (`+2.5–3.5 s/step` penalty from synchronous re-collation and lost Phase-A shared-bank fusion).
+- **Conserve total MHC copy number in multi-allele locus priors (`log_softmax_A(raw_b) + log(|A|)`), detach locus prior on decoy bags, and apply `c_delta_ctx` (KOs/cytokines) AFTER the bag Langmuir floor:** Naive `raw_b - mean(raw_b)` + decoy backprop let 50:1 biased hard decoys invert `HLA-C > HLA-A` and shrunk `Var(b)` via Jensen's inequality, while post-LSE `pi_bg` clamped `B2M_KO`/`TAP1_KO` at `log(pi_bg)`. Copy-number conservation yields exact `w_a - pi_a` concave EM gradients (`0.0` on non-binders) with exact `0.0` bias on monoallelic bags.
+- **Never exclude Muon parameters using runtime tensor values (`p.abs().max() == 0`) — always use deterministic name-based exclusions:** Runtime value checks change param-group partitioning on checkpoint resume after Step 1 makes zero-init gates non-zero; name-based exclusions keep optimizer `state_dict` 100% resume-invariant while protecting PDB prior lookup tables and zero-init residual/FiLM/log-var gates.
+- **Never add gene-independent shortcuts (`+ state_mod(sf_t)`) in `PhysiologicalContextEncoder`, and normalize/detach `pv_t` (`F.layer_norm(prot_proj(pv_t.detach())) * tanh(state_gate(sf_t))`):** Gene-independent additive terms collapse distinct Class II knockouts (`B2M`, `CIITA`, `HLA-DOA`) to one constant vector, while unnormalized `p_h * tanh(...)` shrinks Step-0 KO learning rate by `10×` and un-detached `pv_t` leaks perturbation gradients into the shared peptide/MHC encoder.
+
 ## 2026-12-30
 
 - **Run ALL heavy compute remotely on GCP — NEVER run multi-checkpoint MPS/CPU evaluations, large inference sweeps, or heavy benchmarks locally on the user's Mac (even if extra eval assets must be uploaded to `gs://pirl-presto/shared/`):** Upload all required validation panels (`#289` `peptide_family_val_panel.parquet`, Codex `676`-row panel, `stabpan` overlap set, pinned external SoTA JSON) to `gs://pirl-presto/shared/eval_assets/` and execute the full 14-panel mutually-disjoint + `#289` + Codex-676 evaluation directly on the remote GCP H100 VM at the end of training (before VM poweroff) or on a dedicated remote GCP eval worker. Local Mac usage is restricted to lightweight editing, git, lint, fast unit tests, and tiny JSON/CSV aggregation.
@@ -823,3 +831,11 @@ A perfect early structural panel cannot be carried forward to the next checkpoin
 ### 29 Dec · Stateful parity and structured ensembles
 
 When a forward pass updates a running statistic, compare equivalent implementations on two copies of the same initial model. Check updated buffers as well as outputs and gradients. When the panel adds per-allele predictions, align the candidate indices and reduce the underlying measurements before deriving winning indices, entropy and binding registers. Include mixed monoallelic, multi-allelic and MHC-free batches in the reversal tests.
+
+### 2026-12-31 · Test scratch storage
+
+A Hitlist integration fixture wrote a retained 8.5 GiB copy during testing.
+Budget temporary disk alongside RAM. Keep test writes under 1 GB, target less
+than 200 MB, and verify large-fixture paths with isolated scratch directories.
+Check ownership and active users before removing leftovers. See
+[Hitlist #1868](https://github.com/pirl-unc/hitlist/issues/1868).

@@ -1,0 +1,20 @@
+[
+  {
+    "creationTimestamp": "2026-12-31T07:15:40.581-08:00",
+    "machineType": "https://www.googleapis.com/compute/v1/projects/lccc-rubinsteyn-vincent-labs/zones/us-central1-a/machineTypes/a3-highgpu-1g",
+    "name": "presto-wg2-g2-20261231",
+    "scheduling": {
+      "automaticRestart": false,
+      "instanceTerminationAction": "DELETE",
+      "maxRunDuration": {
+        "nanos": 0,
+        "seconds": "57600"
+      },
+      "onHostMaintenance": "TERMINATE",
+      "preemptible": false,
+      "provisioningModel": "FLEX_START"
+    },
+    "status": "RUNNING",
+    "zone": "https://www.googleapis.com/compute/v1/projects/lccc-rubinsteyn-vincent-labs/zones/us-central1-a"
+  }
+]

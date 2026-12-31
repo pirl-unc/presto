@@ -32,6 +32,8 @@ Wave F (`1,000` steps on Hitlist `v19`, `8/8` arms) established four decisive ar
 | **`G2`** | `G2_F6_L_shared_ms_v20_ep1_s42` | `L` | ~41.3M | Exact Wave F `#1` `F6` (`L` d=384, `lr=4.5e-4`, `shared_rope_adapter_detach_fly`) | ~16.0s | ~63 GB | ~11.5h |
 | **`G3`** | `G3_L_grand_synth_clean_v20_ep1_s42` | `L` | ~44.3M | Clean Grand Synthesis: `G2 + D_C2b + D_D2 (core_rel_surface_physchem)` — **NO thermal anchor** | ~16.0s | ~68 GB | ~11.4h |
 
-## 4. Results
+## 4. Results (Aborted at Step ~115 & Superseded)
 
-_Pending completion of the 4 full-epoch GCP H100 runs (`G0`–`G3`). Will be populated with complete `% of External SoTA` across all 14 mutually-disjoint panels, Codex-676, `#289`, Matched-6, XSp, Causality, `s/step`, VRAM, and full-epoch unique coverage upon completion._
+- **Status:** Intentionally aborted after ~45 min (Step ~115 / 2,400; all 4 VMs `presto-wg-g{0..3}-20261231` cleanly deleted, **0 stray VMs**, saving ~40 H100-hours).
+- **Reason for Abort:** Adversarial code audit of `0b0ebfcb` uncovered 10 P0/P1 bugs actively impacting these runs (`aux_every_k=2` VDJdb all-positive BCE leak & `0.5×` APC, `D_D2` + `tcr_pep_attn` 638× TCR specificity mismatch on `G3`, `M2b_bag` HLA-C inversion & 6× diploid hard-neg starvation & `pi_bg` KO clamping, raw 0–255 Østerbye microarrays, Class II KO constant collapse, `D_B3` skipping `ms_physics_direct_weight` & DIA-DDA stem leak, Muon eroding PDB priors & jolting 11 zero-init gates, stale OOM peak trapping runs in `mb=2`, and `torch.compile` 8-way `Sequential` Frame-1 + FP32 eval eager-fallback storm + unfused BF16 `RMSNorm`).
+- **Superseded By:** [`2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp`](../2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/README.md) on verified commit `5552eeee` (fresh GCS prefix; zero stale snapshot reuse).
