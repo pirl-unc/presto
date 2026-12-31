@@ -9,23 +9,14 @@ from typing import Any, Mapping, Sequence
 
 
 def resolve_pool_cap_limits(pool_cap_mode: str, sys_ram_gb: float) -> dict[str, int | None]:
-    """Resolve per-pool ``max_rows`` limits from ``pool_cap_mode`` and host RAM.
+    """Resolve active APC contrast pool cap from ``pool_cap_mode`` and host RAM (#312).
 
-    ``"uncapped"`` / ``"full_uncapped"`` loads 100% of every shard (zero dropped rows;
-    ~1.1 GB Zstd Arrow RAM for full Hitlist v14). Legacy modes remain unchanged.
+    ``"uncapped"`` / ``"full_uncapped"`` loads 100% of every table (zero dropped rows).
+    Only ``quant_apc`` remains capped on tight-RAM hosts; retired per-shard caps are removed.
     """
     mode = str(pool_cap_mode or "auto").strip().lower()
     if mode in ("uncapped", "full_uncapped"):
-        return {
-            "elut_i": None,
-            "elut_ii": None,
-            "untyped_elution_ms": None,
-            "bind_ii": None,
-            "tcell_i": None,
-            "tcell_ii": None,
-            "bulk": None,
-            "quant_apc": None,
-        }
+        return {"quant_apc": None}
     high_ram = (
         (sys_ram_gb >= 16.0)
         if mode == "auto"
@@ -34,25 +25,6 @@ def resolve_pool_cap_limits(pool_cap_mode: str, sys_ram_gb: float) -> dict[str, 
     tight_ram = sys_ram_gb < 16.0
     very_tight_ram = sys_ram_gb < 10.0
     return {
-        "elut_i": (
-            1_200_000
-            if high_ram
-            else (75_000 if very_tight_ram else (220_000 if tight_ram else 450_000))
-        ),
-        "elut_ii": (
-            800_000
-            if high_ram
-            else (75_000 if very_tight_ram else (220_000 if tight_ram else 350_000))
-        ),
-        "untyped_elution_ms": (
-            None
-            if high_ram
-            else (50_000 if very_tight_ram else (150_000 if tight_ram else 300_000))
-        ),
-        "bind_ii": 90_000 if very_tight_ram else (250_000 if tight_ram else None),
-        "tcell_i": 60_000 if very_tight_ram else None,
-        "tcell_ii": 40_000 if very_tight_ram else None,
-        "bulk": 25_000 if very_tight_ram else (60_000 if tight_ram else 120_000),
         "quant_apc": (
             None
             if high_ram
@@ -78,7 +50,10 @@ class RunnerBatchAllocationConfig:
         "batch_size",
         "boost_cls2_ba",
         "enzyme_contrast_weight",
+        "fast_peptide_ms_batch_size",
+        "fast_peptide_ms_weight",
         "is_v8",
+        "mapp_batch_size",
         "nested_batch_pairs",
         "nested_consistency_weight",
         "protected_core_famo",
@@ -99,6 +74,8 @@ class RunnerBatchAllocationConfig:
         "use_untyped_elution_ms",
         "use_wave10_shards",
         "use_wave11_shards",
+        "w10_ms1_neg_rows",
+        "w10_ms1_pos_rows",
         "w11_phys_all_rows",
         "w11_phys_bucket_count",
         "w11_run_count",
@@ -139,6 +116,11 @@ class RunnerBatchAllocationConfig:
         suppress_raw_nk: bool = False,
         suppress_raw_qms: bool = False,
         aux_every_k_steps: int = 1,
+        fast_peptide_ms_batch_size: int = 0,
+        fast_peptide_ms_weight: float = 0.0,
+        mapp_batch_size: int = 0,
+        w10_ms1_pos_rows: int = 0,
+        w10_ms1_neg_rows: int = 0,
     ) -> None:
         self.batch_size = int(batch_size)
         self.total_steps = int(total_steps)
@@ -171,6 +153,11 @@ class RunnerBatchAllocationConfig:
         self.suppress_raw_nk = bool(suppress_raw_nk)
         self.suppress_raw_qms = bool(suppress_raw_qms)
         self.aux_every_k_steps = max(1, int(aux_every_k_steps))
+        self.fast_peptide_ms_batch_size = max(0, int(fast_peptide_ms_batch_size))
+        self.fast_peptide_ms_weight = float(fast_peptide_ms_weight)
+        self.mapp_batch_size = max(0, int(mapp_batch_size))
+        self.w10_ms1_pos_rows = max(0, int(w10_ms1_pos_rows))
+        self.w10_ms1_neg_rows = max(0, int(w10_ms1_neg_rows))
 
 
 class StepStreamAllocation:
@@ -335,6 +322,11 @@ class RunnerBatchAllocator:
             "qad_ii": 0,
             "w11_phys_s1_buckets": 0,
             "w11_phys_s1_per_bucket": 0,
+            "mapp_draw": 0,
+            "fast_ms_bulk_pos": 0,
+            "fast_ms_rt": 0,
+            "fast_ms_im": 0,
+            "fast_ms_ms1_half": 0,
         }
 
         if cfg.use_multipass_recipe:
@@ -466,6 +458,22 @@ class RunnerBatchAllocator:
         counts["antigen_processing_cleavage"] = min(avail["antigen_processing_cleavage"], n_proc)
         counts["bulk_proteomics_digests"] = min(avail["bulk_proteomics_digests"], n_bulk)
 
+        # MAPP proteasome degradomics is owned by the allocator and works even when
+        # independent antigen_processing_cleavage is empty (#309).
+        n_mapp_avail = avail["mapp_proteasome_ms"]
+        if n_mapp_avail > 0:
+            if int(cfg.mapp_batch_size) > 0:
+                mapp_req = int(cfg.mapp_batch_size)
+            elif counts["antigen_processing_cleavage"] > 0:
+                mapp_req = max(8, counts["antigen_processing_cleavage"] // 2)
+            else:
+                mapp_req = max(1, min(8, bs))
+            if bs < 8:
+                mapp_req = min(mapp_req, bs)
+            mapp_draw = min(n_mapp_avail, mapp_req)
+            sub_counts["mapp_draw"] = mapp_draw
+            counts["mapp_proteasome_ms"] = mapp_draw
+
         # Auxiliary streams gated by configured CLI overrides
         if avail["paired_tcr_recognition"] > 0:
             n_tp = max(1, int(round(int(cfg.tcr_paired_batch_size) * aux_scale)))
@@ -546,6 +554,35 @@ class RunnerBatchAllocator:
             counts["class1_elution_ms"] = end[0] - prev[0]
             counts["class2_elution_ms"] = end[1] - prev[1]
 
+        # Fast peptide-only MS pass is gated strictly by BOTH batch_size > 0 AND weight > 0 (#309).
+        n_fp_req = (
+            int(cfg.fast_peptide_ms_batch_size)
+            if (int(cfg.fast_peptide_ms_batch_size) > 0 and float(cfg.fast_peptide_ms_weight) > 0.0)
+            else 0
+        )
+        if n_fp_req > 0:
+            if avail["bulk_proteomics_digests"] > 0:
+                sub_counts["fast_ms_bulk_pos"] = min(
+                    avail["bulk_proteomics_digests"],
+                    max(1, int(round(n_fp_req * 0.14))),
+                )
+            if avail["ms_retention_time"] > 0:
+                sub_counts["fast_ms_rt"] = min(
+                    avail["ms_retention_time"],
+                    max(0, int(round(n_fp_req * 0.24))),
+                )
+            if avail["ms_ion_mobility"] > 0:
+                sub_counts["fast_ms_im"] = min(
+                    avail["ms_ion_mobility"],
+                    max(0, int(round(n_fp_req * 0.24))),
+                )
+            n_ms1_min = min(int(cfg.w10_ms1_pos_rows), int(cfg.w10_ms1_neg_rows))
+            if n_ms1_min > 0:
+                sub_counts["fast_ms_ms1_half"] = min(
+                    n_ms1_min,
+                    max(0, int(round(n_fp_req * 0.05))),
+                )
+
         return StepStreamAllocation(
             step=step_i,
             stage=stg,
@@ -561,10 +598,20 @@ class RunnerBatchAllocator:
         """Project exact run-wide per-stream draws and epochs from the shared step allocator."""
         unproj = self.unprojectable_streams()
         totals: dict[str, int] = {name: 0 for name in self._canonical_streams}
+        fast_totals: dict[str, int] = {name: 0 for name in self._canonical_streams}
         for s in range(1, self.total_steps + 1):
             alloc_s = self.step_allocation(s)
             for name, cnt in alloc_s.counts.items():
                 totals[name] += int(cnt)
+            sc = alloc_s.sub_counts
+            if sc.get("fast_ms_bulk_pos", 0) > 0:
+                fast_totals["bulk_proteomics_digests"] += int(sc["fast_ms_bulk_pos"])
+            if sc.get("fast_ms_rt", 0) > 0:
+                fast_totals["ms_retention_time"] += int(sc["fast_ms_rt"])
+            if sc.get("fast_ms_im", 0) > 0:
+                fast_totals["ms_ion_mobility"] += int(sc["fast_ms_im"])
+        for name, fcnt in fast_totals.items():
+            totals[name] += fcnt
 
         rows: list[dict[str, Any]] = []
         listed_names: list[str] = [cfg_s.stream_name for cfg_s in self.recipe.streams]
@@ -606,6 +653,7 @@ class RunnerBatchAllocator:
                     "pool_rows": n_pool,
                     "draws_per_step": None if not projectable else per_step,
                     "projected_total_draws": None if not projectable else total_draws,
+                    "fast_ms_projected_draws": int(fast_totals.get(name, 0)),
                     "projected_epochs": None if not projectable else round(epochs, 2),
                     "stratify_by": cfg_s.stratify_by if cfg_s is not None else None,
                     "stratum_temperature": (
@@ -783,6 +831,7 @@ def sample_auxiliary_streams_for_step(
     qad_sampler_ii: Any = None,
     w10_ms1_pos: Sequence[Any] = (),
     w10_ms1_neg: Sequence[Any] = (),
+    mapp_pool: Any = None,
     draw_seq_fn: Any = None,
     quant_allele_diff_hard_frac: float = 0.65,
     sample_aux_contrasts: bool = True,
@@ -836,6 +885,14 @@ def sample_auxiliary_streams_for_step(
     if crystal_pool is not None and c.get("pdb_crystal_registers", 0) > 0:
         raw_aux.extend(crystal_pool.sample(rng, int(c["pdb_crystal_registers"])))
 
+    mapp_rows = (
+        list(mapp_pool.sample(rng, int(c["mapp_proteasome_ms"])))
+        if (mapp_pool is not None and c.get("mapp_proteasome_ms", 0) > 0)
+        else []
+    )
+    if mapp_rows:
+        raw_aux.extend(mapp_rows)
+
     apc_batch = (
         list(apc_pool.sample(rng, int(c["apc_perturbation_contrasts"])))
         if (
@@ -883,10 +940,87 @@ def sample_auxiliary_streams_for_step(
 
     return {
         "raw_aux": raw_aux,
+        "mapp_rows": mapp_rows,
         "apc_batch": apc_batch,
         "dia_dda_batch": dia_dda_batch,
         "nested_batch": nested_batch,
         "qad_batch": qad_batch,
+    }
+
+
+def sample_fast_peptide_ms_for_step(
+    alloc: StepStreamAllocation,
+    *,
+    rng: random.Random,
+    bulk_pool: Any = None,
+    w11_rt_pool: Any = None,
+    w11_im_pool: Any = None,
+    w10_ms1_pos: Sequence[Any] = (),
+    w10_ms1_neg: Sequence[Any] = (),
+    draw_seq_fn: Any = None,
+    augment_bulk_fn: Any = None,
+) -> dict[str, Any]:
+    """Execute allocator-owned fast peptide-only MS draws with separate aug counts (#309).
+
+    Guarantees ZERO pool or RNG consumption whenever the allocator requested 0 fast MS rows
+    (e.g., when ``fast_peptide_ms_weight == 0`` or ``fast_peptide_ms_batch_size == 0``).
+    """
+    sc = alloc.sub_counts
+    n_bulk = int(sc.get("fast_ms_bulk_pos", 0))
+    n_rt = int(sc.get("fast_ms_rt", 0))
+    n_im = int(sc.get("fast_ms_im", 0))
+    n_ms1 = int(sc.get("fast_ms_ms1_half", 0))
+    raw_rows: list[Any] = []
+    rows: list[Any] = []
+    augmented_added = 0
+    realized = {"bulk_pos": 0, "rt": 0, "im": 0, "ms1_pos": 0, "ms1_neg": 0}
+
+    if n_bulk > 0 and bulk_pool is not None and len(bulk_pool) > 0:
+        fp_bulk_pos = list(bulk_pool.sample(rng, n_bulk))
+        realized["bulk_pos"] = len(fp_bulk_pos)
+        raw_rows.extend(fp_bulk_pos)
+        if callable(augment_bulk_fn):
+            aug_out = list(augment_bulk_fn(fp_bulk_pos))
+            augmented_added += max(0, len(aug_out) - len(fp_bulk_pos))
+            rows.extend(aug_out)
+        else:
+            rows.extend(fp_bulk_pos)
+    if n_rt > 0 and w11_rt_pool is not None and len(w11_rt_pool) > 0:
+        rt_out = list(w11_rt_pool.sample(rng, n_rt))
+        realized["rt"] = len(rt_out)
+        raw_rows.extend(rt_out)
+        rows.extend(rt_out)
+    if n_im > 0 and w11_im_pool is not None and len(w11_im_pool) > 0:
+        im_out = list(w11_im_pool.sample(rng, n_im))
+        realized["im"] = len(im_out)
+        raw_rows.extend(im_out)
+        rows.extend(im_out)
+    if n_ms1 > 0 and w10_ms1_pos and w10_ms1_neg:
+        if draw_seq_fn is not None:
+            p_out = list(draw_seq_fn(w10_ms1_pos, n_ms1, rng, name="fp_ms1_p"))
+            n_out = list(draw_seq_fn(w10_ms1_neg, n_ms1, rng, name="fp_ms1_n"))
+        else:
+            p_out = list(rng.sample(w10_ms1_pos, min(n_ms1, len(w10_ms1_pos))))
+            n_out = list(rng.sample(w10_ms1_neg, min(n_ms1, len(w10_ms1_neg))))
+        realized["ms1_pos"] = len(p_out)
+        realized["ms1_neg"] = len(n_out)
+        raw_rows.extend(p_out)
+        raw_rows.extend(n_out)
+        rows.extend(p_out)
+        rows.extend(n_out)
+
+    return {
+        "rows": rows,
+        "raw_rows": raw_rows,
+        "requests": {
+            "bulk_pos": n_bulk,
+            "rt": n_rt,
+            "im": n_im,
+            "ms1_pos": n_ms1,
+            "ms1_neg": n_ms1,
+        },
+        "realized": realized,
+        "augmented_rows_added": int(augmented_added),
     }
 
 

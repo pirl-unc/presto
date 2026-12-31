@@ -734,7 +734,8 @@ def test_runner_v15_wiring_ast_guard() -> None:
         "evaluate_v8_indirect_ms_suite",
         "evaluate_v8_indirect_assay_suite",
         "il_holdout_modalities",
-        "if not use_wave11_shards:",
+        "TrainConfig.from_runner_kwargs",
+        "deduplicate_run_buckets_against_indirect",
         "_load_wave11_phys_val_fallback",
         "load_contrasts=True",
     ):

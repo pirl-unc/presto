@@ -802,18 +802,6 @@ class HardwareRuntimePlanner:
         return _probe_hardware_cached(dev.type, idx)
 
     @classmethod
-    def plan_binding(
-        cls,
-        *,
-        device: torch.device | str | None = None,
-        hardware: HardwareProfile | None = None,
-        workload: ModelWorkloadSpec | None = None,
-    ) -> BindingComputePolicy:
-        hw = hardware if hardware is not None else cls.probe_hardware(device)
-        wl = workload if workload is not None else ModelWorkloadSpec()
-        return _compute_binding_policy(hw, wl)
-
-    @classmethod
     def plan_training(
         cls,
         model: Any = None,

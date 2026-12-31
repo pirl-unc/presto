@@ -93,6 +93,95 @@ print('Installed PrestoV8 model verified.')
             check=True,
         )
         subprocess.run([str(python), "-I", "-m", "presto", "--help"], cwd=root, env=env, check=True)
+        subprocess.run(
+            [str(python), "-I", "-m", "presto", "train", "--help"], cwd=root, env=env, check=True
+        )
+        # Verify the documented Hitlist v20 quickstart (--preflight + mocked worker dispatch)
+        # runs cleanly offline against the installed wheel with zero launches (#313).
+        subprocess.run(
+            [
+                str(python),
+                "-I",
+                "-c",
+                """
+import hashlib, json, tempfile
+from pathlib import Path
+from unittest import mock
+import pyarrow as pa
+import pyarrow.parquet as pq
+from presto.cli.main import main as cli_main
+
+with tempfile.TemporaryDirectory(prefix='presto-v20-wheel-') as td:
+    rel = Path(td)
+    tables = {
+        'mhc.parquet': pa.table({
+            'mhc_id': pa.array([1], type=pa.int64()),
+            'allele': pa.array(['HLA-A*02:01']),
+            'mhc_class': pa.array(['I']),
+            'species': pa.array(['human']),
+            'groove1': pa.array(['ACDEFGHIK' * 10]),
+            'groove2': pa.array(['LMNPQRSTV' * 10]),
+        }),
+        'samples.parquet': pa.table({
+            'sample_id': pa.array([1], type=pa.int64()),
+            'split': pa.array(['train']),
+            'study_id': pa.array(['wheel_study']),
+            'dataset_id': pa.array(['wheel_ds']),
+            'mhc_ids': pa.array([[1]], type=pa.list_(pa.int64())),
+        }),
+        'mhc_ms_peptides.parquet': pa.table({
+            'obs_id': pa.array(['w1']),
+            'sample_id': pa.array([1], type=pa.int64()),
+            'peptide': pa.array(['SIINFEKL']),
+            'detected': pa.array([True]),
+            'is_primary_precursor': pa.array([True]),
+            'eligibility_status': pa.array(['admitted']),
+        }),
+    }
+    files_meta = {}
+    for fname, tbl in tables.items():
+        fp = rel / fname
+        pq.write_table(tbl, fp)
+        files_meta[fname] = {
+            'n_rows': int(tbl.num_rows),
+            'size_bytes': int(fp.stat().st_size),
+            'sha256': hashlib.sha256(fp.read_bytes()).hexdigest(),
+        }
+    (rel / 'manifest.json').write_text(
+        json.dumps({'format': 'hitlist-release-v2', 'schema_version': 12, 'files': files_meta}),
+        encoding='utf-8',
+    )
+    # 1. --preflight succeeds offline with zero launches
+    with mock.patch('presto.scripts.runplz_presto_v6.run_presto_v6') as mock_run:
+        rc = cli_main([
+            'train', '--hitlist-export-dir', str(rel), '--size-preset', 'XS',
+            '--steps', '2', '--comparison-panels', 'none', '--preflight',
+        ])
+        assert rc == 0
+        mock_run.assert_not_called()
+    # 2. Mocked train dispatch forwards exact quickstart arguments
+    called = {}
+    def _fake_worker(**kw):
+        called.update(kw)
+        return {'status': 'mocked'}
+    with mock.patch('presto.scripts.runplz_presto_v6.run_presto_v6', new=_fake_worker):
+        rc2 = cli_main([
+            'train', '--hitlist-export-dir', str(rel), '--run-name', 'wheel_v20',
+            '--size-preset', 'XS', '--steps', '2', '--seed', '7',
+            '--comparison-panels', 'none', '--backend', 'local',
+        ])
+        assert rc2 == 0
+        assert called['size_preset'] == 'XS'
+        assert called['steps'] == 2
+        assert called['seed'] == 7
+        assert called['comparison_panels'] == 'none'
+print('Installed wheel v20 CLI preflight and mocked worker dispatch verified.')
+""",
+            ],
+            cwd=root,
+            env=env,
+            check=True,
+        )
 
 
 if __name__ == "__main__":

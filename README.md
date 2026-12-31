@@ -1,60 +1,81 @@
 # Presto
 
-One shared observation model for MHC class-I/class-II affinity and presentation,
-with scoped APC state and source-protein context.
+One shared 6-stage causal observation model (`PrestoV8` / `PrestoConfig`) for MHC
+class-I/class-II affinity, stability, processing, presentation, mass-spectrometry
+physics, and TCR/NK recognition, trained directly on a verified Hitlist v2 release.
 
-## Install and use
-
-From this checkout:
+## Install and quickstart (Hitlist v20+, schema 12)
 
 Requires Python 3.11 or newer.
 
 ```bash
 python -m pip install -e '.[hitlist,dev]'
-python -m presto --help
+presto --help
+presto train --help
 python -c 'import presto; print(presto.__file__, presto.__version__)'
 ```
 
 The PyPI name `presto` belongs to another project. Use this repository or its
-GitHub release wheels. Historical release interfaces and checkpoint readers remain
-available; the current workflow uses the shared observation model below.
+GitHub release wheels.
+
+Point Presto at a local Hitlist v20+ release directory (`manifest.json` + star-schema
+Parquet tables, keeping canonical `TEST` sealed), run local preflight verification
+first (zero compute launched), then train with one of the size presets
+(`XS`, `S`, `M`, `L`, `XL`):
 
 ```bash
-presto data verify-corpus --corpus-dir /path/to/corrected-v4
-presto data export-presentation --corpus-dir /path/to/corrected-v4 --output-dir exported
-presto data prepare-presentation --manifest preparation.json --output-dir prepared
-presto train --manifest training.json --preflight
-presto train --manifest training.json --run-dir experiments/YOUR_RUN --device cpu
-presto evaluate observations --checkpoint selected.pt --manifest training.json --output-dir evaluation
-presto predict observations --checkpoint selected.pt --inputs queries.jsonl --output predictions.json
+# 1. Verify Hitlist release checksums, split protection, and resolved config locally
+presto train \
+  --hitlist-export-dir /path/to/hitlist/v20 \
+  --size-preset M \
+  --steps 1000 \
+  --comparison-panels none \
+  --preflight
+
+# 2. Train in-process (--backend local) or via Modal/runplz (--backend remote)
+presto train \
+  --hitlist-export-dir /path/to/hitlist/v20 \
+  --run-name my_v20_run \
+  --size-preset M \
+  --steps 1000 \
+  --seed 42 \
+  --comparison-panels none \
+  --backend local
 ```
 
-Preparation emits pinned source files and a source manifest. A training manifest
-adds the explicit model, optimizer, checkpoint-selection and parent-checkpoint
-settings; see the [current workflow](docs/current_workflow.md). Evaluation sources
-declare their split, allowing validation evaluation to avoid opening TEST files.
-Prediction accepts label-free observations and returns endpoint units and support
-diagnostics. Neither command imports a frozen experiment runtime.
+Optional external historical comparison bundles (Part B proteome decoys, isolated
+affinity/half-life/T-cell validation Parquets, cross-species panels) are separated
+from the standalone Hitlist v20 contract via `--comparison-panels {none,auto,historical}`
+(or a comma-separated subset). Checkpoints save the fully resolved `PrestoConfig`,
+`TrainConfig`, continuation fingerprint, optimizer/EMA/scaler state, and exact
+sampler cursors; resume with `--resume-from /path/to/last.pt` (verified continuation)
+or `--warm-start-from /path/to/last.pt` (explicit weights-only warm start with EMA
+reset).
 
-## Architecture and evidence
+### Python API (training config & inference)
 
-- [Current architecture, interfaces and checkpoint decision](docs/current_workflow.md)
+Inference and programmatic configuration are Python-only APIs:
+
+```python
+from presto.models import PrestoConfig, PrestoV8
+from presto.training.train_config import TrainConfig
+from presto.inference import PrestoV9Predictor
+
+cfg = TrainConfig.preset("M", hitlist_export_dir="/path/to/hitlist/v20", steps=1000)
+model = PrestoV8(cfg.model)
+predictor = PrestoV9Predictor.from_checkpoint("/path/to/last.pt")
+```
+
+## Architecture and documentation
+
+- [Current workflow and interfaces](docs/current_workflow.md)
+- [CLI reference](docs/cli.md)
 - [Model and observation schema](docs/modular_model.md)
-- [Training controls and compatibility](docs/unified_training.md)
-- [Affinity-conditioned processing](docs/affinity_conditioned_processing.md)
-- [Corpus generations and preparation](docs/presentation_data.md)
-- [CLI](docs/cli.md)
+- [Assay modeling contract](docs/assay_modeling_contract.md)
+- [Experiment workflow](experiments/EXPERIMENT_WORKFLOW.md)
 
-Class I and II share the encoder, pMHC interaction, APC-state representation and
-trainer. Class II enumerates binding registers. Source flanks and cellular context
-enter processing/presentation; intrinsic affinity does not consume those inputs.
-All supported parameters can train jointly. Independent assay supervision and
-held-out checks are necessary to interpret component scores biologically.
-
-The retained broad-presentation checkpoint is the current development default.
-The newer boundary-aware processing candidate is provisional. TEST remains sealed;
-isolated gene/drug effects and absolute surface-abundance calibration are unproven.
-See the workflow page for exact checkpoint hashes and evidence.
+Historical pre-V8 design notes and earlier corpus generations are retained under
+`docs/` and `experiments/` for provenance and explicitly labeled as archival.
 
 ## Development
 
@@ -67,11 +88,5 @@ mkdocs build --strict
 ```
 
 Active runtime code belongs in `models/`, `data/`, `training/`, `inference/`,
-`evaluation/` and `cli/`. `legacy/` contains historical implementations.
-Shared orchestration belongs in `scripts/`; experiment-specific launchers and
-immutable results belong in `experiments/`. New work follows
-[the experiment workflow](experiments/EXPERIMENT_WORKFLOW.md).
-
-Keep raw datasets, checkpoints, local build outputs and caches out of source
-commits. Preserve their hashes and recovery locations in the experiment registry.
-Historical evidence is retained; it does not define the current installed model.
+`cli/`, and `scripts/`. Keep raw datasets, checkpoints, local build outputs, and
+caches out of source commits.

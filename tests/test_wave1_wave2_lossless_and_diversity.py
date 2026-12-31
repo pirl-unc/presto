@@ -105,7 +105,7 @@ def _obs(
 
 def test_wave1_shard_accounting_and_partition_invariants() -> None:
     assert "output" in _REPO_EXCLUDES
-    assert resolve_pool_cap_limits("uncapped", 64.0)["untyped_elution_ms"] is None
+    assert resolve_pool_cap_limits("uncapped", 64.0) == {"quant_apc": None}
 
     # Lossless pool load and complete partition conservation assertions
     assert_lossless_pool_load("class1_elution_ms", 100, 100)

@@ -1,35 +1,98 @@
-"""Presto CLI entry point.
+"""Presto CLI entry point (#300).
 
 Usage:
-    presto train [runplz_presto_v6 args...]
+    presto train --help
+    presto train --hitlist-export-dir /path/to/release --size-preset M --steps 1000
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from typing import Any, Sequence
 
 from .. import __version__
+from ..training.train_config import RETIRED_TRAIN_FLAGS, TrainConfig
 
 
 def cmd_train(args: argparse.Namespace) -> int:
-    from ..scripts.runplz_presto_v6 import main as runner_main
-
     forwarded = list(getattr(args, "runner_args", ()) or ())
     if forwarded and forwarded[0] == "--":
         forwarded = forwarded[1:]
-    old_argv = sys.argv
+
+    parser = TrainConfig.build_arg_parser(
+        prog="presto train",
+        add_backend_option=True,
+        add_preflight_option=True,
+    )
+    # Handle --help / -h locally without importing runplz or dispatching any backend work (#300)
+    if any(tok in ("-h", "--help") for tok in forwarded):
+        parser.print_help()
+        return 0
+
+    for tok in forwarded:
+        if tok.startswith("--"):
+            raw_name = tok[2:].split("=", 1)[0]
+            if raw_name.startswith("no-"):
+                raw_name = raw_name[3:]
+            key = raw_name.replace("-", "_")
+            if key in RETIRED_TRAIN_FLAGS:
+                parser.error(f"Retired flag --{raw_name}: {RETIRED_TRAIN_FLAGS[key]}")
+
+    ns = parser.parse_args(forwarded)
+    supplied = dict(vars(ns))
+    backend = str(supplied.pop("backend", "auto"))
+    do_preflight = bool(supplied.pop("preflight", False))
+    size = str(supplied.get("size_preset") or "M")
+    overrides = {k: v for k, v in supplied.items() if k != "size_preset"}
     try:
-        sys.argv = ["runplz_presto_v6.py", *forwarded]
-        runner_main()
-    finally:
-        sys.argv = old_argv
+        train_cfg = TrainConfig.preset(size, **overrides)
+    except (TypeError, ValueError) as exc:
+        parser.error(str(exc))
+
+    if not train_cfg.run.hitlist_export_dir and not train_cfg.run.local_data_dir:
+        parser.error(
+            "Missing training data source: pass --hitlist-export-dir PATH "
+            "(or --local-data-dir PATH for a staged run directory)."
+        )
+
+    if do_preflight:
+        from ..training.preflight import preflight_hitlist_v2_run
+
+        report = preflight_hitlist_v2_run(train_cfg)
+        print(json.dumps(report, indent=2, default=str))
+        return 0
+
+    kwargs = train_cfg.to_runner_kwargs()
+    if kwargs.get("bilinear_lr_mult", 0.0) <= 0.0:
+        kwargs["bilinear_lr_mult"] = None
+
+    from ..scripts import runplz_presto_v6 as runner
+
+    target = runner.run_presto_v6
+    remote_fn = getattr(target, "remote", None)
+    if backend == "remote":
+        if not callable(remote_fn):
+            raise RuntimeError(
+                "Remote backend requested (--backend remote) but runplz/Modal is not installed "
+                "(no `.remote` handle on run_presto_v6). Install runplz (`pip install runplz`) "
+                "or pass `--backend local` to train in-process."
+            )
+        res = remote_fn(**kwargs)
+    elif backend == "local":
+        local_fn = getattr(target, "local", None)
+        res = local_fn(**kwargs) if callable(local_fn) else target(**kwargs)
+    else:
+        res = remote_fn(**kwargs) if callable(remote_fn) else target(**kwargs)
+
+    if res is not None:
+        print(json.dumps(res, indent=2, default=str))
     return 0
 
 
 class _PrestoArgumentParser(argparse.ArgumentParser):
-    """ArgumentParser that forwards arbitrary flags after ``presto train`` unchanged."""
+    """ArgumentParser that forwards flags after ``presto train`` to ``cmd_train``."""
 
     def parse_args(self, args: Any = None, namespace: Any = None) -> Any:
         supplied = list(sys.argv[1:] if args is None else args)
@@ -53,12 +116,12 @@ def create_parser() -> argparse.ArgumentParser:
 
     train_parser = subparsers.add_parser(
         "train",
-        help="Train Presto V8/V9 via the canonical runner",
+        help="Train Presto V9 using the authoritative TrainConfig CLI",
     )
     train_parser.add_argument(
         "runner_args",
         nargs=argparse.REMAINDER,
-        help="Arguments forwarded to presto.scripts.runplz_presto_v6",
+        help="Arguments validated by TrainConfig.build_arg_parser()",
     )
     train_parser.set_defaults(func=cmd_train)
     return parser

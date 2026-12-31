@@ -34,6 +34,7 @@ import numpy as np
 
 from ..models.ms_assay import MS_ASSAY_VOCAB as _MS_ASSAY_VOCAB
 from .assay_measurement import AXES as _ASSAY_METHOD_AXES
+from .biological_context import split_semicolon_tokens as _split_semicolon_tokens
 from .modular import (
     _AA_SET,
     CORECEPTORS,
@@ -451,18 +452,6 @@ def normalize_hitlist_endpoint_name(
             "(refusing to coerce unknown measurement to positive elution label)."
         )
     return resolved
-
-
-def _split_semicolon_tokens(raw: Any) -> list[str]:
-    if raw is None:
-        return []
-    if isinstance(raw, (list, tuple)):
-        return [str(x).strip() for x in raw if str(x or "").strip()]
-    s = str(raw).strip()
-    if not s:
-        return []
-    sep = ";" if ";" in s else ","
-    return [tok.strip() for tok in s.split(sep) if tok.strip()]
 
 
 try:
@@ -1855,6 +1844,7 @@ class CyclicDeckRegistry:
     def __init__(self, *, seed: int = 42) -> None:
         self._np_rng = np.random.default_rng(int(seed))
         self._decks: dict[int, tuple[Sequence[Any], np.ndarray, int, int, str]] = {}
+        self._restored_by_tag: dict[str, tuple[np.ndarray, int, int]] = {}
 
     def draw_indices(
         self,
@@ -1871,11 +1861,15 @@ class CyclicDeckRegistry:
         key = id(seq)
         entry = self._decks.get(key)
         if entry is None or entry[0] is not seq or len(entry[1]) != n:
-            perm = np.arange(n, dtype=np.int32)
-            self._np_rng.shuffle(perm)
-            pos = 0
-            total_draws = 0
             tag = name or f"pool_{len(self._decks)}"
+            restored = self._restored_by_tag.pop(tag, None)
+            if restored is not None and len(restored[0]) == n:
+                perm, pos, total_draws = restored[0].copy(), int(restored[1]), int(restored[2])
+            else:
+                perm = np.arange(n, dtype=np.int32)
+                self._np_rng.shuffle(perm)
+                pos = 0
+                total_draws = 0
         else:
             _, perm, pos, total_draws, tag = entry
             if name and tag.startswith("pool_"):
@@ -1930,6 +1924,38 @@ class CyclicDeckRegistry:
                 "unique_coverage_pct": round(min(100.0, 100.0 * float(draws) / float(n)), 2),
             }
         return out
+
+    def state_dict(self) -> dict[str, Any]:
+        """Serialize active deck permutations, cursors, and RNG state (#310)."""
+        decks_by_tag: dict[str, dict[str, Any]] = {}
+        for tag, (perm, pos, total_draws) in self._restored_by_tag.items():
+            decks_by_tag[tag] = {
+                "n": int(perm.size),
+                "perm": perm.copy(),
+                "pos": int(pos),
+                "total_draws": int(total_draws),
+            }
+        for _, (_, perm, pos, total_draws, tag) in self._decks.items():
+            decks_by_tag[tag] = {
+                "n": int(perm.size),
+                "perm": perm.copy(),
+                "pos": int(pos),
+                "total_draws": int(total_draws),
+            }
+        return {
+            "np_rng_state": self._np_rng.bit_generator.state,
+            "decks_by_tag": decks_by_tag,
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Restore deck permutations, cursors, and RNG state (#310)."""
+        if "np_rng_state" in state:
+            self._np_rng.bit_generator.state = state["np_rng_state"]
+        self._decks.clear()
+        self._restored_by_tag.clear()
+        for tag, d in (state.get("decks_by_tag") or {}).items():
+            perm = np.asarray(d["perm"], dtype=np.int32).copy()
+            self._restored_by_tag[str(tag)] = (perm, int(d["pos"]), int(d.get("total_draws", 0)))
 
 
 class SqrtStratifiedSampler:
@@ -2056,6 +2082,44 @@ class SqrtStratifiedSampler:
         for bi in chosen_bi:
             counts[bi] = counts.get(bi, 0) + 1
         return self._materialize_counts(counts, rng)
+
+    def state_dict(self) -> dict[str, Any]:
+        """Serialize stratified bucket decks and coverage masks (#310)."""
+        return {
+            "bucket_sizes": [len(b) for b in self._buckets],
+            "cyclic": bool(self._cyclic),
+            "decks": self._decks.state_dict() if self._decks is not None else None,
+            "bucket_draws": list(self._bucket_draws),
+            "seen_masks": [None if m is None else m.copy() for m in self._seen_masks],
+            "seen_unique_counts": list(self._seen_unique_counts),
+            "shared_seen_mask": (
+                None if self._shared_seen_mask is None else self._shared_seen_mask.copy()
+            ),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Restore stratified bucket decks and coverage masks (#310)."""
+        saved_sizes = [int(x) for x in state.get("bucket_sizes", ())]
+        cur_sizes = [len(b) for b in self._buckets]
+        if saved_sizes != cur_sizes:
+            raise ValueError(
+                f"SqrtStratifiedSampler bucket size mismatch on resume: "
+                f"checkpoint={saved_sizes[:8]} (n={len(saved_sizes)}) vs "
+                f"active={cur_sizes[:8]} (n={len(cur_sizes)})."
+            )
+        if self._decks is not None and state.get("decks") is not None:
+            self._decks.load_state_dict(state["decks"])
+        if "bucket_draws" in state:
+            self._bucket_draws = [int(x) for x in state["bucket_draws"]]
+        if "seen_masks" in state:
+            self._seen_masks = [
+                None if m is None else np.asarray(m, dtype=np.bool_).copy()
+                for m in state["seen_masks"]
+            ]
+        if "seen_unique_counts" in state:
+            self._seen_unique_counts = [int(x) for x in state["seen_unique_counts"]]
+        if self._shared_seen_mask is not None and state.get("shared_seen_mask") is not None:
+            self._shared_seen_mask[:] = np.asarray(state["shared_seen_mask"], dtype=np.bool_)
 
     def sample_blocks(
         self, rng: random.Random, n_req: int, *, block_size: int = 4
@@ -2502,6 +2566,43 @@ class ArrowNestedSetSampler:
             "unique_coverage_pct": round(100.0 * float(uniq) / float(self._total), 2),
         }
 
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "bucket_sizes": [int(b.shape[0]) for b in self._buckets],
+            "np_rng_state": self._np_rng.bit_generator.state,
+            "perms": [None if p is None else p.copy() for p in self._perms],
+            "cursors": list(self._cursors),
+            "draws": list(self._draws),
+            "seen_masks": [None if m is None else m.copy() for m in self._seen_masks],
+            "seen_unique_counts": list(self._seen_unique_counts),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        saved_sizes = [int(x) for x in state.get("bucket_sizes", ())]
+        cur_sizes = [int(b.shape[0]) for b in self._buckets]
+        if saved_sizes != cur_sizes:
+            raise ValueError(
+                f"ArrowNestedSetSampler bucket size mismatch on resume: "
+                f"checkpoint n={len(saved_sizes)} vs active n={len(cur_sizes)}."
+            )
+        if "np_rng_state" in state:
+            self._np_rng.bit_generator.state = state["np_rng_state"]
+        if "perms" in state:
+            self._perms = [
+                None if p is None else np.asarray(p, dtype=np.int32).copy() for p in state["perms"]
+            ]
+        if "cursors" in state:
+            self._cursors = [int(x) for x in state["cursors"]]
+        if "draws" in state:
+            self._draws = [int(x) for x in state["draws"]]
+        if "seen_masks" in state:
+            self._seen_masks = [
+                None if m is None else np.asarray(m, dtype=np.bool_).copy()
+                for m in state["seen_masks"]
+            ]
+        if "seen_unique_counts" in state:
+            self._seen_unique_counts = [int(x) for x in state["seen_unique_counts"]]
+
 
 def build_nested_set_sister_sampler(
     elut_ii_pool: ArrowObservationPool,
@@ -2771,6 +2872,43 @@ class ArrowQuantAlleleDiffSampler:
             "overall_epochs": round(float(tot_draws) / float(tot), 4),
             "unique_coverage_pct": round(100.0 * float(uniq) / float(tot), 2),
         }
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "slot_sizes": [int(self._hard.shape[0]), int(self._general.shape[0])],
+            "np_rng_state": self._np_rng.bit_generator.state,
+            "perms": [None if p is None else p.copy() for p in self._perms],
+            "cursors": list(self._cursors),
+            "draws": list(self._draws),
+            "seen_masks": [None if m is None else m.copy() for m in self._seen_masks],
+            "seen_unique_counts": list(self._seen_unique_counts),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        saved_sizes = [int(x) for x in state.get("slot_sizes", ())]
+        cur_sizes = [int(self._hard.shape[0]), int(self._general.shape[0])]
+        if saved_sizes != cur_sizes:
+            raise ValueError(
+                f"ArrowQuantAlleleDiffSampler slot size mismatch on resume: "
+                f"checkpoint={saved_sizes} vs active={cur_sizes}."
+            )
+        if "np_rng_state" in state:
+            self._np_rng.bit_generator.state = state["np_rng_state"]
+        if "perms" in state:
+            self._perms = [
+                None if p is None else np.asarray(p, dtype=np.int32).copy() for p in state["perms"]
+            ]
+        if "cursors" in state:
+            self._cursors = [int(x) for x in state["cursors"]]
+        if "draws" in state:
+            self._draws = [int(x) for x in state["draws"]]
+        if "seen_masks" in state:
+            self._seen_masks = [
+                None if m is None else np.asarray(m, dtype=np.bool_).copy()
+                for m in state["seen_masks"]
+            ]
+        if "seen_unique_counts" in state:
+            self._seen_unique_counts = [int(x) for x in state["seen_unique_counts"]]
 
 
 def _groove_seq_identity(g1_a: str, g2_a: str, g1_b: str, g2_b: str) -> float:

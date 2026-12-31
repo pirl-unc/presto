@@ -16,6 +16,7 @@ Safety guarantees (fail-closed):
 
 from __future__ import annotations
 
+from dataclasses import fields as dataclass_fields, is_dataclass
 import hashlib
 import json
 import os
@@ -26,7 +27,7 @@ import uuid
 
 import numpy as np
 
-CACHE_SCHEMA_VERSION = "hitlist_v2_ipc_cache_v4"
+CACHE_SCHEMA_VERSION = "hitlist_v2_ipc_cache_v5"
 
 
 def resolve_default_pool_cache_dir(volume_root: Path | None = None) -> Path | None:
@@ -42,10 +43,26 @@ def resolve_default_pool_cache_dir(volume_root: Path | None = None) -> Path | No
 
 
 def _hash_protected_embargo(protected: Any | None) -> str:
-    """Compute a deterministic SHA-256 digest of a protected embargo index."""
+    """Compute a deterministic SHA-256 digest of ALL effective embargo fields (#301)."""
     if protected is None:
         return "none"
     h = hashlib.sha256()
+    h.update(f"type:{type(protected).__name__}\n".encode("utf-8"))
+    for attr in (
+        "exclude_pmids",
+        "exclude_pmids_cls1",
+        "exclude_pmids_cls2",
+        "exclude_studies",
+        "exclude_studies_cls1",
+        "exclude_studies_cls2",
+    ):
+        vals = getattr(protected, attr, None)
+        if vals is not None:
+            items = sorted(str(x).strip() for x in vals)
+            h.update(f"root:{attr}:{len(items)}\n".encode("utf-8"))
+            for item in items:
+                h.update(item.encode("utf-8"))
+                h.update(b"\n")
     for label, sub in (
         ("root", protected),
         ("cls1", getattr(protected, "cls1", None)),
@@ -53,19 +70,86 @@ def _hash_protected_embargo(protected: Any | None) -> str:
     ):
         if sub is None:
             continue
-        exact = getattr(sub, "exact", None)
-        if exact is not None:
-            h.update(f"{label}:exact:{len(exact)}\n".encode())
-            for k in sorted(str(x) for x in exact):
-                h.update(k.encode("utf-8"))
-                h.update(b"\n")
-        cores = getattr(sub, "cores", None)
-        if cores is not None:
-            h.update(f"{label}:cores:{len(cores)}\n".encode())
-            for k in sorted(str(x) for x in cores):
-                h.update(k.encode("utf-8"))
-                h.update(b"\n")
+        for attr in ("exact", "cores", "il_exact", "exclude_pmids", "exclude_studies"):
+            vals = getattr(sub, attr, None)
+            if vals is not None:
+                items = sorted(str(x) for x in vals)
+                h.update(f"{label}:{attr}:{len(items)}\n".encode("utf-8"))
+                for item in items:
+                    h.update(item.encode("utf-8"))
+                    h.update(b"\n")
     return h.hexdigest()
+
+
+_UNORDERED_POLICY_FIELDS: frozenset[str] = frozenset(
+    {
+        "splits",
+        "exclude_benchmark_partitions",
+        "exclude_pmids",
+        "exclude_study_ids",
+        "exclude_dataset_ids",
+        "exclude_mhc_species",
+        "allowed_fdr_tiers",
+        "exclude_non_pmhc_stability_pmids",
+        "il_holdout_modalities",
+    }
+)
+# Fields whose filtering in data/hitlist_v2_loader.py is case-insensitive & whitespace-trimmed.
+# Exact-match fields (exclude_study_ids, exclude_dataset_ids) MUST keep original case/whitespace
+# so e.g. "IEDB_CURATED_BANDS" vs "iedb_curated_bands" never collide (#301).
+_CASE_INSENSITIVE_POLICY_FIELDS: frozenset[str] = frozenset(
+    {
+        "splits",
+        "exclude_benchmark_partitions",
+        "exclude_mhc_species",
+        "allowed_fdr_tiers",
+        "il_holdout_modalities",
+        "split_policy",
+    }
+)
+_CACHE_KEY_EXCLUDED_POLICY_FIELDS: frozenset[str] = frozenset(
+    {"verify_integrity", "verify_manifest_checksums"}
+)
+
+
+def _normalize_policy_value(name: str, val: Any) -> Any:
+    if val is None or isinstance(val, (bool, int, float)):
+        return val
+    if isinstance(val, str):
+        if name in _CASE_INSENSITIVE_POLICY_FIELDS:
+            s = val.strip().lower()
+            if name == "splits" and s == "val":
+                return "validation"
+            return s
+        return val
+    if isinstance(val, (tuple, list, set, frozenset)):
+        items = [_normalize_policy_value(name, x) for x in val]
+        if name in _UNORDERED_POLICY_FIELDS:
+            deduped: list[Any] = []
+            seen: set[tuple[str, Any]] = set()
+            for item in items:
+                k = (type(item).__name__, item)
+                if k not in seen:
+                    seen.add(k)
+                    deduped.append(item)
+            return sorted(deduped, key=lambda x: (type(x).__name__, str(x)))
+        return items
+    if isinstance(val, Mapping):
+        return {str(k): _normalize_policy_value(str(k), v) for k, v in sorted(val.items())}
+    return str(val)
+
+
+def _serialize_full_policy(policy: Any) -> dict[str, Any]:
+    if is_dataclass(policy):
+        raw_items = [(f.name, getattr(policy, f.name)) for f in dataclass_fields(policy)]
+    else:
+        raw_items = list(vars(policy).items())
+    out: dict[str, Any] = {}
+    for name, val in raw_items:
+        if name in _CACHE_KEY_EXCLUDED_POLICY_FIELDS or name.startswith("_"):
+            continue
+        out[name] = _normalize_policy_value(name, val)
+    return out
 
 
 def compute_hitlist_v2_cache_key(
@@ -73,7 +157,7 @@ def compute_hitlist_v2_cache_key(
     policy: Any,
     protected: Any | None = None,
 ) -> str | None:
-    """Compute strict fail-closed SHA-256 cache key; returns ``None`` if unsafe to cache."""
+    """Compute strict fail-closed SHA-256 cache key over the FULL normalized policy (#301)."""
     req_splits = tuple(sorted(str(s).strip().lower() for s in getattr(policy, "splits", ())))
     if "test" in req_splits or bool(getattr(policy, "allow_test_split", False)):
         return None
@@ -84,28 +168,7 @@ def compute_hitlist_v2_cache_key(
         "schema": CACHE_SCHEMA_VERSION,
         "manifest_sha256": hashlib.sha256(manifest_p.read_bytes()).hexdigest(),
         "protected_sha256": _hash_protected_embargo(protected),
-        "policy": {
-            "splits": list(req_splits),
-            "max_reference_year": getattr(policy, "max_reference_year", None),
-            "include_unknown_reference_year": bool(
-                getattr(policy, "include_unknown_reference_year", False)
-            ),
-            "exclude_mhc_species": sorted(
-                str(s).strip().lower() for s in getattr(policy, "exclude_mhc_species", ())
-            ),
-            "exclude_predicted_restriction": bool(
-                getattr(policy, "exclude_predicted_restriction", True)
-            ),
-            "min_peptide_len": int(getattr(policy, "min_peptide_len", 5)),
-            "load_contrasts": bool(getattr(policy, "load_contrasts", True)),
-            "load_bulk_ms": bool(getattr(policy, "load_bulk_ms", True)),
-            "compute_rank_gauss_scores": bool(getattr(policy, "compute_rank_gauss_scores", False)),
-            "il_holdout_modalities": sorted(
-                str(m).strip().lower() for m in getattr(policy, "il_holdout_modalities", ())
-            ),
-            "il_holdout_val_mod": int(getattr(policy, "il_holdout_val_mod", 10)),
-            "infer_panel_censoring": bool(getattr(policy, "infer_panel_censoring", True)),
-        },
+        "policy": _serialize_full_policy(policy),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:24]
@@ -114,6 +177,8 @@ def compute_hitlist_v2_cache_key(
 def try_load_cached_v2_tables(
     cache_dir: Path | None,
     cache_key: str | None,
+    *,
+    require_integrity_verified: bool = False,
 ) -> tuple[dict[str, Any], Any | None, dict[str, Any]] | None:
     """Load cached normalized Arrow tables + receipt if a complete, valid entry exists."""
     if cache_dir is None or not cache_key:
@@ -129,6 +194,8 @@ def try_load_cached_v2_tables(
         if meta.get("schema") != CACHE_SCHEMA_VERSION or meta.get("cache_key") != cache_key:
             return None
         if bool(meta.get("test_accessed", True)):
+            return None
+        if require_integrity_verified and not bool(meta.get("integrity_verified", False)):
             return None
         stream_tables: dict[str, Any] = {}
         for sname in meta.get("stream_names", ()):
@@ -156,6 +223,8 @@ def save_cached_v2_tables(
     stream_tables: Mapping[str, Any],
     contrasts_table: Any | None,
     receipt: Mapping[str, Any],
+    *,
+    integrity_verified: bool = False,
 ) -> bool:
     """Atomically write normalized Arrow stream tables + receipt as LZ4 Feather files."""
     if cache_dir is None or not cache_key:
@@ -164,8 +233,16 @@ def save_cached_v2_tables(
         return False
     root = Path(cache_dir)
     entry_dir = root / cache_key
-    if (entry_dir / "_COMPLETE.json").is_file():
-        return True
+    existing_complete = entry_dir / "_COMPLETE.json"
+    if existing_complete.is_file():
+        if not integrity_verified:
+            return True
+        try:
+            old_meta = json.loads(existing_complete.read_text(encoding="utf-8"))
+            if bool(old_meta.get("integrity_verified", False)):
+                return True
+        except Exception:
+            pass
     tmp_dir = root / f".tmp_{cache_key}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
     try:
         import pyarrow.feather as feather
@@ -189,11 +266,14 @@ def save_cached_v2_tables(
             "schema": CACHE_SCHEMA_VERSION,
             "cache_key": cache_key,
             "test_accessed": False,
+            "integrity_verified": bool(integrity_verified),
             "stream_names": stream_names,
             "has_contrasts": has_ctr,
             "receipt": dict(receipt),
         }
         (tmp_dir / "_COMPLETE.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        if existing_complete.is_file() and integrity_verified:
+            shutil.rmtree(entry_dir, ignore_errors=True)
         try:
             os.replace(tmp_dir, entry_dir)
         except OSError:
@@ -215,7 +295,8 @@ def load_or_build_npz_index_cache(
     if cache_dir is None or not cache_key:
         return build_fn(), False
     root = Path(cache_dir) / "sampler_indexes"
-    target = root / f"{cache_key}.npz"
+    versioned_key = f"{CACHE_SCHEMA_VERSION}__{cache_key}"
+    target = root / f"{versioned_key}.npz"
     if target.is_file():
         try:
             with np.load(target, allow_pickle=False) as z:
@@ -223,7 +304,7 @@ def load_or_build_npz_index_cache(
         except Exception:
             pass
     arrays = build_fn()
-    tmp = root / f".tmp_{cache_key}_{os.getpid()}_{uuid.uuid4().hex[:8]}.npz"
+    tmp = root / f".tmp_{versioned_key}_{os.getpid()}_{uuid.uuid4().hex[:8]}.npz"
     try:
         root.mkdir(parents=True, exist_ok=True)
         savez_fn: Any = np.savez

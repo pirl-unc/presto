@@ -1,12 +1,11 @@
-"""Presto V8: Pure Biological Latent-Chain + Interaction-Node Causal DAG.
+"""Presto V8/V9: 6-Stage Biological Causal DAG for MHC Presentation & Recognition.
 
 Built from three clean, general deep-learning primitives with ZERO sidecars, ZERO
 hardcoded dataset lists, ZERO closed-world gene/protease drops, and ZERO opaque hashing:
 
-  1. ``InteractionNode(inputs..., mode)``:
-     Combines 2 or 3 biological latent vectors using one of four selectable primitives
-     (``concat_ffn``, ``add_proj``, ``hadamard_proj``, ``gated_add_hadamard``) so gradient
-     flow and predictive quality can be benchmarked cleanly across interaction operators.
+  1. ``InteractionNode(inputs...)`` (in ``models/v8_context.py``):
+     Combines 2 or 3 biological latent vectors via learned additive projections plus
+     residual MLP so gradient flow stays clean across causal stages.
   2. ``ZeroAtWTContextModulator(z_base, z_ctx)``:
      Modulates biological processing/presentation latents by sequence-grounded cellular
      perturbations (perturbed APM genes, cytokines, pharmacological inhibitor targets —
@@ -19,14 +18,13 @@ hardcoded dataset lists, ZERO closed-world gene/protease drops, and ZERO opaque 
      family) enter STRICTLY as terminal output-type embeddings ``e_output_type`` — NEVER
      as inputs to upstream biological latents.
 
-Restores all 7 legacy ``models/presto.py`` generalities inside a strictly causal DAG:
-  - Groove cross-chain self-attention (``groove1 <-> groove2``) before pocket extraction
+Core capabilities inside the strictly causal 6-stage DAG (``PrestoConfig``):
+  - Shift-equivariant 1D RoPE sequence backbone + sliding soft-pocket binding head
   - Paired ``TCRa/TCRb`` sequence conditioning unified with CD8/CD4/NKG2A/NKG2C/KIR/LILRB1
   - Multi-junction source-protein MIL (``context.candidate_junctions``)
   - Sequence-grounded biological perturbations with continuous activity/dose/duration
   - Open-ended ``quantity_domains`` (zero hardcoded dataset lists)
-  - Optional physical ``grooves_on_same_chain`` topology embedding (zero-init)
-  - Optional output-only auxiliary identity heads (``mhc_pairing``, ``tcr_pairing``, etc.)
+  - Physical ``grooves_on_same_chain`` topology embedding (zero-init)
 """
 
 from __future__ import annotations

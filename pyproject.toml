@@ -22,8 +22,8 @@ dependencies = [
 
 [project.optional-dependencies]
 hitlist = [
-  # Coherent dataset generations, verified frozen sidecars, and lossless 4-table training_export.
-  "hitlist>=2.210.0",
+  # Hitlist v2 open_release star-schema (schema_version 12, 14 verified Parquet tables + manifest.json).
+  "hitlist>=2.248.0",
   # Exact source-protein matching for uncapped presentation preparation.
   "pyahocorasick>=2.1",
 ]

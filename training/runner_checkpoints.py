@@ -21,11 +21,8 @@ PPV_EXP_NAME = "2026-12-02_1010_antigravity_v44-ppv-percentile-rank-ms-benchmark
 
 
 SIZE_PRESETS: dict[str, dict[str, int]] = {
-    **{k: {dk: dv for dk, dv in v.items() if dk != "d_ctx"} for k, v in MODEL_SIZE_PRESETS.items()},
-    **{
-        alias: {dk: dv for dk, dv in MODEL_SIZE_PRESETS[canon].items() if dk != "d_ctx"}
-        for alias, canon in _SIZE_PRESET_ALIASES.items()
-    },
+    **{k: dict(v) for k, v in MODEL_SIZE_PRESETS.items()},
+    **{alias: dict(MODEL_SIZE_PRESETS[canon]) for alias, canon in _SIZE_PRESET_ALIASES.items()},
 }
 
 
@@ -36,6 +33,7 @@ def resolve_v6_model_config(
     n_layers: int = 0,
     n_heads: int = 0,
     d_ff: int = 0,
+    d_ctx: int = 0,
 ) -> dict[str, int]:
     """Resolve a named Presto size preset (``XS``/``S``/``M``/``L``/``XL``) + positive overrides."""
     if size_preset not in SIZE_PRESETS:
@@ -47,6 +45,7 @@ def resolve_v6_model_config(
         "n_layers": n_layers,
         "n_heads": n_heads,
         "d_ff": d_ff,
+        "d_ctx": d_ctx,
     }
     for k, v in overrides.items():
         if v > 0:
@@ -132,18 +131,28 @@ def save_v6_checkpoint(
     rng: random.Random,
     val_history: Sequence[Mapping[str, Any]],
     ema: Any | None = None,
+    sampler_state: Mapping[str, Any] | None = None,
+    scaler: Any | None = None,
+    continuation_fingerprint: Mapping[str, Any] | None = None,
+    committed_rng_state: Mapping[str, Any] | None = None,
 ) -> None:
-    """Save complete continuation checkpoint (weights + EMA + optimizer + FAMO + RNG) (#211)."""
+    """Save complete continuation checkpoint (weights, EMA, opt, RNG, samplers) (#211, #310)."""
     import numpy as np
     import torch
 
-    rng_state: dict[str, Any] = {
-        "py": rng.getstate(),
-        "np": np.random.get_state(),
-        "torch_cpu": torch.get_rng_state(),
-    }
-    if torch.cuda.is_available():
-        rng_state["torch_cuda"] = torch.cuda.get_rng_state_all()
+    if committed_rng_state is not None:
+        rng_state: dict[str, Any] = dict(committed_rng_state)
+        rng_state.setdefault("torch_cpu", torch.get_rng_state())
+        if torch.cuda.is_available() and "torch_cuda" not in rng_state:
+            rng_state["torch_cuda"] = torch.cuda.get_rng_state_all()
+    else:
+        rng_state = {
+            "py": rng.getstate(),
+            "np": np.random.get_state(),
+            "torch_cpu": torch.get_rng_state(),
+        }
+        if torch.cuda.is_available():
+            rng_state["torch_cuda"] = torch.cuda.get_rng_state_all()
     from presto.models.presto_v8 import clean_v8_state_dict
 
     ema_sd: dict[str, Any] | None = None
@@ -159,10 +168,15 @@ def save_v6_checkpoint(
         "run_name": str(run_name),
         "size_preset": str(size_preset),
         "model_config": dict(model_config),
+        "continuation_fingerprint": (
+            dict(continuation_fingerprint) if continuation_fingerprint is not None else None
+        ),
         "model_state_dict": clean_v8_state_dict(model.state_dict()),
         "ema_state_dict": ema_sd,
         "optimizer_state_dict": optimizer.state_dict(),
         "famo_state_dict": famo.state_dict() if famo is not None else None,
+        "scaler_state_dict": scaler.state_dict() if scaler is not None else None,
+        "sampler_state": dict(sampler_state) if sampler_state is not None else None,
         "rng_state": rng_state,
         "val_history": list(val_history),
     }
@@ -181,14 +195,37 @@ def restore_v6_checkpoint(
     device: Any,
     ema: Any | None = None,
     weights_only_warm_start: bool = False,
+    expected_fingerprint: Mapping[str, Any] | None = None,
+    scaler: Any | None = None,
+    sampler_state_out: dict[str, Any] | None = None,
 ) -> tuple[int, list[dict[str, Any]], str | None]:
-    """Restore full continuation state (or explicit weights-only warm start) (#211)."""
+    """Restore full continuation state (or explicit weights-only warm start) (#211, #310)."""
     import numpy as np
     import torch
 
     from presto.models.presto_v8 import clean_v8_state_dict
 
     ckpt = torch.load(path, map_location=device, weights_only=False)
+    # Validate continuation fingerprint BEFORE mutating model/optimizer/EMA/RNG/sampler state (#310)
+    if (not weights_only_warm_start) and expected_fingerprint is not None:
+        saved_fp = ckpt.get("continuation_fingerprint")
+        if not isinstance(saved_fp, Mapping):
+            raise ValueError(
+                f"Checkpoint {path} is missing continuation_fingerprint required to verify "
+                "data/embargo/recipe parity on full resume (use warm_start_from for weights-only)."
+            )
+        mismatches: list[str] = []
+        for k, exp_v in sorted(expected_fingerprint.items()):
+            got_v = saved_fp.get(k)
+            if got_v != exp_v:
+                mismatches.append(f"{k}: checkpoint={got_v!r} != active={exp_v!r}")
+        if mismatches:
+            raise ValueError(
+                f"Continuation checkpoint {path} does not match active run configuration "
+                f"({len(mismatches)} mismatch(es)): {'; '.join(mismatches)}. "
+                "Pass warm_start_from instead for an explicit weights-only warm start (#310)."
+            )
+
     clean_sd = clean_v8_state_dict(ckpt["model_state_dict"])
     # Map clean keys onto compiled model keys if torch.compile wrapped submodules
     cur_keys = list(model.state_dict().keys())
@@ -202,6 +239,19 @@ def restore_v6_checkpoint(
     else:
         model.load_state_dict(clean_sd, strict=True)
     if weights_only_warm_start:
+        # Always reset EMA shadow from loaded warm-start weights with updates=0 (#310)
+        if ema is not None:
+            reset_fn = getattr(ema, "reset_from_model", None)
+            if callable(reset_fn):
+                reset_fn(model)
+            else:
+                ema.updates = 0
+                params = {
+                    str(n).replace("._orig_mod.", ".").removeprefix("_orig_mod."): p
+                    for n, p in model.named_parameters()
+                    if p.requires_grad
+                }
+                ema.shadow = {n: params[n].detach().clone() for n in ema.names if n in params}
         return 0, [], ckpt.get("run_id")
     if ema is not None and ckpt.get("ema_state_dict") is not None:
         saved_ema = ckpt["ema_state_dict"]
@@ -213,6 +263,11 @@ def restore_v6_checkpoint(
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
     if famo is not None and ckpt.get("famo_state_dict") is not None:
         famo.load_state_dict(ckpt["famo_state_dict"])
+    if scaler is not None and ckpt.get("scaler_state_dict") is not None:
+        scaler.load_state_dict(ckpt["scaler_state_dict"])
+    if sampler_state_out is not None and isinstance(ckpt.get("sampler_state"), Mapping):
+        sampler_state_out.clear()
+        sampler_state_out.update(ckpt["sampler_state"])
     rs = ckpt.get("rng_state") or {}
     if rng is not None and "py" in rs:
         rng.setstate(rs["py"])

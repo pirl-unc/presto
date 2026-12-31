@@ -24,7 +24,6 @@ from __future__ import annotations
 
 from functools import lru_cache
 import logging
-import math
 from typing import Any, Callable
 
 import torch
@@ -611,30 +610,6 @@ NUM_CANONICAL_POCKET_SLOTS = len(pocket_slot_specs(POCKET_SLOT_SCHEME_UNION46)) 
 NUM_UNION58_POCKET_SLOTS = len(pocket_slot_specs(POCKET_SLOT_SCHEME_UNION58))  # 58
 NUM_GROOVE91_POCKET_SLOTS = len(pocket_slot_specs(POCKET_SLOT_SCHEME_GROOVE91))  # 91
 NUM_LEGACY_POCKET_SLOTS = len(_LEGACY_58_CONTACT_SPECS)  # 58
-
-CONTINUOUS_LENGTH_FEAT_DIM = 11
-_LOG_50 = math.log(50.0)
-
-
-def continuous_length_features(pep_len: torch.Tensor) -> torch.Tensor:
-    """Smooth scale-free multi-octave log-length basis for any peptide length L >= 1.
-
-    Returns `(..., 11)`: `[log(L/9), (L-12)/10, 9/L, sin/cos(2^k * pi * log(L)/log(50))_{k=0..3}]`.
-    Resolves sharp Class I 8/9/10-mer peaks AND unconstrained 14-42+mer tails with no bucket cap.
-    """
-    L = pep_len.float().clamp(min=1.0)
-    log_l = torch.log(L)
-    phase_base = (math.pi / _LOG_50) * log_l
-    feats = [
-        log_l - math.log(9.0),
-        (L - 12.0) / 10.0,
-        9.0 / L,
-    ]
-    for k in range(4):
-        ang = (2**k) * phase_base
-        feats.append(torch.sin(ang))
-        feats.append(torch.cos(ang))
-    return torch.stack(feats, dim=-1)
 
 
 @lru_cache(maxsize=1)

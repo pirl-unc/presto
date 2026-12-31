@@ -1,15 +1,15 @@
-"""Coherent stage-organized training recipe API (`TrainConfig`) for Presto V9.
+"""Authoritative stage-organized training recipe API (`TrainConfig`) for Presto V9 (#300/#306).
 
 Pairs ``PrestoConfig`` (6-stage model architecture) with 4 orthogonal training configs
 (``RunConfig``, ``OptimizerConfig``, ``SamplingConfig``, ``LossWeightsConfig``) whose
-defaults match the canonical Presto V9 H100 recipe (Muon+AdamW, WSD schedule, 50:1 shared-bank
-negatives, uncapped cyclic stratified pools, tensor collation, protected-core FAMO, structural
-priors).
+defaults match the canonical Presto V9 H100 recipe 1-to-1 across Python, CLI, local, and
+remote execution backends.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import argparse
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields, replace
 from typing import Any
 
@@ -29,12 +29,13 @@ class RunConfig:
     hitlist_export_dir: str = ""
     local_data_dir: str = ""
     protected_embargo_file: str = ""
+    comparison_panels: str = "auto"
     steps: int = 1000
     batch_size: int = 4096
     eval_every_steps: int = 500
     seed: int = 42
     resume_from: str = ""
-    auto_resume: bool = True
+    auto_resume: bool = False
     warm_start_from: str = ""
     sync_volume: bool = True
     use_fp16_amp: bool = True
@@ -89,18 +90,29 @@ class SamplingConfig:
     use_class2_short_curriculum: bool = True
     monoallelic_cls2_warmup_frac: float = 0.30
     class2_parent_length_fraction: float = 0.65
+    parent_length_fraction: float = 0.55
     use_crystal_registers: bool = True
+    k_uniform_decoys: int = 6
+    k_uniform_final_decoys: int = 6
+    hard_pool_size: int = 24
+    k_hard_final: int = 2
+    k_hard_cls2_max: int = -1
+    hard_decoy_every_k_steps: int = 4
+    hard_decoy_shared_bank_size: int = 128
+    hard_decoy_prefilter_topk: int = 24
+    exact_ligand_batch_size: int = 0
     use_source_expression: bool = False
     source_expression_matched_dropout: float = 0.50
     exclude_predicted_restriction: bool = True
     max_reference_year: int = 0
     include_unknown_reference_year: bool = False
-    exact_ligand_batch_size: int = 0
+    boost_cls2_ba: bool = False
+    aff_qii_block_size: int = 0
 
 
 @dataclass(frozen=True)
 class LossWeightsConfig:
-    """Active multi-task loss weights, FAMO balancing, and contrast regularizers."""
+    """Active multi-task loss weights, FAMO balancing, contrast & indirect objectives."""
 
     unified_famo: bool = True
     protected_core_famo: bool = True
@@ -130,6 +142,27 @@ class LossWeightsConfig:
     aff_offset_l2_weight: float = 0.02
     pres_residual_l2_weight: float = 0.02
     tcell_mod_l2_weight: float = 0.03
+    # Opt-in scale-free indirect objectives
+    indirect_ms_offset_tobit_weight: float = 0.0
+    indirect_ms_bulk_same_protein_weight: float = 0.0
+    indirect_ms_mhc_same_protein_weight: float = 0.0
+    indirect_ms_rank_weight: float = 0.0
+    indirect_ms_huber_weight: float = 0.0
+    indirect_ms_rank_gauss_weight: float = 0.0
+    indirect_ms_double_diff_weight: float = 0.0
+    indirect_ms_asymmetric_lod_weight: float = 0.0
+    indirect_proc_same_substrate_weight: float = 0.0
+    indirect_proc_rank_weight: float = 0.0
+    indirect_proc_rank_gauss_weight: float = 0.0
+    indirect_proc_double_diff_weight: float = 0.0
+    indirect_yeast_offset_weight: float = 0.0
+    indirect_yeast_rank_weight: float = 0.0
+    indirect_yeast_rank_gauss_weight: float = 0.0
+    indirect_yeast_double_diff_weight: float = 0.0
+    indirect_nk_rank_weight: float = 0.0
+    indirect_nk_rank_gauss_weight: float = 0.0
+    indirect_nk_double_diff_weight: float = 0.0
+    dedup_indirect_raw_streams: bool = True
 
 
 _TRAIN_SECTION_TYPES: dict[str, type[Any]] = {
@@ -139,10 +172,74 @@ _TRAIN_SECTION_TYPES: dict[str, type[Any]] = {
     "losses": LossWeightsConfig,
 }
 
+# Retired flags rejected cleanly with actionable migration hints (#306)
+RETIRED_TRAIN_FLAGS: dict[str, str] = {
+    "q0_arch": "Presto V9 uses sliding_softpocket_fixed unconditionally; remove --q0-arch.",
+    "enable_identity_heads": "Identity heads were retired in Presto V9; remove this flag.",
+    "teacher_distill_weight": "Teacher distillation was retired in Presto V9; remove this flag.",
+    "mixed_affinity_dispersion": "Retired in Presto V9; remove --mixed-affinity-dispersion.",
+    "topology_split_presentation": "Defeated in Wave L/M and retired; remove this flag.",
+    "use_wave10_shards": "Always on for Hitlist v2 releases; remove --use-wave10-shards.",
+    "use_wave11_shards": "Always on for Hitlist v2 releases; remove --use-wave11-shards.",
+    "balanced_wave11_phys": "Always on for Hitlist v2 releases; remove --balanced-wave11-phys.",
+    "separate_lab_digestion": "LabDigestionHead is always on in Presto V9; remove this flag.",
+    "physical_mz_im": "PhysicalIonMobilityHead is always on in Presto V9; remove this flag.",
+    "q5_tcr_kir_rim": "Q5RimEncoder is always on in Presto V9; remove this flag.",
+    "direct_pocket_bilinear": "Always on in Presto V9; adjust --direct-bilinear-rank instead.",
+    "dedicated_ms_encoder": (
+        "Use --ms-encoder-mode {dedicated,shared,shared_rope_adapter,"
+        "shared_rope_adapter_detach_fly}."
+    ),
+}
+
+# Model-knob flat runner key -> PrestoConfig.with_updates(...) key
+_RUNNER_MODEL_FIELD_MAP: dict[str, str] = {
+    "d_model": "d_model",
+    "n_layers": "n_layers",
+    "n_heads": "n_heads",
+    "d_ff": "d_ff",
+    "d_ctx": "d_ctx",
+    "max_length": "max_length",
+    "dropout": "dropout",
+    "sequence_pos_encoding": "sequence_pos_encoding",
+    "conformer_kernel_size": "conformer_kernel_size",
+    "use_qk_norm": "use_qk_norm",
+    "use_rmsnorm": "use_rmsnorm",
+    "groove_grid_mode": "groove_grid_mode",
+    "pfr_pos_mode": "pfr_pos_mode",
+    "groove_3d_contact_bias": "groove_3d_contact_bias",
+    "direct_bilinear_rank": "direct_bilinear_rank",
+    "boltzmann_kd_residual_bound": "boltzmann_kd_residual_bound",
+    "half_life_kinetic_residual_bound": "half_life_kinetic_residual_bound",
+    "thermodynamic_thermal_anchor": "thermodynamic_thermal_anchor",
+    "thermal_residual_bound": "thermal_residual_bound",
+    "groove_topology_dropout_p": "groove_topology_dropout_p",
+    "aff_fluor_open_bound": "aff_fluor_open_bound",
+    "mod_bound": "mod_bound",
+    "use_mechanistic_erap_module": "use_mechanistic_erap_module",
+    "erap_max_precursor_ext": "erap_max_precursor_ext",
+    "flank_window": "flank_window",
+    "bag_agg_mode": "bag_agg_mode",
+    "register_preserving_presentation": "register_preserving_presentation",
+    "pres_wt_delta_bound": "pres_wt_delta_bound",
+    "loading_half_max_kd_nm_init": "loading_half_max_kd_nm_init",
+    "ms_encoder_mode": "ms_encoder_mode",
+    "charge_dropout_p": "charge_dropout_p",
+    "core_relative_recognition": "core_relative_recognition",
+    "tcr_pep_surface_mode": "tcr_pep_surface_mode",
+    "n_tcr_slots": "n_tcr_slots",
+}
+
+
+def _reject_retired_or_unknown(key: str) -> None:
+    if key in RETIRED_TRAIN_FLAGS:
+        raise ValueError(f"Retired training parameter {key!r}: {RETIRED_TRAIN_FLAGS[key]}")
+    raise ValueError(f"Unknown TrainConfig parameter {key!r}")
+
 
 @dataclass(frozen=True)
 class TrainConfig:
-    """Complete, self-documenting Presto V9 training recipe (`model` + 4 training stages)."""
+    """Complete, authoritative Presto V9 training recipe (`model` + 4 training stages)."""
 
     model: PrestoConfig = field(default_factory=PrestoConfig)
     run: RunConfig = field(default_factory=RunConfig)
@@ -186,6 +283,8 @@ class TrainConfig:
                     )
                 top_updates[k] = v
             else:
+                if k in RETIRED_TRAIN_FLAGS:
+                    _reject_retired_or_unknown(k)
                 matched_sec = next((s for s, fset in section_fields.items() if k in fset), None)
                 if matched_sec is not None:
                     sec_updates.setdefault(matched_sec, {})[k] = v
@@ -212,7 +311,11 @@ class TrainConfig:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TrainConfig:
-        """Reconstruct ``TrainConfig`` from ``to_dict()`` output."""
+        """Reconstruct ``TrainConfig`` from ``to_dict()`` output, rejecting unknown fields."""
+        allowed_top = {"schema_version", "model", *_TRAIN_SECTION_TYPES.keys()}
+        unknown_top = sorted(set(data.keys()) - allowed_top)
+        if unknown_top:
+            raise ValueError(f"Unknown TrainConfig top-level keys: {unknown_top}")
         kwargs: dict[str, Any] = {}
         if isinstance(data.get("model"), Mapping):
             kwargs["model"] = PrestoConfig.from_dict(data["model"])
@@ -224,27 +327,50 @@ class TrainConfig:
                 kwargs[sec_name] = raw_s
             elif isinstance(raw_s, Mapping):
                 valid_f = {f.name for f in fields(sec_cls)}
-                kwargs[sec_name] = sec_cls(**{k: v for k, v in raw_s.items() if k in valid_f})
+                for k in raw_s:
+                    if k not in valid_f:
+                        _reject_retired_or_unknown(str(k))
+                kwargs[sec_name] = sec_cls(**dict(raw_s))
         return cls(**kwargs)
 
+    @classmethod
+    def from_runner_kwargs(cls, kwargs: Mapping[str, Any]) -> TrainConfig:
+        """Construct a validated ``TrainConfig`` from flat runner kwargs (strict)."""
+        size = str(kwargs.get("size_preset") or "M")
+        base = cls.preset(size)
+        updates: dict[str, Any] = {}
+        dim_keys = {"d_model", "n_layers", "n_heads", "d_ff", "d_ctx"}
+        for k, v in kwargs.items():
+            if k == "size_preset":
+                continue
+            if k in dim_keys and isinstance(v, int) and v <= 0:
+                continue  # 0 means inherit from size_preset
+            if k == "bilinear_lr_mult" and v is None:
+                updates[k] = 0.0
+                continue
+            updates[k] = v
+        return base.with_updates(**updates)
+
     def to_runner_kwargs(self) -> dict[str, Any]:
-        """Flatten into kwargs accepted directly by ``scripts.runplz_presto_v6.run_presto_v6``."""
+        """Flatten 1-to-1 into kwargs accepted by ``scripts.runplz_presto_v6.run_presto_v6``."""
         bb = self.model.backbone
         bc = self.model.binding
         pc = self.model.processing
         prc = self.model.presentation
         msc = self.model.mass_spec
         rc = self.model.recognition
-        out: dict[str, Any] = {
+        return {
             **asdict(self.run),
             **asdict(self.optimizer),
             **asdict(self.sampling),
             **asdict(self.losses),
-            # Explicit model design knobs
+            # Complete Stage 0..5 model knobs (zero dropped fields!)
             "d_model": bb.d_model,
             "n_layers": bb.n_layers,
             "n_heads": bb.n_heads,
             "d_ff": bb.d_ff,
+            "d_ctx": bb.d_ctx,
+            "max_length": bb.max_length,
             "dropout": bb.dropout,
             "sequence_pos_encoding": bb.pos_encoding,
             "conformer_kernel_size": bb.conformer_kernel_size,
@@ -260,19 +386,23 @@ class TrainConfig:
             "thermal_residual_bound": bc.thermal_residual_bound,
             "groove_topology_dropout_p": bc.groove_topology_dropout_p,
             "aff_fluor_open_bound": bc.aff_fluor_open_bound,
+            "mod_bound": bc.mod_bound,
             "use_mechanistic_erap_module": pc.mechanistic_erap,
+            "erap_max_precursor_ext": pc.erap_max_precursor_ext,
+            "flank_window": pc.flank_window,
             "bag_agg_mode": prc.bag_agg_mode,
             "register_preserving_presentation": prc.register_preserving,
             "pres_wt_delta_bound": prc.wt_delta_bound,
             "loading_half_max_kd_nm_init": prc.loading_half_max_kd_nm,
             "ms_encoder_mode": msc.encoder_mode,
+            "charge_dropout_p": msc.charge_dropout_p,
             "core_relative_recognition": rc.core_relative,
             "tcr_pep_surface_mode": rc.tcr_surface_mode,
+            "n_tcr_slots": rc.n_tcr_slots,
         }
-        return out
 
     def to_cli_args(self, *, include_defaults: bool = False) -> list[str]:
-        """Emit concise CLI flags for ``runplz_presto_v6.py`` (diffed against defaults)."""
+        """Emit concise CLI flags for ``presto train`` / ``runplz_presto_v6.py``."""
         cur = self.to_runner_kwargs()
         ref = TrainConfig.preset(self.run.size_preset).to_runner_kwargs()
         args: list[str] = []
@@ -282,14 +412,116 @@ class TrainConfig:
             flag = "--" + k.replace("_", "-")
             if isinstance(v, bool):
                 args.append(flag if v else "--no-" + k.replace("_", "-"))
-            elif v != "":
+            elif v != "" or include_defaults:
                 args.extend([flag, str(v)])
         return args
+
+    @classmethod
+    def build_arg_parser(
+        cls,
+        *,
+        prog: str = "presto train",
+        add_backend_option: bool = False,
+        add_preflight_option: bool = False,
+    ) -> argparse.ArgumentParser:
+        """Build an authoritative ``ArgumentParser`` directly from ``TrainConfig``'s schema."""
+        parser = argparse.ArgumentParser(
+            prog=prog,
+            description=(
+                "Train Presto V9 on a Hitlist v2 release. Ordinary usage requires only "
+                "--hitlist-export-dir, --size-preset, --steps, --seed, and --run-name; "
+                "all stage design overrides are exposed explicitly below."
+            ),
+            formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        )
+        if add_backend_option:
+            parser.add_argument(
+                "--backend",
+                choices=("auto", "remote", "local"),
+                default="auto",
+                help=(
+                    "Execution backend: 'remote' dispatches via runplz/Modal (.remote), "
+                    "'local' runs in-process, 'auto' uses remote if available else local."
+                ),
+            )
+        if add_preflight_option:
+            parser.add_argument(
+                "--preflight",
+                action="store_true",
+                default=False,
+                help=(
+                    "Verify the Hitlist v2 release, split protection, and requested comparison "
+                    "panels locally, print the resolved config manifest, and exit cleanly."
+                ),
+            )
+
+        defaults = cls.preset("M").to_runner_kwargs()
+        for k, default_val in defaults.items():
+            flag = "--" + k.replace("_", "-")
+            if isinstance(default_val, bool):
+                parser.add_argument(
+                    flag,
+                    dest=k,
+                    action=argparse.BooleanOptionalAction,
+                    default=argparse.SUPPRESS,
+                    help=f"(default: {default_val})",
+                )
+            elif isinstance(default_val, int):
+                parser.add_argument(
+                    flag,
+                    dest=k,
+                    type=int,
+                    default=argparse.SUPPRESS,
+                    help=f"(default: {default_val})",
+                )
+            elif isinstance(default_val, float):
+                parser.add_argument(
+                    flag,
+                    dest=k,
+                    type=float,
+                    default=argparse.SUPPRESS,
+                    help=f"(default: {default_val})",
+                )
+            else:
+                parser.add_argument(
+                    flag,
+                    dest=k,
+                    type=str,
+                    default=argparse.SUPPRESS,
+                    help=f"(default: {default_val!r})",
+                )
+        return parser
+
+    @classmethod
+    def from_cli_args(
+        cls,
+        argv: Sequence[str],
+        *,
+        prog: str = "presto train",
+    ) -> TrainConfig:
+        """Parse CLI arguments strictly into a validated ``TrainConfig`` (zero dispatch)."""
+        # Give actionable migration errors before argparse rejects retired flags generically
+        for tok in argv:
+            if tok.startswith("--"):
+                raw_name = tok[2:].split("=", 1)[0]
+                if raw_name.startswith("no-"):
+                    raw_name = raw_name[3:]
+                key = raw_name.replace("-", "_")
+                if key in RETIRED_TRAIN_FLAGS:
+                    raise ValueError(f"Retired flag --{raw_name}: {RETIRED_TRAIN_FLAGS[key]}")
+        parser = cls.build_arg_parser(prog=prog, add_backend_option=False)
+        ns = parser.parse_args(list(argv))
+        supplied = vars(ns)
+        size = str(supplied.get("size_preset") or "M")
+        base = cls.preset(size)
+        overrides = {k: v for k, v in supplied.items() if k != "size_preset"}
+        return base.with_updates(**overrides)
 
 
 __all__ = [
     "LossWeightsConfig",
     "OptimizerConfig",
+    "RETIRED_TRAIN_FLAGS",
     "RunConfig",
     "SamplingConfig",
     "TrainConfig",

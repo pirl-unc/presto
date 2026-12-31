@@ -148,33 +148,6 @@ _CORE_KEEP_COLS: frozenset[str] = frozenset(
 )
 
 
-def _prune_all_empty_columns(tbl: Any) -> Any:
-    """Drop 100%-null or 100%-empty-string non-core columns in C++ (0 data loss)."""
-    import pyarrow as pa
-    import pyarrow.compute as _pc_mod
-
-    pc: Any = _pc_mod
-    n = int(tbl.num_rows)
-    if n == 0:
-        return tbl
-    keep_names: list[str] = []
-    for col_name in tbl.schema.names:
-        if col_name in _CORE_KEEP_COLS:
-            keep_names.append(col_name)
-            continue
-        col = tbl[col_name]
-        if int(col.null_count) >= n:
-            continue
-        if pa.types.is_string(col.type) or pa.types.is_large_string(col.type):
-            max_len = pc.max(pc.utf8_length(col)).as_py()
-            if max_len is None or int(max_len) == 0:
-                continue
-        keep_names.append(col_name)
-    if len(keep_names) == len(tbl.schema.names):
-        return tbl
-    return tbl.select(keep_names)
-
-
 def _compact_arrow_table_lossless(tbl: Any) -> Any:
     """100% lossless C++ Arrow RAM compaction: drop empty cols + dict-encode low-card strings.
 
@@ -698,11 +671,23 @@ def find_cross_partition_contrast_leaks(
     split_policy: str = "hitlist_native",
     protected: Any | None = None,
     allow_test_split: bool = False,
-) -> list[dict[str, str]]:
-    """Detect any contrast in ``contrast_split`` referencing ``train_obs_ids`` (#271)."""
+    default_obs_prefix: str = "mhc_ms",
+) -> list[dict[str, Any]]:
+    """Detect any contrast in ``contrast_split`` referencing ``train_obs_ids`` (#271, #308).
+
+    Compares stable table-qualified IDs (e.g. ``mhc_ms:<raw_id>``) on both sides so v2
+    prefixed fact IDs and raw contrast arm IDs never silently miss each other.
+    """
     if contrasts_table is None or int(contrasts_table.num_rows) == 0:
         return []
-    train_id_set = {str(x) for x in train_obs_ids if str(x or "").strip()}
+    from .hitlist_v2_loader import qualify_contrast_obs_id
+
+    train_id_set = {
+        qualify_contrast_obs_id(x, default_prefix=default_obs_prefix)
+        for x in train_obs_ids
+        if str(x or "").strip()
+    }
+    train_id_set.discard("")
     if not train_id_set:
         return []
     import pyarrow as pa
@@ -711,7 +696,7 @@ def find_cross_partition_contrast_leaks(
     pc: Any = _pc_mod
     canonical_split = _normalize_split_request(contrast_split, allow_test_split=allow_test_split)
     names = set(contrasts_table.schema.names)
-    if not ({"obs_id_a", "obs_id_b"} & names):
+    if not ({"obs_id_a", "obs_id_b", "qualified_obs_id_a", "qualified_obs_id_b"} & names):
         return []
 
     n = int(contrasts_table.num_rows)
@@ -762,25 +747,52 @@ def find_cross_partition_contrast_leaks(
         if int(sub.num_rows) == 0:
             return []
 
-    leaks: list[dict[str, str]] = []
-    oa_col = (
-        sub["obs_id_a"].to_pylist()
-        if "obs_id_a" in sub.schema.names
-        else [None] * int(sub.num_rows)
+    leaks: list[dict[str, Any]] = []
+    n_sub = int(sub.num_rows)
+    sub_names = set(sub.schema.names)
+    oa_col = sub["obs_id_a"].to_pylist() if "obs_id_a" in sub_names else [None] * n_sub
+    ob_col = sub["obs_id_b"].to_pylist() if "obs_id_b" in sub_names else [None] * n_sub
+    qa_col = (
+        sub["qualified_obs_id_a"].to_pylist()
+        if "qualified_obs_id_a" in sub_names
+        else [None] * n_sub
     )
-    ob_col = (
-        sub["obs_id_b"].to_pylist()
-        if "obs_id_b" in sub.schema.names
-        else [None] * int(sub.num_rows)
+    qb_col = (
+        sub["qualified_obs_id_b"].to_pylist()
+        if "qualified_obs_id_b" in sub_names
+        else [None] * n_sub
     )
-    pep_col = (
-        sub["peptide"].to_pylist() if "peptide" in sub.schema.names else [""] * int(sub.num_rows)
-    )
-    for oa, ob, pep_s in zip(oa_col, ob_col, pep_col, strict=True):
-        oa_s = str(oa or "").strip()
-        ob_s = str(ob or "").strip()
-        if (oa_s and oa_s in train_id_set) or (ob_s and ob_s in train_id_set):
-            leaks.append({"peptide": str(pep_s or ""), "obs_id_a": oa_s, "obs_id_b": ob_s})
+    sa_col = sub["source_table_a"].to_pylist() if "source_table_a" in sub_names else [None] * n_sub
+    sb_col = sub["source_table_b"].to_pylist() if "source_table_b" in sub_names else [None] * n_sub
+    pep_col = sub["peptide"].to_pylist() if "peptide" in sub_names else [""] * n_sub
+    for oa, ob, qa, qb, sa, sb, pep_s in zip(
+        oa_col, ob_col, qa_col, qb_col, sa_col, sb_col, pep_col, strict=True
+    ):
+        oa_raw = str(oa).strip() if oa is not None else ""
+        ob_raw = str(ob).strip() if ob is not None else ""
+        qa_s = (
+            str(qa).strip()
+            if qa is not None and str(qa).strip()
+            else qualify_contrast_obs_id(oa, sa, default_prefix=default_obs_prefix)
+        )
+        qb_s = (
+            str(qb).strip()
+            if qb is not None and str(qb).strip()
+            else qualify_contrast_obs_id(ob, sb, default_prefix=default_obs_prefix)
+        )
+        hit_a = bool(qa_s and qa_s in train_id_set)
+        hit_b = bool(qb_s and qb_s in train_id_set)
+        if hit_a or hit_b:
+            leaks.append(
+                {
+                    "peptide": str(pep_s or ""),
+                    "obs_id_a": oa_raw,
+                    "obs_id_b": ob_raw,
+                    "qualified_obs_id_a": qa_s,
+                    "qualified_obs_id_b": qb_s,
+                    "overlapping_arms": [a for a, h in (("a", hit_a), ("b", hit_b)) if h],
+                }
+            )
     return leaks
 
 
@@ -944,26 +956,57 @@ def extract_dia_vs_dda_pairs_from_contrasts(
     if int(sub.num_rows) == 0:
         return []
     if forbidden_obs_ids is not None:
-        forbid = {str(x) for x in forbidden_obs_ids if str(x or "").strip()}
+        from .hitlist_v2_loader import qualify_contrast_obs_id
+
+        forbid = {
+            qualify_contrast_obs_id(x, default_prefix="mhc_ms")
+            for x in forbidden_obs_ids
+            if str(x or "").strip()
+        }
+        forbid.discard("")
         if forbid:
             leaks = []
-            oa_l = (
-                sub["obs_id_a"].to_pylist()
-                if "obs_id_a" in sub.schema.names
-                else [None] * int(sub.num_rows)
+            n_sub = int(sub.num_rows)
+            sub_names = set(sub.schema.names)
+            oa_l = sub["obs_id_a"].to_pylist() if "obs_id_a" in sub_names else [None] * n_sub
+            ob_l = sub["obs_id_b"].to_pylist() if "obs_id_b" in sub_names else [None] * n_sub
+            qa_l = (
+                sub["qualified_obs_id_a"].to_pylist()
+                if "qualified_obs_id_a" in sub_names
+                else [None] * n_sub
             )
-            ob_l = (
-                sub["obs_id_b"].to_pylist()
-                if "obs_id_b" in sub.schema.names
-                else [None] * int(sub.num_rows)
+            qb_l = (
+                sub["qualified_obs_id_b"].to_pylist()
+                if "qualified_obs_id_b" in sub_names
+                else [None] * n_sub
             )
-            for oa, ob in zip(oa_l, ob_l, strict=True):
-                if (oa is not None and str(oa) in forbid) or (ob is not None and str(ob) in forbid):
-                    leaks.append((str(oa or ""), str(ob or "")))
+            sa_l = (
+                sub["source_table_a"].to_pylist()
+                if "source_table_a" in sub_names
+                else [None] * n_sub
+            )
+            sb_l = (
+                sub["source_table_b"].to_pylist()
+                if "source_table_b" in sub_names
+                else [None] * n_sub
+            )
+            for oa, ob, qa, qb, sa, sb in zip(oa_l, ob_l, qa_l, qb_l, sa_l, sb_l, strict=True):
+                qa_s = (
+                    str(qa).strip()
+                    if qa is not None and str(qa).strip()
+                    else qualify_contrast_obs_id(oa, sa, default_prefix="mhc_ms")
+                )
+                qb_s = (
+                    str(qb).strip()
+                    if qb is not None and str(qb).strip()
+                    else qualify_contrast_obs_id(ob, sb, default_prefix="mhc_ms")
+                )
+                if (qa_s and qa_s in forbid) or (qb_s and qb_s in forbid):
+                    leaks.append((qa_s, qb_s))
             if leaks:
                 raise ValueError(
                     f"DIA-vs-DDA contrast split {canonical_split!r} references forbidden "
-                    f"cross-partition observation IDs: {leaks[:5]} (#271)."
+                    f"cross-partition observation IDs: {leaks[:5]} (#271, #308)."
                 )
     peps = pc.utf8_upper(
         pc.utf8_trim_whitespace(pc.fill_null(sub["peptide"].cast(pa.string()), ""))
@@ -1971,9 +2014,15 @@ def load_hitlist_unified_export(
     directly to :func:`presto.data.hitlist_v2_loader.load_hitlist_v2_release`.
     Legacy pre-v2 4-table ``observations.parquet`` exports are retired.
     """
-    _ = (enrich_mhc_fn, split_policy, verify_manifest_checksums)
+    _ = enrich_mhc_fn
     d = Path(export_dir)
     canonical_split = _normalize_split_request(split, allow_test_split=allow_test_split)
+    eff_split_policy = str(split_policy or "hitlist_native").strip().lower()
+    if eff_split_policy not in ("hitlist_native", "presto_canonical_embargo"):
+        raise ValueError(
+            f"Unsupported split_policy={split_policy!r}; expected 'hitlist_native' or "
+            "'presto_canonical_embargo'"
+        )
 
     from .hitlist_v2_loader import (
         HitlistV2LoadPolicy,
@@ -2002,6 +2051,8 @@ def load_hitlist_unified_export(
         compute_rank_gauss_scores=bool(compute_rank_gauss_scores),
         il_holdout_modalities=tuple(str(m) for m in il_holdout_modalities),
         il_holdout_val_mod=int(il_holdout_val_mod),
+        split_policy=eff_split_policy,
+        verify_manifest_checksums=bool(verify_manifest_checksums),
     )
     return load_hitlist_v2_release(
         d,

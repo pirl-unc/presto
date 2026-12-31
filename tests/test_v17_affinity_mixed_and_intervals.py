@@ -502,7 +502,11 @@ def test_v2_loader_hygiene_guards_284_to_288(tmp_path: Path) -> None:
     # #285: duplicate sample_id fails closed
     dup_dir = _make_v17_synthetic_release(tmp_path / "v17_dup")
     samp = pq.read_table(dup_dir / "samples.parquet")
-    pq.write_table(pa.concat_tables([samp, samp.slice(0, 1)]), dup_dir / "samples.parquet")
+    samp_dup = pa.concat_tables([samp, samp.slice(0, 1)])
+    pq.write_table(samp_dup, dup_dir / "samples.parquet")
+    dup_mf = json.loads((dup_dir / "manifest.json").read_text(encoding="utf-8"))
+    dup_mf["files"]["samples.parquet"]["rows"] = int(samp_dup.num_rows)
+    (dup_dir / "manifest.json").write_text(json.dumps(dup_mf), encoding="utf-8")
     with pytest.raises(ValueError, match="duplicate sample_id"):
         load_hitlist_v2_release(
             dup_dir,
@@ -513,6 +517,9 @@ def test_v2_loader_hygiene_guards_284_to_288(tmp_path: Path) -> None:
     nosplit_dir = _make_v17_synthetic_release(tmp_path / "v17_nosplit")
     samp_ns = pq.read_table(nosplit_dir / "samples.parquet").drop_columns(["split"])
     pq.write_table(samp_ns, nosplit_dir / "samples.parquet")
+    ns_mf = json.loads((nosplit_dir / "manifest.json").read_text(encoding="utf-8"))
+    ns_mf["files"]["samples.parquet"]["rows"] = int(samp_ns.num_rows)
+    (nosplit_dir / "manifest.json").write_text(json.dumps(ns_mf), encoding="utf-8")
     with pytest.raises(ValueError, match="missing required 'split'"):
         load_hitlist_v2_release(
             nosplit_dir,

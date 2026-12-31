@@ -28,12 +28,14 @@ Enforces all five ``pirl-unc/presto#242`` supervision & data-hygiene invariants:
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import hashlib
 import importlib
+import inspect
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -134,6 +136,207 @@ _QUANT_AFFINITY_ENDPOINTS: frozenset[str] = frozenset(
 _STABILITY_ENDPOINTS: frozenset[str] = frozenset(
     {"t_half", "half_life", "tm", "td50", "k_off", "koff", "k_on", "kon", "association_constant_ka"}
 )
+# Task-specific MS eligibility & role guards (#299)
+_DIFFERENTIAL_MS_UNITS: frozenset[str] = frozenset(
+    {
+        "log2_fold_change",
+        "ratio_or_fold_change",
+        "fold_change",
+        "log2fc",
+        "ratio",
+        "log_fold_change",
+    }
+)
+_SYNTHETIC_CALIBRATION_SCOPES: frozenset[str] = frozenset(
+    {"synthetic_library", "synthetic_assay", "calibration_standard", "technical_standard"}
+)
+_CALIBRATION_OR_CONTROL_POOLS: frozenset[str] = frozenset(
+    {
+        "iso18_direct_spike_calibration",
+        "iso18_hipmhc_calibration",
+        "technical_standard_irt",
+        "calibration_standard",
+        "background_control",
+        "capture_control",
+        "isotype_control",
+        "mapp_capture_control",
+    }
+)
+_NEGATIVE_PRESENCE_POOLS: frozenset[str] = frozenset({"mhc_elution_negative"})
+_DIFFERENTIAL_SUMMARY_POOLS: frozenset[str] = frozenset(
+    {
+        "hla_class_i_elution_differential_contrast",
+        "hla_class_ii_elution_differential_contrast",
+    }
+)
+_EXCLUDED_MS_FLAG_COLS: tuple[str, ...] = (
+    "is_decoy",
+    "is_reverse_decoy",
+    "is_contaminant",
+    "is_excluded",
+)
+
+
+def compute_ms_task_eligibility(
+    table: Any,
+    *,
+    table_role: Literal["mhc_ms", "bulk_ms"],
+) -> dict[str, Any]:
+    """Compute vectorized task-specific MS role & eligibility masks before dedup/routing (#299).
+
+    Applies four orthogonal, release-version-safe guards:
+      1. Source ``eligibility_status`` (Hitlist schema >= 12) plus any explicit decoy/contaminant/
+         excluded boolean flags. Surfaces ``unverifiable_rows`` explicitly for older releases.
+      2. Synthetic/calibration scope separation (``ms_scope`` / ``ms_prep_protocol`` / calibration
+         ``measured_pool``) so calibration spikes never enter ``mhc_ms`` elution streams.
+      3. Differential summary / fold-change unit separation (``log2_fold_change``,
+         ``ratio_or_fold_change``, differential ``measured_pool``) BEFORE presence deduplication.
+      4. Negative/control capture pool separation (``mapp_capture_control``,
+         ``mhc_elution_negative``, ``background_control``, etc.).
+    """
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    n = int(table.num_rows)
+    names = set(table.schema.names)
+    all_true = pa.array([True] * n, type=pa.bool_())
+    all_false = pa.array([False] * n, type=pa.bool_())
+
+    def _lower_col(col: str) -> Any:
+        return pc.utf8_lower(
+            pc.utf8_trim_whitespace(pc.fill_null(table[col].cast(pa.string()), ""))
+        )
+
+    # 1. Source eligibility_status (schema >= 12) & explicit exclusion flags
+    elig_present = "eligibility_status" in names
+    status_counts: dict[str, int] = {}
+    if elig_present and n > 0:
+        elig_l = _lower_col("eligibility_status")
+        elig_admitted = pc.or_(pc.equal(elig_l, "admitted"), pc.equal(elig_l, ""))
+        elig_lloq_ok = pc.is_in(
+            elig_l,
+            value_set=pa.array(["admitted", "", "unobserved_in_run", "retained_non_observed"]),
+        )
+        unverifiable_rows = int(pc.sum(pc.equal(elig_l, "")).as_py() or 0)
+        non_admitted_excluded = int(pc.sum(pc.invert(elig_admitted)).as_py() or 0)
+        for item in pc.value_counts(elig_l).to_pylist():
+            tok = str(item.get("values") or "") or "<blank>"
+            status_counts[tok] = int(item.get("counts") or 0)
+    else:
+        elig_admitted = all_true
+        elig_lloq_ok = all_true
+        unverifiable_rows = n
+        non_admitted_excluded = 0
+
+    explicit_flag_bad = all_false
+    for flag_col in _EXCLUDED_MS_FLAG_COLS:
+        if flag_col in names:
+            f_m = pc.fill_null(table[flag_col].cast(pa.bool_()), False)
+            explicit_flag_bad = pc.or_(explicit_flag_bad, f_m)
+    explicit_flag_excluded = int(pc.sum(explicit_flag_bad).as_py() or 0)
+    elig_admitted = pc.and_(elig_admitted, pc.invert(explicit_flag_bad))
+    elig_lloq_ok = pc.and_(elig_lloq_ok, pc.invert(explicit_flag_bad))
+
+    # 2. Synthetic / calibration scope guard (blocks synthetic calibration from mhc_ms elution)
+    is_synth_cal = all_false
+    if table_role == "mhc_ms":
+        if "ms_scope" in names:
+            sc_l = _lower_col("ms_scope")
+            is_synth_cal = pc.or_(
+                is_synth_cal,
+                pc.is_in(sc_l, value_set=pa.array(sorted(_SYNTHETIC_CALIBRATION_SCOPES))),
+            )
+        if "ms_prep_protocol" in names:
+            pr_l = _lower_col("ms_prep_protocol")
+            is_synth_cal = pc.or_(
+                is_synth_cal,
+                pc.is_in(pr_l, value_set=pa.array(["synthetic_library", "synthetic_assay"])),
+            )
+    if "measured_pool" in names:
+        mp_l = _lower_col("measured_pool")
+        is_cal_pool = pc.or_(
+            pc.is_in(
+                mp_l,
+                value_set=pa.array(
+                    [
+                        "iso18_direct_spike_calibration",
+                        "iso18_hipmhc_calibration",
+                        "technical_standard_irt",
+                        "calibration_standard",
+                    ]
+                ),
+            ),
+            pc.match_substring_regex(mp_l, "(?:^|_)(?:calibration|technical_standard)(?:$|_)"),
+        )
+        is_synth_cal = pc.or_(is_synth_cal, is_cal_pool)
+    else:
+        mp_l = None
+    synth_cal_excluded = int(pc.sum(is_synth_cal).as_py() or 0)
+
+    # 3. Differential summary / fold-change guard (must precede presence & deduplication!)
+    is_diff = all_false
+    if "intensity_unit" in names:
+        iu_l = _lower_col("intensity_unit")
+        is_diff = pc.or_(
+            is_diff, pc.is_in(iu_l, value_set=pa.array(sorted(_DIFFERENTIAL_MS_UNITS)))
+        )
+    if "quantity_kind" in names:
+        qk_l = _lower_col("quantity_kind")
+        is_diff = pc.or_(
+            is_diff, pc.is_in(qk_l, value_set=pa.array(sorted(_DIFFERENTIAL_MS_UNITS)))
+        )
+    if mp_l is not None:
+        is_diff = pc.or_(
+            is_diff,
+            pc.or_(
+                pc.is_in(mp_l, value_set=pa.array(sorted(_DIFFERENTIAL_SUMMARY_POOLS))),
+                pc.match_substring_regex(mp_l, "_differential_contrast$"),
+            ),
+        )
+    diff_excluded = int(pc.sum(is_diff).as_py() or 0)
+
+    # 4. Negative & capture/background control pool guard
+    is_ctrl_neg = all_false
+    if mp_l is not None:
+        ctrl_set = _CALIBRATION_OR_CONTROL_POOLS | _NEGATIVE_PRESENCE_POOLS
+        is_ctrl_neg = pc.is_in(mp_l, value_set=pa.array(sorted(ctrl_set)))
+    ctrl_neg_excluded = int(pc.sum(is_ctrl_neg).as_py() or 0)
+
+    role_block = pc.or_(is_diff, is_ctrl_neg)
+    if table_role == "mhc_ms":
+        role_block = pc.or_(role_block, is_synth_cal)
+    presence_role_ok = pc.fill_null(pc.and_(elig_admitted, pc.invert(role_block)), False)
+    abundance_role_ok = presence_role_ok
+    lloq_role_ok = pc.fill_null(pc.and_(elig_lloq_ok, pc.invert(role_block)), False)
+    rt_im_role_ok = pc.fill_null(
+        pc.and_(elig_admitted, pc.invert(pc.or_(is_ctrl_neg, is_synth_cal))), False
+    )
+
+    return {
+        "elig_admitted": elig_admitted,
+        "elig_lloq_ok": elig_lloq_ok,
+        "is_synthetic_calibration": is_synth_cal,
+        "is_differential_summary": is_diff,
+        "is_control_or_negative": is_ctrl_neg,
+        "presence_role_ok": presence_role_ok,
+        "abundance_role_ok": abundance_role_ok,
+        "lloq_role_ok": lloq_role_ok,
+        "rt_im_role_ok": rt_im_role_ok,
+        "audit": {
+            "eligibility_column_present": elig_present,
+            "total_rows": n,
+            "unverifiable_rows": unverifiable_rows,
+            "non_admitted_excluded": non_admitted_excluded,
+            "synthetic_calibration_excluded": synth_cal_excluded,
+            "differential_summary_excluded": diff_excluded,
+            "control_or_negative_excluded": ctrl_neg_excluded,
+            "explicit_flag_excluded": explicit_flag_excluded,
+            "status_counts": status_counts,
+        },
+    }
+
+
 _PROCESSING_KEEP_ENDPOINTS: frozenset[str] = frozenset(
     {
         "proteasome_cleavage",
@@ -259,10 +462,166 @@ class HitlistV2LoadPolicy:
     compute_rank_gauss_scores: bool = False
     il_holdout_modalities: tuple[str, ...] = ()
     il_holdout_val_mod: int = 10
+    split_policy: str = "hitlist_native"
     exclude_cdr3fix_failed: bool = True
     exclude_synthetic_phage_tcr: bool = True
     infer_panel_censoring: bool = True
     verify_integrity: bool = True
+    verify_manifest_checksums: bool = True
+
+
+_SOURCE_TABLE_TO_OBS_PREFIX: dict[str, str] = {
+    "mhc_ms_peptides": "mhc_ms",
+    "mhc_ms": "mhc_ms",
+    "bulk_ms_peptides": "bulk_ms",
+    "bulk_ms": "bulk_ms",
+    "pmhc_assays": "pmhc",
+    "pmhc": "pmhc",
+    "processing_assays": "proc",
+    "proc": "proc",
+    "receptor_assays": "rcpt",
+    "rcpt": "rcpt",
+}
+
+
+def qualify_contrast_obs_id(
+    raw_id: Any,
+    source_table: Any | None = None,
+    *,
+    default_prefix: str = "mhc_ms",
+) -> str:
+    """Return stable table-qualified observation ID (e.g. ``mhc_ms:12345``) (#308)."""
+    if raw_id is None:
+        return ""
+    s = str(raw_id).strip()
+    if not s:
+        return ""
+    if ":" in s:
+        head = s.split(":", 1)[0].strip().lower()
+        if head in _SOURCE_TABLE_TO_OBS_PREFIX.values():
+            return s
+    st = str(source_table or "").strip().lower()
+    prefix = _SOURCE_TABLE_TO_OBS_PREFIX.get(st, default_prefix)
+    return f"{prefix}:{s}"
+
+
+def _attach_qualified_contrast_obs_ids(contrasts: Any) -> Any:
+    """Attach stable ``qualified_obs_id_a/b`` while preserving raw arm IDs (#308)."""
+    if contrasts is None or int(contrasts.num_rows) == 0:
+        return contrasts
+    import pyarrow as pa
+
+    names = set(contrasts.schema.names)
+    out = contrasts
+    n = int(out.num_rows)
+    for arm in ("a", "b"):
+        raw_col = f"obs_id_{arm}"
+        qual_col = f"qualified_obs_id_{arm}"
+        src_col = f"source_table_{arm}"
+        if raw_col not in names or qual_col in names:
+            continue
+        raw_vals = out[raw_col].to_pylist()
+        src_vals = out[src_col].to_pylist() if src_col in names else [None] * n
+        q_vals = [
+            qualify_contrast_obs_id(r, s, default_prefix="mhc_ms")
+            for r, s in zip(raw_vals, src_vals, strict=True)
+        ]
+        out = out.append_column(qual_col, pa.array(q_vals, type=pa.string()))
+    return out
+
+
+def verify_hitlist_v2_release_integrity(
+    release_dir: str | Path,
+    *,
+    verify_checksums: bool = True,
+) -> dict[str, Any]:
+    """Verify declared Hitlist v2 files, Parquet row counts, sizes, and SHA-256 digests (#304).
+
+    Distinguishes undeclared optional tables from declared files that are missing, unreadable,
+    malformed, or silently substituted. Works identically whether ``hitlist`` is installed or
+    the pure-PyArrow fallback reader is active.
+    """
+    import pyarrow.parquet as pq
+
+    d = Path(release_dir)
+    m_path = d / "manifest.json"
+    if not m_path.is_file():
+        return {
+            "manifest_present": False,
+            "manifest_sha256": None,
+            "checksums_verified": False,
+            "verified_files": [],
+            "unhashed_declared_files": [],
+        }
+    raw_bytes = m_path.read_bytes()
+    manifest_sha = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        manifest = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Invalid manifest.json in {m_path}: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Invalid manifest.json in {m_path}: root must be a JSON object")
+    fmt = manifest.get("format")
+    if fmt is not None and str(fmt).strip() and str(fmt).strip() != "hitlist-release-v2":
+        raise ValueError(
+            f"Unsupported Hitlist release manifest format {fmt!r} in {m_path} "
+            "(expected 'hitlist-release-v2')"
+        )
+
+    files_obj = manifest.get("files")
+    if files_obj is not None and not isinstance(files_obj, Mapping):
+        raise ValueError(f"Invalid manifest 'files' entry in {m_path}: expected mapping")
+
+    verified_files: list[str] = []
+    unhashed_files: list[str] = []
+    for fname, meta in (files_obj or {}).items():
+        fp = d / str(fname)
+        if not fp.is_file():
+            raise FileNotFoundError(f"Declared Hitlist v2 release file missing ({fname}): {fp}")
+        meta_d = meta if isinstance(meta, Mapping) else {}
+        exp_size = meta_d.get("size_bytes")
+        if exp_size is not None:
+            actual_size = fp.stat().st_size
+            if int(actual_size) != int(exp_size):
+                raise ValueError(
+                    f"Hitlist v2 file size_bytes mismatch for {fp}: "
+                    f"expected {int(exp_size)}, got {int(actual_size)}"
+                )
+        if str(fname).endswith(".parquet"):
+            try:
+                pf = pq.ParquetFile(fp)
+                actual_rows = int(pf.metadata.num_rows)
+            except Exception as exc:
+                raise ValueError(
+                    f"Unreadable or malformed declared Hitlist v2 Parquet file {fp}: {exc}"
+                ) from exc
+            exp_rows = meta_d.get("n_rows") if "n_rows" in meta_d else meta_d.get("rows")
+            if exp_rows is not None and actual_rows != int(exp_rows):
+                raise ValueError(
+                    f"Hitlist v2 row count mismatch for {fp}: "
+                    f"expected {int(exp_rows)}, got {actual_rows}"
+                )
+        exp_sha = meta_d.get("sha256")
+        if exp_sha:
+            if verify_checksums:
+                with fp.open("rb") as fh:
+                    actual_sha = hashlib.file_digest(fh, "sha256").hexdigest()
+                if actual_sha.lower() != str(exp_sha).strip().lower():
+                    raise ValueError(
+                        f"Hitlist v2 SHA-256 checksum mismatch for {fp}: "
+                        f"expected {exp_sha}, got {actual_sha}"
+                    )
+        else:
+            unhashed_files.append(str(fname))
+        verified_files.append(str(fname))
+
+    return {
+        "manifest_present": True,
+        "manifest_sha256": manifest_sha,
+        "checksums_verified": bool(verify_checksums and not unhashed_files),
+        "verified_files": sorted(verified_files),
+        "unhashed_declared_files": sorted(unhashed_files),
+    }
 
 
 def is_hitlist_v2_release_dir(path: str | Path) -> bool:
@@ -385,37 +744,42 @@ class _PureArrowV2Release:
         return tbl.filter(m).combine_chunks()
 
 
-def _open_v2_release(release_dir: Path) -> Any:
+def _open_v2_release(release_dir: Path, *, verify_checksums: bool = True) -> Any:
+    verify_hitlist_v2_release_integrity(release_dir, verify_checksums=verify_checksums)
     m_path = release_dir / "manifest.json"
-    if m_path.is_file():
-        try:
-            manifest_d = json.loads(m_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise ValueError(f"Invalid manifest.json in {release_dir}: {exc}") from exc
-        fmt = manifest_d.get("format") if isinstance(manifest_d, dict) else None
-        if fmt is not None and str(fmt).strip() and str(fmt).strip() != "hitlist-release-v2":
-            raise ValueError(
-                f"Unsupported Hitlist release manifest format {fmt!r} in {m_path} "
-                "(expected 'hitlist-release-v2')"
-            )
     try:
         hl_mod = importlib.import_module("hitlist")
         open_fn = getattr(hl_mod, "open_release", None)
     except (ImportError, ModuleNotFoundError):
         open_fn = None
     if callable(open_fn) and m_path.is_file():
+        # Declared files, sizes, row counts, and SHA-256 digests were already verified once
+        # above by verify_hitlist_v2_release_integrity; avoid re-hashing multi-GB tables twice.
+        open_kwargs: dict[str, Any] = {}
         try:
-            return open_fn(release_dir)
+            sig = inspect.signature(open_fn)
+            if "verify_hashes" in sig.parameters:
+                open_kwargs["verify_hashes"] = False
+        except (TypeError, ValueError):
+            pass
+        try:
+            return open_fn(release_dir, **open_kwargs)
         except (ImportError, ModuleNotFoundError):
             pass
         except ValueError as exc:
-            # Never swallow explicit format rejections from hitlist.open_release (#287);
-            # only allow _PureArrowV2Release for minimal synthetic fixtures missing optional fields.
+            # Never swallow explicit format/checksum/integrity rejections from hitlist.open_release
+            # (#287, #304); only fall back to _PureArrowV2Release for minimal synthetic fixtures
+            # lacking optional format metadata.
             msg = str(exc).lower()
             if (
                 ("format" in msg and "got none" not in msg)
                 or "schema" in msg
                 or "unsupported" in msg
+                or "sha" in msg
+                or "hash" in msg
+                or "checksum" in msg
+                or "mismatch" in msg
+                or "missing" in msg
             ):
                 raise
             if m_path.is_file():
@@ -428,6 +792,16 @@ def _open_v2_release(release_dir: Path) -> Any:
     return _PureArrowV2Release(release_dir)
 
 
+def _manifest_declares_or_exists(rel: Any, filename: str) -> bool:
+    files = (getattr(rel, "manifest", None) or {}).get("files") or {}
+    if isinstance(files, Mapping) and filename in files:
+        return True
+    root = getattr(rel, "root", None)
+    if root is not None and (Path(root) / filename).is_file():
+        return True
+    return False
+
+
 def _read_v2_contrasts(rel: Any, *, sample_ids: Any | None = None) -> Any:
     """Read ``contrasts.parquet`` / ``paired_comparisons.parquet`` across hitlist versions."""
     import pyarrow as pa
@@ -435,6 +809,11 @@ def _read_v2_contrasts(rel: Any, *, sample_ids: Any | None = None) -> Any:
 
     pc: Any = _pc_mod
     tbl: Any | None = None
+    declared_or_present = [
+        fn
+        for fn in ("contrasts.parquet", "paired_comparisons.parquet")
+        if _manifest_declares_or_exists(rel, fn)
+    ]
 
     # hitlist 2.216.0's ``paired_comparisons()`` looks for ``paired_comparisons.parquet``
     # while v15 releases declare ``contrasts.parquet``; try explicit read_table first so
@@ -442,6 +821,7 @@ def _read_v2_contrasts(rel: Any, *, sample_ids: Any | None = None) -> Any:
     read_tbl = getattr(rel, "read_table", None)
     if callable(read_tbl):
         for fname in ("contrasts.parquet", "paired_comparisons.parquet"):
+            is_expected = fname in declared_or_present
             try:
                 cand = read_tbl(fname)
                 if cand is not None and int(cand.num_rows) > 0:
@@ -457,23 +837,33 @@ def _read_v2_contrasts(rel: Any, *, sample_ids: Any | None = None) -> Any:
                     and fname in files
                     and "paired_comparisons.parquet" not in files
                 ):
-                    import hashlib
                     import pyarrow.parquet as pq
 
                     with (Path(rel.root) / fname).open("rb") as fh:
-                        if hashlib.file_digest(fh, "sha256").hexdigest() != files[fname]["sha256"]:
+                        exp_sha = (
+                            files[fname].get("sha256") if isinstance(files[fname], dict) else None
+                        )
+                        if exp_sha and hashlib.file_digest(fh, "sha256").hexdigest() != exp_sha:
                             raise ValueError(
                                 "Legacy contrast file differs from release manifest"
                             ) from exc
                         fh.seek(0)
                         tbl = pq.read_table(fh)
                     break  # Apply the same two-arm split filter below.
+                if is_expected:
+                    raise
                 continue
             except (FileNotFoundError, ValueError):
+                if is_expected:
+                    raise
                 continue
 
     if tbl is None:
-        for attr in ("contrasts", "paired_comparisons"):
+        for attr, fname in (
+            ("contrasts", "contrasts.parquet"),
+            ("paired_comparisons", "paired_comparisons.parquet"),
+        ):
+            is_expected = fname in declared_or_present
             fn = getattr(rel, attr, None)
             if callable(fn):
                 try:
@@ -482,6 +872,8 @@ def _read_v2_contrasts(rel: Any, *, sample_ids: Any | None = None) -> Any:
                         tbl = cand
                         break
                 except (FileNotFoundError, KeyError, ValueError):
+                    if is_expected:
+                        raise
                     continue
 
     if tbl is None or int(tbl.num_rows) == 0:
@@ -507,16 +899,35 @@ def _read_v2_contrasts(rel: Any, *, sample_ids: Any | None = None) -> Any:
 
 
 def _read_v2_fact(rel: Any, method_name: str, *, sample_ids: Any | None = None) -> Any:
-    """Read an optional Hitlist v2 fact table, returning an empty table when undeclared."""
+    """Read an optional Hitlist v2 fact table, failing loudly if declared/present yet unreadable."""
     import pyarrow as pa
 
+    fname = f"{method_name}.parquet"
+    is_expected = _manifest_declares_or_exists(rel, fname)
     fn = getattr(rel, method_name, None)
     if not callable(fn):
+        if is_expected:
+            raise ValueError(
+                f"Declared Hitlist v2 fact table {fname} has no reader method {method_name!r}"
+            )
         return pa.table({})
     try:
         return fn(sample_ids=sample_ids)
     except (FileNotFoundError, KeyError, ValueError):
+        if is_expected:
+            raise
         return pa.table({})
+
+
+def _read_v2_optional_peptide_mappings(rel: Any) -> Any | None:
+    """Read ``peptide_mappings.parquet`` when declared/present, else return None."""
+    manifest = getattr(rel, "manifest", None) or {}
+    files = manifest.get("files") if isinstance(manifest, dict) else None
+    if isinstance(files, dict) and "peptide_mappings.parquet" not in files:
+        root = getattr(rel, "root", None)
+        if root is None or not (Path(root) / "peptide_mappings.parquet").is_file():
+            return None
+    return rel.peptide_mappings
 
 
 def _load_v2_mhc_catalog(
@@ -1021,20 +1432,29 @@ class HitlistV2SharedContext:
     mhc_tuple: tuple[MHCInput, ...]
     id_to_slot: dict[int, int]
     pmap_idx: _PrimaryMappingIndex
+    integrity_receipt: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def open(cls, release_dir: str | Path) -> HitlistV2SharedContext:
+    def open(
+        cls,
+        release_dir: str | Path,
+        *,
+        verify_checksums: bool = True,
+    ) -> HitlistV2SharedContext:
         d = Path(release_dir)
         if not is_hitlist_v2_release_dir(d):
             raise FileNotFoundError(
                 f"Not a valid Hitlist v2 open_release directory (missing {_V2_REQUIRED_FILES}): {d}"
             )
-        rel = _open_v2_release(d)
+        integrity_receipt = verify_hitlist_v2_release_integrity(
+            d, verify_checksums=verify_checksums
+        )
+        rel = _open_v2_release(d, verify_checksums=False)
         manifest = dict(getattr(rel, "manifest", {}) or {})
         mhc_by_id, mhc_tuple, id_to_slot = _load_v2_mhc_catalog(rel.mhc)
         samples_table = rel.samples
         pmap_idx = _PrimaryMappingIndex(
-            rel.peptide_mappings,
+            _read_v2_optional_peptide_mappings(rel),
             proteins_loc_table=_load_protein_localization_columns(d),
         )
         return cls(
@@ -1046,6 +1466,7 @@ class HitlistV2SharedContext:
             mhc_tuple=mhc_tuple,
             id_to_slot=id_to_slot,
             pmap_idx=pmap_idx,
+            integrity_receipt=integrity_receipt,
         )
 
     def close(self) -> None:
@@ -1282,21 +1703,36 @@ def load_hitlist_v2_release(
     is_val_req = bool(canon_splits == {"validation"})
     is_test_accessed = bool("test" in canon_splits or (pol.allow_test_split and not canon_splits))
 
+    # Verify declared files, row counts, and SHA-256 checksums BEFORE accepting cache hits (#304)
     if shared_ctx is not None:
+        ctx_ir = dict(getattr(shared_ctx, "integrity_receipt", None) or {})
+        if pol.verify_manifest_checksums and not bool(ctx_ir.get("checksums_verified", False)):
+            integrity_receipt = verify_hitlist_v2_release_integrity(d, verify_checksums=True)
+            shared_ctx.integrity_receipt = integrity_receipt
+        elif not ctx_ir:
+            integrity_receipt = verify_hitlist_v2_release_integrity(
+                d, verify_checksums=bool(pol.verify_manifest_checksums)
+            )
+            shared_ctx.integrity_receipt = integrity_receipt
+        else:
+            integrity_receipt = ctx_ir
         rel = shared_ctx.rel
-        manifest = dict(shared_ctx.manifest)
+        manifest = shared_ctx.manifest
         mhc_by_id = shared_ctx.mhc_by_id
         mhc_tuple = shared_ctx.mhc_tuple
         id_to_slot = shared_ctx.id_to_slot
         samples_raw = shared_ctx.samples_table
         pmap_idx = shared_ctx.pmap_idx
     else:
-        rel = _open_v2_release(d)
+        integrity_receipt = verify_hitlist_v2_release_integrity(
+            d, verify_checksums=bool(pol.verify_manifest_checksums)
+        )
+        rel = _open_v2_release(d, verify_checksums=False)
         manifest = dict(getattr(rel, "manifest", {}) or {})
         mhc_by_id, mhc_tuple, id_to_slot = _load_v2_mhc_catalog(rel.mhc)
         samples_raw = rel.samples
         pmap_idx = _PrimaryMappingIndex(
-            rel.peptide_mappings,
+            _read_v2_optional_peptide_mappings(rel),
             proteins_loc_table=_load_protein_localization_columns(d),
         )
 
@@ -1306,9 +1742,14 @@ def load_hitlist_v2_release(
         from .hitlist_v2_cache import compute_hitlist_v2_cache_key, try_load_cached_v2_tables
 
         cache_key = compute_hitlist_v2_cache_key(d, pol, protected=protected)
-        cached = try_load_cached_v2_tables(eff_cache_dir, cache_key)
+        cached = try_load_cached_v2_tables(
+            eff_cache_dir,
+            cache_key,
+            require_integrity_verified=bool(pol.verify_integrity),
+        )
         if cached is not None:
             c_tables, c_contrasts, c_receipt = cached
+            c_receipt["manifest_verification"] = integrity_receipt
             pp_map_c = dict(stream_postprocess or {})
             pools_c: dict[str, ArrowObservationPool] = {}
             total_c = 0
@@ -1400,6 +1841,9 @@ def load_hitlist_v2_release(
         "unsupported_unit": 0,
         "operator_conflict": 0,
         "eligibility_status_filtered": 0,
+        "synthetic_calibration_excluded_from_elution": 0,
+        "differential_summary_excluded_from_presence": 0,
+        "control_or_negative_ms_excluded": 0,
         "unsupported_qualifier": 0,
         "missing_quantity_reference": 0,
         "relative_ratio_in_intensity": 0,
@@ -1417,6 +1861,7 @@ def load_hitlist_v2_release(
         "reported_lloq_censored_kept": 0,
         "predicted_restriction_dropped": 0,
         "contaminants_dropped": 0,
+        "ms_eligibility_audit": {},
         "flanks_joined_rows": {},
         "stream_row_counts": {},
         "quarantined_rows": {},
@@ -1496,30 +1941,26 @@ def load_hitlist_v2_release(
 
         if int(mhc_ms.num_rows) > 0:
             ms_names = set(mhc_ms.schema.names)
-            # Hitlist schema >= 12 emits eligibility_status on mhc_ms_peptides: admit strictly
-            # "admitted" (or blank/missing on older schemas) for presence/RT/IM/detected intensity,
-            # while allowing unobserved_in_run / retained_non_observed solely on reported_lloq rows.
-            if "eligibility_status" in ms_names:
-                elig_l = pc.utf8_lower(
-                    pc.utf8_trim_whitespace(
-                        pc.fill_null(mhc_ms["eligibility_status"].cast(pa.string()), "")
-                    )
-                )
-                elig_admitted = pc.or_(pc.equal(elig_l, "admitted"), pc.equal(elig_l, ""))
-                elig_lloq_ok = pc.is_in(
-                    elig_l,
-                    value_set=pa.array(
-                        ["admitted", "", "unobserved_in_run", "retained_non_observed"]
-                    ),
-                )
-                n_elig_drop = int(pc.sum(pc.invert(elig_admitted)).as_py() or 0)
-                quarantine_counts["eligibility_status_filtered"] = (
-                    quarantine_counts.get("eligibility_status_filtered", 0) + n_elig_drop
-                )
-                receipt["eligibility_status_filtered"] = n_elig_drop
-            else:
-                elig_admitted = pa.array([True] * int(mhc_ms.num_rows), type=pa.bool_())
-                elig_lloq_ok = elig_admitted
+            # Apply task-specific role & eligibility checks BEFORE deduplication and routing (#299)
+            ms_elig = compute_ms_task_eligibility(mhc_ms, table_role="mhc_ms")
+            ms_audit = ms_elig["audit"]
+            receipt["ms_eligibility_audit"]["mhc_ms_peptides"] = ms_audit
+            n_elig_drop = int(ms_audit["non_admitted_excluded"])
+            quarantine_counts["eligibility_status_filtered"] = (
+                quarantine_counts.get("eligibility_status_filtered", 0) + n_elig_drop
+            )
+            receipt["eligibility_status_filtered"] = int(
+                quarantine_counts["eligibility_status_filtered"]
+            )
+            quarantine_counts["synthetic_calibration_excluded_from_elution"] += int(
+                ms_audit["synthetic_calibration_excluded"]
+            )
+            quarantine_counts["differential_summary_excluded_from_presence"] += int(
+                ms_audit["differential_summary_excluded"]
+            )
+            quarantine_counts["control_or_negative_ms_excluded"] += int(
+                ms_audit["control_or_negative_excluded"]
+            )
             det_m = (
                 pc.fill_null(mhc_ms["detected"].cast(pa.bool_()), True)
                 if "detected" in ms_names
@@ -1543,8 +1984,9 @@ def load_hitlist_v2_release(
                 pc.sum(emp_miss).as_py() or 0
             )
 
-            # 1a. Presence classification: detected & primary & eligibility_status == "admitted"
-            pres_mask = pc.and_(pc.and_(det_m, prim_m), elig_admitted)
+            # 1a. Presence classification: detected & primary & role/eligibility admitted BEFORE
+            # deduplication so a rejected row can never shadow an eligible row (#299)
+            pres_mask = pc.and_(pc.and_(det_m, prim_m), ms_elig["presence_role_ok"])
             if pol.exclude_partial_subset_from_mil and "mhc_allele_set_completeness" in ms_names:
                 comp_c = pc.utf8_lower(
                     pc.fill_null(mhc_ms["mhc_allele_set_completeness"].cast(pa.string()), "")
@@ -1590,28 +2032,18 @@ def load_hitlist_v2_release(
             # 1b. Quantitative MS abundance: detected+positive intensity & reported_lloq bounds
             if "intensity" in ms_names:
                 int_f = mhc_ms["intensity"].cast(pa.float64())
-                det_int = pc.and_(
-                    pc.and_(pc.and_(det_m, prim_m), elig_admitted),
+                det_pos_int = pc.and_(
+                    pc.and_(pc.and_(det_m, prim_m), ms_elig["elig_admitted"]),
                     pc.fill_null(pc.and_(pc.is_finite(int_f), pc.greater(int_f, 0.0)), False),
                 )
-                # Exclude relative log2_fold_change / ratio units from single-sample intensity
-                if "intensity_unit" in ms_names:
-                    iu_l = pc.utf8_lower(
-                        pc.utf8_trim_whitespace(
-                            pc.fill_null(mhc_ms["intensity_unit"].cast(pa.string()), "")
-                        )
-                    )
-                    is_rel_ratio = pc.is_in(
-                        iu_l, value_set=pa.array(["log2_fold_change", "ratio_or_fold_change"])
-                    )
-                    quarantine_counts["relative_ratio_in_intensity"] += int(
-                        pc.sum(pc.and_(det_int, is_rel_ratio)).as_py() or 0
-                    )
-                    det_int = pc.and_(det_int, pc.invert(is_rel_ratio))
+                quarantine_counts["relative_ratio_in_intensity"] += int(
+                    pc.sum(pc.and_(det_pos_int, ms_elig["is_differential_summary"])).as_py() or 0
+                )
+                det_int = pc.and_(det_pos_int, ms_elig["abundance_role_ok"])
                 if pol.include_reported_lloq_censored and "lod_value" in ms_names:
                     lod_f = mhc_ms["lod_value"].cast(pa.float64())
                     rep_lloq = pc.and_(
-                        pc.and_(pc.and_(pc.invert(det_m), prim_m), elig_lloq_ok),
+                        pc.and_(pc.and_(pc.invert(det_m), prim_m), ms_elig["lloq_role_ok"]),
                         pc.and_(
                             pc.equal(lod_basis_l, "reported_lloq"),
                             pc.fill_null(
@@ -1633,6 +2065,25 @@ def load_hitlist_v2_release(
                         qms_tbl = qms_tbl.take(
                             pa.array(np.flatnonzero(has_mhc_q).astype(np.int32), type=pa.int32())
                         )
+                if int(qms_tbl.num_rows) > 0:
+                    if (
+                        str(pol.split_policy).strip().lower() == "presto_canonical_embargo"
+                        and not is_test_accessed
+                        and "peptide" in qms_tbl.schema.names
+                    ):
+                        from .corpus_loader import (
+                            _CANONICAL_MS_SPLIT_SALT,
+                            _il_peptide_is_val_mask,
+                        )
+
+                        q_peps = pc.utf8_upper(
+                            pc.utf8_trim_whitespace(
+                                pc.fill_null(qms_tbl["peptide"].cast(pa.string()), "")
+                            )
+                        )
+                        is_val_m = _il_peptide_is_val_mask(q_peps, salt=_CANONICAL_MS_SPLIT_SALT)
+                        q_keep = is_val_m if is_val_req else pc.invert(is_val_m)
+                        qms_tbl = qms_tbl.filter(pc.fill_null(q_keep, False)).combine_chunks()
                 if int(qms_tbl.num_rows) > 0:
                     n_q = int(qms_tbl.num_rows)
                     q_det = pc.fill_null(qms_tbl["detected"].cast(pa.bool_()), True)
@@ -1705,7 +2156,8 @@ def load_hitlist_v2_release(
                     rt_min = mhc_ms["retention_time_min"].cast(pa.float64())
                     rt_v = pc.if_else(pc.fill_null(pc.is_finite(rt_v), False), rt_v, rt_min)
                 rt_ok = pc.and_(
-                    pc.and_(det_m, elig_admitted), pc.fill_null(pc.is_finite(rt_v), False)
+                    pc.and_(det_m, ms_elig["rt_im_role_ok"]),
+                    pc.fill_null(pc.is_finite(rt_v), False),
                 )
                 rt_tbl = mhc_ms.filter(rt_ok).combine_chunks()
                 if int(rt_tbl.num_rows) > 0:
@@ -1730,7 +2182,7 @@ def load_hitlist_v2_release(
             if "ion_mobility_inv_k0" in ms_names:
                 im_v = mhc_ms["ion_mobility_inv_k0"].cast(pa.float64())
                 im_ok = pc.and_(
-                    pc.and_(det_m, elig_admitted),
+                    pc.and_(det_m, ms_elig["rt_im_role_ok"]),
                     pc.fill_null(pc.and_(pc.is_finite(im_v), pc.greater(im_v, 0.0)), False),
                 )
                 im_tbl = mhc_ms.filter(im_ok).combine_chunks()
@@ -1781,6 +2233,24 @@ def load_hitlist_v2_release(
             receipt["flanks_joined_rows"]["bulk_ms_peptides"] = n_bflk
             if int(bulk.num_rows) > 0:
                 n_all_b = int(bulk.num_rows)
+                # Enforce schema-12 eligibility_status, decoy/contaminant, control-pool, and
+                # differential-summary guards on bulk_ms_peptides BEFORE routing (#299)
+                bulk_elig = compute_ms_task_eligibility(bulk, table_role="bulk_ms")
+                bulk_audit = bulk_elig["audit"]
+                receipt["ms_eligibility_audit"]["bulk_ms_peptides"] = bulk_audit
+                quarantine_counts["eligibility_status_filtered"] = quarantine_counts.get(
+                    "eligibility_status_filtered", 0
+                ) + int(bulk_audit["non_admitted_excluded"])
+                receipt["eligibility_status_filtered"] = int(
+                    quarantine_counts["eligibility_status_filtered"]
+                )
+                quarantine_counts["differential_summary_excluded_from_presence"] += int(
+                    bulk_audit["differential_summary_excluded"]
+                )
+                quarantine_counts["control_or_negative_ms_excluded"] += int(
+                    bulk_audit["control_or_negative_excluded"]
+                )
+
                 b_det = (
                     pc.fill_null(bulk["detected"].cast(pa.bool_()), True)
                     if "detected" in bulk.schema.names
@@ -1812,7 +2282,9 @@ def load_hitlist_v2_release(
                     return tbl_in.append_column(name, arr)
 
                 # (a) Synthetic peptide libraries -> pure MS flyability (ms_response, pos + neg!)
-                synth_tbl = bulk.filter(pc.and_(b_prim, is_synth)).combine_chunks()
+                synth_tbl = bulk.filter(
+                    pc.and_(pc.and_(b_prim, is_synth), bulk_elig["presence_role_ok"])
+                ).combine_chunks()
                 n_synth_pos = 0
                 n_synth_neg = 0
                 if int(synth_tbl.num_rows) > 0:
@@ -1841,7 +2313,9 @@ def load_hitlist_v2_release(
                     _add_stream("ms1_detectability", synth_tbl)
 
                 # (b) Endogenous MAPP 20S proteasome IP -> cytosolic proteasome + MS detectability
-                mapp_tbl = bulk.filter(pc.and_(pc.and_(b_det, b_prim), is_mapp)).combine_chunks()
+                mapp_tbl = bulk.filter(
+                    pc.and_(pc.and_(pc.and_(b_det, b_prim), is_mapp), bulk_elig["presence_role_ok"])
+                ).combine_chunks()
                 n_mapp = int(mapp_tbl.num_rows)
                 if n_mapp > 0:
                     mapp_tbl = _set_or_append_col(
@@ -1869,7 +2343,12 @@ def load_hitlist_v2_release(
                     _add_stream("mapp_proteasome_ms", mapp_tbl)
 
                 # (c) Laboratory protease digests -> LabDigestionHead + MS detectability
-                b_keep = bulk.filter(pc.and_(pc.and_(b_det, b_prim), is_lab_bulk)).combine_chunks()
+                b_keep = bulk.filter(
+                    pc.and_(
+                        pc.and_(pc.and_(b_det, b_prim), is_lab_bulk),
+                        bulk_elig["presence_role_ok"],
+                    )
+                ).combine_chunks()
                 nb = int(b_keep.num_rows)
                 if nb > 0:
                     b_keep = _set_or_append_col(
@@ -2151,9 +2630,6 @@ def load_hitlist_v2_release(
                     if not has_mhc_pm[i]:
                         quarantine_counts["untyped_mhc_skipped"] += 1
                         continue
-                    if use_il_yeast and ep_s != "yeast_display_mhc_binding":
-                        if splits_pm[i] not in ("val", "validation"):
-                            continue
                     row_mids = mids_pm[i] or ()
                     row_is_mut = any(
                         bool((mhc_by_id[int(mid)].provenance or {}).get("is_mutant", False))
@@ -2180,6 +2656,49 @@ def load_hitlist_v2_release(
                         quarantine_counts[q_key] = quarantine_counts.get(q_key, 0) + 1
                         continue
                     ep_canon = dec.canonical_endpoint
+                    # Resolve destination stream BEFORE applying train-vs-val I/L holdout gating so
+                    # microarray & cell-free capture rows routed to yeast_display_binding stay
+                    # consistently partitioned across train & validation (#302)!
+                    dest_rpld: str | None = None
+                    dest_stream: str | None = None
+                    if (
+                        ep_s in ("mhc_capture_intensity", "mhc_capture_detection")
+                        and dec.binarize_positive
+                    ):
+                        dest_rpld = dec.stream_hint or (
+                            "class2_elution_ms" if is_c2_pm[i] else "class1_elution_ms"
+                        )
+                    elif (
+                        ep_canon
+                        in (
+                            "pmhc_quantity:cell_free_capture",
+                            "pmhc_quantity:peptide_microarray",
+                        )
+                        or ep_s == "yeast_display_mhc_binding"
+                    ):
+                        dest_stream = "yeast_display_binding"
+                    elif ep_s == "qualitative_binding":
+                        dest_stream = (
+                            "class2_qualitative_binding"
+                            if is_c2_pm[i]
+                            else "class1_qualitative_binding"
+                        )
+                    elif ep_s in _STABILITY_ENDPOINTS:
+                        dest_stream = "peptide_mhc_stability"
+                    elif ep_s in _QUANT_AFFINITY_ENDPOINTS:
+                        dest_stream = (
+                            "class2_quantitative_affinity"
+                            if is_c2_pm[i]
+                            else "class1_quantitative_affinity"
+                        )
+                    else:
+                        quarantine_counts["unsupported_endpoint"] += 1
+                        continue
+
+                    if use_il_yeast and dest_stream != "yeast_display_binding":
+                        if splits_pm[i] not in ("val", "validation"):
+                            continue
+
                     if ep_canon in _PHYSICAL_MEASUREMENT_ENDPOINTS:
                         v_i = vals_pm[i]
                         v_fin = v_i is not None and math.isfinite(float(v_i))
@@ -2226,39 +2745,11 @@ def load_hitlist_v2_release(
                         if (not v_fin) and (not blod_pm[i]):
                             quarantine_counts["null_value_not_below_lod"] += 1
                             continue
-                    if (
-                        ep_s in ("mhc_capture_intensity", "mhc_capture_detection")
-                        and dec.binarize_positive
-                    ):
-                        sn_cap = dec.stream_hint or (
-                            "class2_elution_ms" if is_c2_pm[i] else "class1_elution_ms"
-                        )
-                        rpld_elut_by_s.setdefault(sn_cap, []).append(i)
-                    elif ep_canon in (
-                        "pmhc_quantity:cell_free_capture",
-                        "pmhc_quantity:peptide_microarray",
-                    ):
-                        by_s.setdefault("yeast_display_binding", []).append(i)
-                    elif ep_s == "yeast_display_mhc_binding":
-                        by_s.setdefault("yeast_display_binding", []).append(i)
-                    elif ep_s == "qualitative_binding":
-                        sn = (
-                            "class2_qualitative_binding"
-                            if is_c2_pm[i]
-                            else "class1_qualitative_binding"
-                        )
-                        by_s.setdefault(sn, []).append(i)
-                    elif ep_s in _STABILITY_ENDPOINTS:
-                        by_s.setdefault("peptide_mhc_stability", []).append(i)
-                    elif ep_s in _QUANT_AFFINITY_ENDPOINTS:
-                        sn = (
-                            "class2_quantitative_affinity"
-                            if is_c2_pm[i]
-                            else "class1_quantitative_affinity"
-                        )
-                        by_s.setdefault(sn, []).append(i)
-                    else:
-                        quarantine_counts["unsupported_endpoint"] += 1
+                    if dest_rpld is not None:
+                        rpld_elut_by_s.setdefault(dest_rpld, []).append(i)
+                    elif dest_stream is not None:
+                        by_s.setdefault(dest_stream, []).append(i)
+                pmhc_raw_ep_counts: dict[str, dict[str, int]] = {}
                 for sn, idxs in by_s.items():
                     sub_pmhc = pmhc.take(pa.array(idxs, type=pa.int32()))
                     if sn == "yeast_display_binding":
@@ -2268,7 +2759,20 @@ def load_hitlist_v2_release(
                             canon_splits=canon_splits,
                             policy=pol,
                         )
+                    if int(sub_pmhc.num_rows) > 0 and "endpoint" in sub_pmhc.schema.names:
+                        ep_cnts: dict[str, int] = {}
+                        for item in pc.value_counts(
+                            pc.utf8_lower(
+                                pc.utf8_trim_whitespace(
+                                    pc.fill_null(sub_pmhc["endpoint"].cast(pa.string()), "")
+                                )
+                            )
+                        ).to_pylist():
+                            ep_cnts[str(item.get("values") or "")] = int(item.get("counts") or 0)
+                        pmhc_raw_ep_counts[sn] = ep_cnts
                     _add_stream(sn, sub_pmhc)
+                if pmhc_raw_ep_counts:
+                    receipt["pmhc_stream_raw_endpoint_counts"] = pmhc_raw_ep_counts
                 for sn_cap, idxs in rpld_elut_by_s.items():
                     sub_rpld = pmhc.take(pa.array(idxs, type=pa.int32()))
                     n_rp = int(sub_rpld.num_rows)
@@ -2718,6 +3222,7 @@ def load_hitlist_v2_release(
                 c_raw, samples_filt, sample_id_col="sample_id_a", include_sample_mhc_fallback=True
             )
             contrasts_table = _join_contrast_arm_b_columns(contrasts_table, samples_filt)
+            contrasts_table = _attach_qualified_contrast_obs_ids(contrasts_table)
             contrasts_table, n_cflk = pmap_idx.attach_to_table(contrasts_table)
             receipt["flanks_joined_rows"]["contrasts"] = n_cflk
 
@@ -2744,6 +3249,7 @@ def load_hitlist_v2_release(
         receipt["stream_row_counts"][sname] = int(merged.num_rows)
         total_loaded += int(merged.num_rows)
 
+    receipt["manifest_verification"] = integrity_receipt
     receipt["quarantined_rows"] = {k: v for k, v in quarantine_counts.items() if v > 0}
     if pol.verify_integrity:
         from .integrity_gates import audit_pool_label_parity, audit_within_sample_groups
@@ -2756,7 +3262,12 @@ def load_hitlist_v2_release(
         from .hitlist_v2_cache import save_cached_v2_tables
 
         saved_c = save_cached_v2_tables(
-            eff_cache_dir, cache_key, merged_tables, contrasts_table, receipt
+            eff_cache_dir,
+            cache_key,
+            merged_tables,
+            contrasts_table,
+            receipt,
+            integrity_verified=bool(pol.verify_integrity),
         )
         receipt["disk_cache_hit"] = False
         receipt["disk_cache_written"] = bool(saved_c)

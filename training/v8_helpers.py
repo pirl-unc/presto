@@ -95,6 +95,18 @@ class EMA:
         return {"updates": self.updates, "shadow": self.shadow}
 
     @torch.no_grad()
+    def reset_from_model(self, model: torch.nn.Module) -> None:
+        """Re-initialize shadow weights from ``model`` with ``updates = 0`` (warm start, #310)."""
+        parameters = {
+            _canonical_param_name(name): value
+            for name, value in model.named_parameters()
+            if value.requires_grad
+        }
+        self.names = list(parameters.keys())
+        self.updates = 0
+        self.shadow = {name: parameters[name].detach().clone() for name in self.names}
+
+    @torch.no_grad()
     def update(self, model: torch.nn.Module) -> None:
         self.updates += 1
         # Standard bias-corrected warmup so early averages do not retain the random init.

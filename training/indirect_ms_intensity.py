@@ -1092,10 +1092,13 @@ def build_indirect_ms_val_bundle(
                 rel, "mhc_ms_peptides", sample_ids=mono_s["sample_id"].combine_chunks()
             )
             if ms_m is not None and int(ms_m.num_rows) > 0:
+                from ..data.hitlist_v2_loader import compute_ms_task_eligibility
+
                 ms_m = _join_samples_columns(ms_m, mono_s)
                 det_m = pc_m.fill_null(ms_m["detected"].cast(pa.bool_()), True)
                 prim_m = pc_m.fill_null(ms_m["is_primary_precursor"].cast(pa.bool_()), True)
-                m_ok = pc_m.and_(det_m, prim_m)
+                ms_elig_val = compute_ms_task_eligibility(ms_m, table_role="mhc_ms")
+                m_ok = pc_m.and_(pc_m.and_(det_m, prim_m), ms_elig_val["presence_role_ok"])
                 if "is_predicted_restriction" in ms_m.schema.names:
                     m_ok = pc_m.and_(
                         m_ok,

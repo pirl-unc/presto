@@ -364,19 +364,6 @@ class MHCInput:
         return d
 
 
-def mhc_grooves_on_same_chain(mhc: MHCInput, mhc_class: str) -> bool:
-    """Return True when groove1 and groove2 sit on the same polypeptide chain.
-
-    Natural MHC Class I (alpha1 + alpha2 on one heavy chain) -> True;
-    natural MHC Class II (alpha1 + beta1 heterodimer) -> False.
-    An explicit boolean override on ``MHCInput.grooves_on_same_chain`` takes precedence
-    (e.g. engineered single-chain Class II constructs).
-    """
-    if mhc.grooves_on_same_chain is not None:
-        return bool(mhc.grooves_on_same_chain)
-    return str(mhc_class).upper() == "I"
-
-
 @dataclass(frozen=True)
 class Component:
     state: str = "unknown"

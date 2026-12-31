@@ -122,12 +122,14 @@ def test_sample_class2_curriculum_supports_cyclic_draw_fn() -> None:
 
 def test_pool_cap_limits_and_aux_batch_scale() -> None:
     uncapped = resolve_pool_cap_limits("uncapped", sys_ram_gb=64.0)
-    assert all(v is None for v in uncapped.values())
+    assert uncapped == {"quant_apc": None}
 
-    legacy = resolve_pool_cap_limits("v8_max_1200k", sys_ram_gb=64.0)
-    assert legacy["elut_i"] == 1_200_000
-    assert legacy["elut_ii"] == 800_000
-    assert legacy["bulk"] == 120_000
+    tight = resolve_pool_cap_limits("auto", sys_ram_gb=12.0)
+    assert tight == {"quant_apc": 100_000}
+    very_tight = resolve_pool_cap_limits("auto", sys_ram_gb=8.0)
+    assert very_tight == {"quant_apc": 35_000}
+    high_ram = resolve_pool_cap_limits("auto", sys_ram_gb=64.0)
+    assert high_ram == {"quant_apc": None}
 
     assert compute_aux_batch_scale(512, False) == 1.0
     assert compute_aux_batch_scale(1024, False) == 1.0

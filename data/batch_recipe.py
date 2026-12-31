@@ -318,6 +318,48 @@ class StratifiedCyclicPool(Generic[_T]):
         """Compatibility alias matching ``SqrtStratifiedSampler.sample_blocks``."""
         return self.sample(rng, n_examples, examples_per_stratum_block=block_size)
 
+    def state_dict(self) -> dict[str, Any]:
+        """Capture exact stratum decks, cursors, and RNG state for resumption (#310)."""
+        return {
+            "stream_name": self.stream_name,
+            "stratum_sizes": list(self._stratum_sizes),
+            "cyclic_without_replacement": bool(self.cyclic_without_replacement),
+            "np_rng_state": self._np_rng.bit_generator.state,
+            "perms": [None if p is None else p.copy() for p in self._perms],
+            "cursors": list(self._cursors),
+            "stratum_draws": list(self._stratum_draws),
+            "seen_masks": [None if m is None else m.copy() for m in self._seen_masks],
+            "seen_unique_counts": list(self._seen_unique_counts),
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Restore exact stratum decks, cursors, and RNG state, failing fast on mismatch (#310)."""
+        saved_sizes = [int(x) for x in state.get("stratum_sizes", ())]
+        if saved_sizes != list(self._stratum_sizes):
+            raise ValueError(
+                f"StratifiedCyclicPool({self.stream_name!r}) stratum size mismatch on resume: "
+                f"checkpoint={saved_sizes[:8]} (n={len(saved_sizes)}) vs "
+                f"active={list(self._stratum_sizes)[:8]} (n={len(self._stratum_sizes)})."
+            )
+        if "np_rng_state" in state:
+            self._np_rng.bit_generator.state = state["np_rng_state"]
+        saved_perms = state.get("perms")
+        if saved_perms is not None:
+            self._perms = [
+                None if p is None else np.asarray(p, dtype=np.int32).copy() for p in saved_perms
+            ]
+        if "cursors" in state:
+            self._cursors = [int(x) for x in state["cursors"]]
+        if "stratum_draws" in state:
+            self._stratum_draws = [int(x) for x in state["stratum_draws"]]
+        if "seen_masks" in state:
+            self._seen_masks = [
+                None if m is None else np.asarray(m, dtype=np.bool_).copy()
+                for m in state["seen_masks"]
+            ]
+        if "seen_unique_counts" in state:
+            self._seen_unique_counts = [int(x) for x in state["seen_unique_counts"]]
+
     def coverage_telemetry(self) -> dict[str, float | int | str]:
         """Return exact per-stratum epoch exposure and distinct unique coverage telemetry."""
         total_draws = int(sum(self._stratum_draws))

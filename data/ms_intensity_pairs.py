@@ -42,6 +42,8 @@ from .hitlist_v2_loader import (
     _PrimaryMappingIndex,
     _read_v2_contrasts,
     _read_v2_fact,
+    _read_v2_optional_peptide_mappings,
+    compute_ms_task_eligibility,
     is_hitlist_v2_release_dir,
 )
 from .modular import MHCInput
@@ -274,6 +276,18 @@ class _CyclicDeck:
             self._pos += take
         return out
 
+    def state_dict(self) -> dict[str, Any]:
+        return {"n": self._n, "order": list(self._order), "pos": int(self._pos)}
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        if int(state.get("n", -1)) != self._n:
+            raise ValueError(
+                f"_CyclicDeck length mismatch on resume: checkpoint n={state.get('n')!r} "
+                f"vs active n={self._n}."
+            )
+        self._order = [int(x) for x in state["order"]]
+        self._pos = int(state["pos"])
+
 
 @dataclass
 class _CompactMSTableIndex:
@@ -302,6 +316,7 @@ class _CompactMSTableIndex:
     is_bulk: bool
     bio_ctx_by_sample: dict[int, dict[str, Any]] = field(default_factory=dict)
     bio_sig_by_sample: dict[int, tuple[Any, ...]] = field(default_factory=dict)
+    obs_ids: list[str] = field(default_factory=list)
 
     def __len__(self) -> int:
         return len(self.peptides)
@@ -413,6 +428,7 @@ def _build_compact_ms_index(
         is_bulk=is_bulk,
         bio_ctx_by_sample=bio_ctx_map,
         bio_sig_by_sample=bio_sig_map,
+        obs_ids=[],
     )
     if table is None or int(table.num_rows) == 0:
         return empty
@@ -439,6 +455,10 @@ def _build_compact_ms_index(
             keep, pc.invert(pc.fill_null(table["is_predicted_restriction"].cast(pa.bool_()), False))
         )
 
+    # Enforce task-specific eligibility_status, synthetic-calibration, differential-summary,
+    # and control/decoy role guards (#299)
+    ms_elig = compute_ms_task_eligibility(table, table_role="bulk_ms" if is_bulk else "mhc_ms")
+
     # Filter to valid single-sample intensity units (excluding log2_fold_change / ratios!)
     if "intensity_unit" in names:
         iu = pc.utf8_lower(
@@ -453,7 +473,8 @@ def _build_compact_ms_index(
     )
     int_f = table["intensity"].cast(pa.float64())
     det_valid = pc.and_(
-        det_c, pc.fill_null(pc.and_(pc.is_finite(int_f), pc.greater(int_f, 0.0)), False)
+        pc.and_(det_c, ms_elig["abundance_role_ok"]),
+        pc.fill_null(pc.and_(pc.is_finite(int_f), pc.greater(int_f, 0.0)), False),
     )
     if "lod_value" in names and "lod_basis" in names:
         lod_f = table["lod_value"].cast(pa.float64())
@@ -461,7 +482,7 @@ def _build_compact_ms_index(
             pc.utf8_trim_whitespace(pc.fill_null(table["lod_basis"].cast(pa.string()), ""))
         )
         lod_valid = pc.and_(
-            pc.invert(det_c),
+            pc.and_(pc.invert(det_c), ms_elig["lloq_role_ok"]),
             pc.and_(
                 pc.is_in(lb, value_set=pa.array(["reported_lloq", "empirical_run_min"])),
                 pc.fill_null(pc.and_(pc.is_finite(lod_f), pc.greater(lod_f, 0.0)), False),
@@ -491,6 +512,31 @@ def _build_compact_ms_index(
         return empty
     snames = set(sub.schema.names)
 
+    _ms_prefix = "bulk_ms" if is_bulk else "mhc_ms"
+    if "observation_id" in snames:
+        obs_id_list = [
+            (
+                str(x).strip()
+                if (x is not None and ":" in str(x).strip())
+                else (
+                    f"{_ms_prefix}:{str(x).strip()}" if (x is not None and str(x).strip()) else ""
+                )
+            )
+            for x in sub["observation_id"].cast(pa.string()).to_pylist()
+        ]
+    elif "obs_id" in snames:
+        obs_id_list = [
+            (
+                str(x).strip()
+                if (x is not None and ":" in str(x).strip())
+                else (
+                    f"{_ms_prefix}:{str(x).strip()}" if (x is not None and str(x).strip()) else ""
+                )
+            )
+            for x in sub["obs_id"].cast(pa.string()).to_pylist()
+        ]
+    else:
+        obs_id_list = [""] * n
     pep_list = [str(x or "").strip().upper() for x in sub["peptide"].cast(pa.string()).to_pylist()]
     sids_np = np.asarray(
         sub["sample_id"].cast(pa.int64()).to_numpy(zero_copy_only=False), dtype=np.int64
@@ -614,6 +660,7 @@ def _build_compact_ms_index(
         is_bulk=is_bulk,
         bio_ctx_by_sample=bio_ctx_map,
         bio_sig_by_sample=bio_sig_map,
+        obs_ids=obs_id_list,
     )
 
 
@@ -792,6 +839,72 @@ class IndirectMSIntensitySampler:
             "asymmetric_lod_groups": len(self._lod_groups),
         }
 
+    def covered_mhc_observation_ids(
+        self,
+        *,
+        groups: bool = True,
+        same_protein: bool = True,
+        within_sample: bool = True,
+        double_diff: bool = True,
+        asymmetric_lod: bool = True,
+    ) -> frozenset[str]:
+        """Return qualified MHC MS observation IDs covered by active indirect objectives (#307).
+
+        Censored-only samples (no detected anchor in ``_lod_groups``) and singleton samples
+        (``len < 2``) are never included, so their direct supervision is preserved.
+        """
+        obs_ids = self.mhc_index.obs_ids
+        if not obs_ids:
+            return frozenset()
+        row_idxs: set[int] = set()
+        if groups:
+            for sid in self._mhc_group_samples:
+                row_idxs.update(self._mhc_sample_det.get(sid, ()))
+        if same_protein:
+            for _, _, idxs in self._mhc_sp_groups:
+                row_idxs.update(idxs)
+        if within_sample:
+            for sid in self._mhc_within_samples:
+                row_idxs.update(self._mhc_sample_det.get(sid, ()))
+        if double_diff:
+            for _, _, _, shared_pairs in self._dd_arm_shared:
+                for ia, ib in shared_pairs:
+                    row_idxs.add(ia)
+                    row_idxs.add(ib)
+        if asymmetric_lod:
+            for is_b, sid, basis in self._lod_groups:
+                if is_b:
+                    continue
+                row_idxs.update(self._mhc_sample_det.get(sid, ()))
+                for j in self._mhc_sample_lod.get(sid, ()):
+                    if self.mhc_index.lod_basis[j] == basis:
+                        row_idxs.add(j)
+        return frozenset(obs_ids[i] for i in row_idxs if 0 <= i < len(obs_ids) and obs_ids[i])
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "bulk_sp": self._deck_bulk_sp.state_dict(),
+            "mhc_sp": self._deck_mhc_sp.state_dict(),
+            "within_pairs": self._deck_within_pairs.state_dict(),
+            "groups": self._deck_groups.state_dict(),
+            "dd": self._deck_dd.state_dict(),
+            "lod": self._deck_lod.state_dict(),
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        if "bulk_sp" in state:
+            self._deck_bulk_sp.load_state_dict(state["bulk_sp"])
+        if "mhc_sp" in state:
+            self._deck_mhc_sp.load_state_dict(state["mhc_sp"])
+        if "within_pairs" in state:
+            self._deck_within_pairs.load_state_dict(state["within_pairs"])
+        if "groups" in state:
+            self._deck_groups.load_state_dict(state["groups"])
+        if "dd" in state:
+            self._deck_dd.load_state_dict(state["dd"])
+        if "lod" in state:
+            self._deck_lod.load_state_dict(state["lod"])
+
     @classmethod
     def from_tables(
         cls,
@@ -937,7 +1050,11 @@ class IndirectMSIntensitySampler:
         for s in pol.splits:
             if str(s).strip():
                 _normalize_split_request(s, allow_test_split=bool(pol.allow_test_split))
-        rel = shared_ctx.rel if shared_ctx is not None else _open_v2_release(d)
+        rel = (
+            shared_ctx.rel
+            if shared_ctx is not None
+            else _open_v2_release(d, verify_checksums=bool(pol.verify_manifest_checksums))
+        )
         samples_raw = shared_ctx.samples_table if shared_ctx is not None else rel.samples
         samples_filt = _filter_samples_table(samples_raw, pol)
         sids_arr = samples_filt["sample_id"].combine_chunks()
@@ -953,7 +1070,9 @@ class IndirectMSIntensitySampler:
             samples_table=samples_filt,
             mhc_ms_table=mhc_ms,
             bulk_ms_table=bulk_ms,
-            peptide_mappings_table=None if shared_ctx is not None else rel.peptide_mappings,
+            peptide_mappings_table=(
+                None if shared_ctx is not None else _read_v2_optional_peptide_mappings(rel)
+            ),
             contrasts_table=ctr,
             policy=pol,
             protected=protected,

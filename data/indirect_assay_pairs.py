@@ -25,7 +25,7 @@ arbitrary-scale / monotone-distorted Hitlist v2 assay families:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
@@ -34,7 +34,8 @@ from typing import Any
 
 import numpy as np
 
-from .arrow_pool import _infer_processing_enzyme, _split_semicolon_tokens
+from .arrow_pool import _infer_processing_enzyme
+from .biological_context import split_semicolon_tokens as _split_semicolon_tokens
 from .corpus_loader import (
     _filter_table_by_protected,
     _holdout_species_keep_mask,
@@ -51,6 +52,7 @@ from .hitlist_v2_loader import (
     _open_v2_release,
     _PrimaryMappingIndex,
     _read_v2_fact,
+    _read_v2_optional_peptide_mappings,
     is_hitlist_v2_release_dir,
 )
 from .modular import MHCInput
@@ -243,6 +245,7 @@ class _CompactAssayIndex:
     ms_assay_by_sample: dict[int, dict[str, str]]
     paradigm_by_sample: dict[int, str]
     mhc_by_id: Mapping[int, MHCInput]
+    obs_ids: list[str] = field(default_factory=list)
 
     def __len__(self) -> int:
         return len(self.peptides)
@@ -303,6 +306,7 @@ def _empty_assay_index(
         ms_assay_by_sample=ms_by_s,
         paradigm_by_sample=par_by_s,
         mhc_by_id=mhc_by_id,
+        obs_ids=[],
     )
 
 
@@ -423,6 +427,35 @@ def _build_family_index(
     if n == 0:
         return empty
     snames = set(sub.schema.names)
+    _fam_prefix = {
+        "processing": "proc",
+        "yeast_display": "pmhc",
+        "nk_receptor": "rcpt",
+    }.get(family, family)
+    if "observation_id" in snames:
+        raw_obs_ids = [
+            (
+                str(x).strip()
+                if (x is not None and ":" in str(x).strip())
+                else (
+                    f"{_fam_prefix}:{str(x).strip()}" if (x is not None and str(x).strip()) else ""
+                )
+            )
+            for x in sub["observation_id"].cast(pa.string()).to_pylist()
+        ]
+    elif "obs_id" in snames:
+        raw_obs_ids = [
+            (
+                str(x).strip()
+                if (x is not None and ":" in str(x).strip())
+                else (
+                    f"{_fam_prefix}:{str(x).strip()}" if (x is not None and str(x).strip()) else ""
+                )
+            )
+            for x in sub["obs_id"].cast(pa.string()).to_pylist()
+        ]
+    else:
+        raw_obs_ids = [""] * n
 
     raw_peps = [str(x or "").strip().upper() for x in sub["peptide"].cast(pa.string()).to_pylist()]
     raw_sids = np.asarray(
@@ -601,6 +634,7 @@ def _build_family_index(
         ms_assay_by_sample=ms_by_s,
         paradigm_by_sample=par_by_s,
         mhc_by_id=mhc_by_id,
+        obs_ids=[raw_obs_ids[i] for i in keep_idxs],
     )
 
 
@@ -678,6 +712,53 @@ class _FamilyGroupRouter:
         self._deck_groups = _CyclicDeck(len(self.group_samples))
         self._deck_sub = _CyclicDeck(len(self.same_sub_groups))
         self._deck_dd = _CyclicDeck(len(self.dd_arms))
+
+    def covered_observation_ids(
+        self,
+        *,
+        include_groups: bool = True,
+        include_same_substrate: bool = True,
+        include_within_sample: bool = True,
+        include_double_diff: bool = True,
+    ) -> frozenset[str]:
+        """Return qualified observation IDs participating in active comparison groups (#307)."""
+        obs_ids = self.index.obs_ids
+        if not obs_ids:
+            return frozenset()
+        row_idxs: set[int] = set()
+        if include_groups:
+            for sid in self.group_samples:
+                row_idxs.update(self.sample_rows.get(sid, ()))
+        if include_within_sample:
+            for sid in self.pair_samples:
+                row_idxs.update(self.sample_rows.get(sid, ()))
+        if include_same_substrate:
+            for _, _, idxs in self.same_sub_groups:
+                row_idxs.update(idxs)
+        if include_double_diff:
+            for _, _, _, _, shared_pairs in self.dd_arms:
+                for ia, ib in shared_pairs:
+                    row_idxs.add(ia)
+                    row_idxs.add(ib)
+        return frozenset(obs_ids[i] for i in row_idxs if 0 <= i < len(obs_ids) and obs_ids[i])
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "groups": self._deck_groups.state_dict(),
+            "sub": self._deck_sub.state_dict(),
+            "pairs": self._deck_pairs.state_dict(),
+            "dd": self._deck_dd.state_dict(),
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        if "groups" in state:
+            self._deck_groups.load_state_dict(state["groups"])
+        if "sub" in state:
+            self._deck_sub.load_state_dict(state["sub"])
+        if "pairs" in state:
+            self._deck_pairs.load_state_dict(state["pairs"])
+        if "dd" in state:
+            self._deck_dd.load_state_dict(state["dd"])
 
     def sample_groups(
         self, rng: random.Random, n_groups: int, *, max_items: int = 16
@@ -815,6 +896,64 @@ class IndirectAssaySampler:
             "nk_samples": len(self.nk.pair_samples),
             "nk_double_diff_arm_pairs": len(self.nk.dd_arms),
         }
+
+    def covered_yeast_observation_ids(
+        self,
+        *,
+        groups: bool = True,
+        within_sample: bool = True,
+        double_diff: bool = True,
+    ) -> frozenset[str]:
+        return self.yeast.covered_observation_ids(
+            include_groups=groups,
+            include_same_substrate=False,
+            include_within_sample=within_sample,
+            include_double_diff=double_diff,
+        )
+
+    def covered_nk_observation_ids(
+        self,
+        *,
+        groups: bool = True,
+        within_sample: bool = True,
+        double_diff: bool = True,
+    ) -> frozenset[str]:
+        return self.nk.covered_observation_ids(
+            include_groups=groups,
+            include_same_substrate=False,
+            include_within_sample=within_sample,
+            include_double_diff=double_diff,
+        )
+
+    def covered_processing_observation_ids(
+        self,
+        *,
+        groups: bool = True,
+        same_substrate: bool = True,
+        within_sample: bool = True,
+        double_diff: bool = True,
+    ) -> frozenset[str]:
+        return self.processing.covered_observation_ids(
+            include_groups=groups,
+            include_same_substrate=same_substrate,
+            include_within_sample=within_sample,
+            include_double_diff=double_diff,
+        )
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "processing": self.processing.state_dict(),
+            "yeast": self.yeast.state_dict(),
+            "nk": self.nk.state_dict(),
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        if "processing" in state:
+            self.processing.load_state_dict(state["processing"])
+        if "yeast" in state:
+            self.yeast.load_state_dict(state["yeast"])
+        if "nk" in state:
+            self.nk.load_state_dict(state["nk"])
 
     @classmethod
     def from_tables(
@@ -972,7 +1111,11 @@ class IndirectAssaySampler:
         for s in pol.splits:
             if str(s).strip():
                 _normalize_split_request(s, allow_test_split=bool(pol.allow_test_split))
-        rel = shared_ctx.rel if shared_ctx is not None else _open_v2_release(d)
+        rel = (
+            shared_ctx.rel
+            if shared_ctx is not None
+            else _open_v2_release(d, verify_checksums=bool(pol.verify_manifest_checksums))
+        )
         samples_raw = shared_ctx.samples_table if shared_ctx is not None else rel.samples
         canon_splits = {
             _normalize_split_request(s, allow_test_split=bool(pol.allow_test_split))
@@ -993,7 +1136,9 @@ class IndirectAssaySampler:
             processing_table=_read_v2_fact(rel, "processing_assays", sample_ids=sids_arr),
             pmhc_table=_read_v2_fact(rel, "pmhc_assays", sample_ids=sids_arr),
             receptor_table=_read_v2_fact(rel, "receptor_assays", sample_ids=sids_arr),
-            peptide_mappings_table=None if shared_ctx is not None else rel.peptide_mappings,
+            peptide_mappings_table=(
+                None if shared_ctx is not None else _read_v2_optional_peptide_mappings(rel)
+            ),
             policy=pol,
             protected=protected,
             mhc_by_id=shared_ctx.mhc_by_id if shared_ctx is not None else None,
@@ -1044,6 +1189,147 @@ class IndirectAssaySampler:
         )
 
 
+def deduplicate_direct_pool_against_indirect(
+    pool: Any,
+    covered_ids: Iterable[str],
+    *,
+    stream_name: str,
+) -> tuple[Any, dict[str, Any]]:
+    """Drop ONLY direct observations whose qualified IDs are covered by active comparisons (#307).
+
+    Preserves unrelated endpoints (e.g. ``peptide_microarray_fluorescence``), singletons, and
+    censored-only samples that are not represented in indirect comparison groups.
+    """
+    cov_set = {str(x).strip() for x in covered_ids if str(x or "").strip()}
+    if pool is None or len(pool) == 0:
+        return pool, {
+            "stream": str(stream_name),
+            "before": 0,
+            "covered_ids_provided": len(cov_set),
+            "removed_overlap": 0,
+            "retained_direct": 0,
+            "status": "empty_pool",
+        }
+    n_before = len(pool)
+    if not cov_set:
+        return pool, {
+            "stream": str(stream_name),
+            "before": n_before,
+            "covered_ids_provided": 0,
+            "removed_overlap": 0,
+            "retained_direct": n_before,
+            "status": "no_covered_ids_retained_all",
+        }
+
+    # Fast columnar path for ArrowObservationPool / ArrowPoolView
+    has_col_fn = getattr(pool, "has_column", None)
+    col_pylist_fn = getattr(pool, "column_pylist", None)
+    view_fn = getattr(pool, "view", None)
+    if callable(has_col_fn) and callable(col_pylist_fn):
+        obs_col: list[Any] | None = None
+        if has_col_fn("observation_id"):
+            obs_col = list(col_pylist_fn("observation_id"))
+        elif has_col_fn("obs_id"):
+            obs_col = list(col_pylist_fn("obs_id"))
+        if obs_col is not None and len(obs_col) == n_before:
+            keep_idxs = [
+                i for i, oid in enumerate(obs_col) if str(oid or "").strip() not in cov_set
+            ]
+            n_after = len(keep_idxs)
+            n_removed = n_before - n_after
+            if n_removed == 0:
+                out_pool = pool
+            elif callable(view_fn):
+                out_pool = view_fn(np.asarray(keep_idxs, dtype=np.int32))
+            elif hasattr(pool, "_pool") and hasattr(pool, "_raw_indices"):
+                raw_arr = np.asarray(pool._raw_indices, dtype=np.int32)
+                out_pool = pool._pool.view(raw_arr[np.asarray(keep_idxs, dtype=np.int64)])
+            else:
+                out_pool = [pool[i] for i in keep_idxs]
+            return out_pool, {
+                "stream": str(stream_name),
+                "before": n_before,
+                "covered_ids_provided": len(cov_set),
+                "removed_overlap": n_removed,
+                "retained_direct": n_after,
+                "status": (
+                    "deduplicated_all_covered"
+                    if n_after == 0
+                    else ("deduplicated_partial" if n_removed > 0 else "disjoint_retained_all")
+                ),
+            }
+
+    # Generic Sequence[Observation] fallback
+    kept: list[Any] = []
+    n_removed = 0
+    for obs in pool:
+        oid = str(getattr(obs, "observation_id", None) or "").strip()
+        if oid and oid in cov_set:
+            n_removed += 1
+            continue
+        kept.append(obs)
+    n_after = len(kept)
+    return kept, {
+        "stream": str(stream_name),
+        "before": n_before,
+        "covered_ids_provided": len(cov_set),
+        "removed_overlap": n_removed,
+        "retained_direct": n_after,
+        "status": (
+            "deduplicated_all_covered"
+            if n_after == 0
+            else ("deduplicated_partial" if n_removed > 0 else "disjoint_retained_all")
+        ),
+    }
+
+
+def deduplicate_run_buckets_against_indirect(
+    run_buckets: Sequence[Sequence[Any]],
+    covered_ids: Iterable[str],
+    *,
+    stream_name: str,
+) -> tuple[list[Any], dict[str, Any]]:
+    """Deduplicate per-run ``w11_run_buckets`` at the observation-ID level (#307)."""
+    cov_set = {str(x).strip() for x in covered_ids if str(x or "").strip()}
+    total_before = sum(len(b) for b in run_buckets)
+    if not run_buckets or not cov_set:
+        return list(run_buckets), {
+            "stream": str(stream_name),
+            "before": total_before,
+            "covered_ids_provided": len(cov_set),
+            "removed_overlap": 0,
+            "retained_direct": total_before,
+            "buckets_before": len(run_buckets),
+            "buckets_after": len(run_buckets),
+            "status": "no_covered_ids_retained_all" if total_before > 0 else "empty_pool",
+        }
+    out_buckets: list[Any] = []
+    total_removed = 0
+    total_retained = 0
+    for bucket in run_buckets:
+        filt, rec = deduplicate_direct_pool_against_indirect(
+            bucket, cov_set, stream_name=stream_name
+        )
+        total_removed += int(rec["removed_overlap"])
+        if len(filt) > 0:
+            out_buckets.append(filt)
+            total_retained += len(filt)
+    return out_buckets, {
+        "stream": str(stream_name),
+        "before": total_before,
+        "covered_ids_provided": len(cov_set),
+        "removed_overlap": total_removed,
+        "retained_direct": total_retained,
+        "buckets_before": len(run_buckets),
+        "buckets_after": len(out_buckets),
+        "status": (
+            "deduplicated_all_covered"
+            if total_retained == 0
+            else ("deduplicated_partial" if total_removed > 0 else "disjoint_retained_all")
+        ),
+    }
+
+
 __all__ = [
     "IndirectAssayBatch",
     "IndirectAssayDoubleDiffQuad",
@@ -1060,6 +1346,8 @@ __all__ = [
     "YEAST_CONTINUOUS_UNITS",
     "YEAST_QUANT_UNITS",
     "YEAST_RANK_ONLY_UNITS",
+    "deduplicate_direct_pool_against_indirect",
+    "deduplicate_run_buckets_against_indirect",
     "default_deadband_for_unit",
     "is_rank_only_assay_unit",
     "transform_assay_value",

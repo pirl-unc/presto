@@ -36,6 +36,7 @@ from presto.training.runner_allocation import (
     compute_aux_batch_scale as compute_aux_batch_scale,
     resolve_pool_cap_limits as resolve_pool_cap_limits,
     sample_auxiliary_streams_for_step as sample_auxiliary_streams_for_step,
+    sample_fast_peptide_ms_for_step as sample_fast_peptide_ms_for_step,
     summarize_batch_input_output_coverage as summarize_batch_input_output_coverage,
 )
 from presto.training.runner_checkpoints import (
@@ -257,7 +258,9 @@ _RUN_ID_NON_HPARAM_KEYS: frozenset[str] = frozenset(
         "n_layers",
         "n_heads",
         "d_ff",
+        "d_ctx",
         "local_data_dir",
+        "comparison_panels",
         "sync_volume",
         "resume_from",
         "auto_resume",
@@ -266,7 +269,6 @@ _RUN_ID_NON_HPARAM_KEYS: frozenset[str] = frozenset(
         "use_torch_compile",
         "torch_compile_mode",
         "use_fp16_amp",
-        "protected_embargo_file",
         "hitlist_export_dir",
     }
 )
@@ -358,6 +360,7 @@ def run_presto_v6(
     local_data_dir: str = "",
     hitlist_export_dir: str = "",
     protected_embargo_file: str = "",
+    comparison_panels: str = "auto",
     sync_volume: bool = True,
     resume_from: str = "",
     auto_resume: bool = False,
@@ -372,6 +375,8 @@ def run_presto_v6(
     n_layers: int = 0,
     n_heads: int = 0,
     d_ff: int = 0,
+    d_ctx: int = 0,
+    max_length: int = 512,
     dropout: float = 0.1,
     sequence_pos_encoding: str = "rope",
     conformer_kernel_size: int = 0,
@@ -388,8 +393,11 @@ def run_presto_v6(
     thermal_residual_bound: float = 15.0,
     groove_topology_dropout_p: float = 0.15,
     aff_fluor_open_bound: float = 0.5,
+    mod_bound: float = 0.5,
     # --- Stage 2: Processing (PrestoConfig.processing) ---
     use_mechanistic_erap_module: bool = False,
+    erap_max_precursor_ext: int = 8,
+    flank_window: int = 12,
     # --- Stage 3: Presentation (PrestoConfig.presentation) ---
     bag_agg_mode: str = "logmeanexp",
     register_preserving_presentation: bool = True,
@@ -397,9 +405,11 @@ def run_presto_v6(
     loading_half_max_kd_nm_init: float = 500.0,
     # --- Stage 4: Mass Spec (PrestoConfig.mass_spec) ---
     ms_encoder_mode: str = "dedicated",
+    charge_dropout_p: float = 0.25,
     # --- Stage 5: Recognition (PrestoConfig.recognition) ---
     core_relative_recognition: bool = True,
     tcr_pep_surface_mode: str = "default",
+    n_tcr_slots: int = 16,
     # --- Optimizer & LR schedule (OptimizerConfig) ---
     optimizer_type: str = "muon_adamw",
     lr: float = 8.0e-4,
@@ -455,9 +465,6 @@ def run_presto_v6(
     include_unknown_reference_year: bool = False,
     boost_cls2_ba: bool = False,
     aff_qii_block_size: int = 0,
-    use_wave10_shards: bool = True,
-    use_wave11_shards: bool = True,
-    balanced_wave11_phys: bool = True,
     # --- Losses, FAMO & contrast weights (LossWeightsConfig) ---
     unified_famo: bool = True,
     protected_core_famo: bool = True,
@@ -552,17 +559,11 @@ def run_presto_v6(
     from presto.data.modular_sources import read_observations_parquet
     from presto.models.execution_policy import HardwareRuntimePlanner
     from presto.models.presto_v8 import (
-        BackboneConfig,
-        BindingConfig,
-        MassSpecConfig,
-        PresentationConfig,
-        PrestoConfig,
         PrestoV8,
-        ProcessingConfig,
-        RecognitionConfig,
         compile_v8_submodules,
         initialize_v8_structural_priors,
     )
+    from presto.training.train_config import TrainConfig
     from presto.training.allele_swap import AlleleSwapPool
     from presto.training.batch_negatives import (
         CausalCrossEndpointNegativeGenerator,
@@ -609,20 +610,15 @@ def run_presto_v6(
     gpu_name = hw_profile.device_name
     vram_gb = hw_profile.total_vram_gb
     backend = _detect_backend()
-    arch_dims = resolve_v6_model_config(
-        size_preset,
-        d_model=d_model,
-        n_layers=n_layers,
-        n_heads=n_heads,
-        d_ff=d_ff,
-    )
-    if str(hitlist_export_dir or "").strip():
-        use_wave10_shards = True
-        use_wave11_shards = True
-        balanced_wave11_phys = True
-        call_params["use_wave10_shards"] = True
-        call_params["use_wave11_shards"] = True
-        call_params["balanced_wave11_phys"] = True
+    train_cfg = TrainConfig.from_runner_kwargs(call_params)
+    model_cfg = train_cfg.model
+    arch_dims = {
+        "d_model": int(model_cfg.backbone.d_model),
+        "n_layers": int(model_cfg.backbone.n_layers),
+        "n_heads": int(model_cfg.backbone.n_heads),
+        "d_ff": int(model_cfg.backbone.d_ff),
+        "d_ctx": int(model_cfg.backbone.d_ctx),
+    }
     if bool(stratified_primary_sampling):
         strat_mode_norm = str(primary_stratify_mode or "exogenous").strip().lower()
         if strat_mode_norm not in ("exogenous", "legacy"):
@@ -795,16 +791,25 @@ def run_presto_v6(
                     hl_rel_files,
                 )
             )
-    val_stage_jobs = [
-        ("allele_cat", f"{PPV_EXP_NAME}/inputs/allele_catalog.json", None),
-        ("ppv_suite", f"{PPV_EXP_NAME}/inputs/part_b_proteome_decoy_suite.json.gz", None),
-        ("aff_val", f"{VAL_PARQUET_VOL_DIR}/affinity-validation.parquet", None),
-        ("hl_val", f"{VAL_PARQUET_VOL_DIR}/purified-half_life-validation.parquet", None),
-        ("tc_val", f"{VAL_PARQUET_VOL_DIR}/tcell-val.parquet", None),
-    ]
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        fetched_v = list(pool.map(lambda x: (x[0], _fetch(x[1], x[2])), val_stage_jobs))
-    paths = dict(fetched_v)
+    from presto.training.preflight import (
+        format_stream_supervision_status,
+        resolve_external_comparison_panels,
+    )
+
+    ext_paths, ext_panels_manifest, ext_missing = resolve_external_comparison_panels(
+        comparison_panels,
+        release_dir=hl_staged_dir,
+        local_root=local_root,
+        mounted_vol=mounted_vol,
+        fetch_fn=(lambda rel: _fetch(rel, None)) if _get_modal_volume() is not None else None,
+        release_export_spec=hl_export_spec,
+    )
+    if ext_missing:
+        raise FileNotFoundError(
+            "Missing explicitly requested comparison panel resource(s) (#311):\n  - "
+            + "\n  - ".join(ext_missing)
+        )
+    paths = dict(ext_paths)
     if (hl_staged_dir / "proteins.parquet").is_file():
         paths["proteome"] = hl_staged_dir / "proteins.parquet"
     elif (hl_staged_dir / "proteomes.parquet").is_file():
@@ -825,14 +830,14 @@ def run_presto_v6(
         except Exception:  # noqa: BLE001
             pass
     print(f"[v6] Using Hitlist v2 open_release: {hl_staged_dir}", flush=True)
-    try:
-        paths["xsp_val"] = _fetch(f"{WAVE9B_VOL_DIR}/wave9b_cross_species_val_v2.parquet", None)
-    except Exception:  # noqa: BLE001
-        paths["xsp_val"] = _fetch(f"{WAVE9B_VOL_DIR}/wave9b_cross_species_val_v1.parquet", None)
     exp_stab_val_rows: list[Observation] = []
-    # Include the canonical read-only expanded stability eval parquet directory as final fallback
-    # so standalone Hitlist v15/v16+ runs always report Expanded Class I Half-Life (n=1,214) &
-    # Jappe Td50 (n=400) online without touching any legacy training shards.
+    if "exp_stab_val" in paths:
+        exp_stab_val_rows = read_observations_parquet(paths["exp_stab_val"])
+        print(
+            f"[v6] Loaded expanded stability validation panel: "
+            f"{len(exp_stab_val_rows):,} rows (from {paths['exp_stab_val']})",
+            flush=True,
+        )
     _aux_asset_dirs: list[str] = []
     for _cand_dir in (
         hl_export_spec,
@@ -841,18 +846,6 @@ def run_presto_v6(
         _cs = str(_cand_dir or "").strip()
         if _cs and _cs not in _aux_asset_dirs:
             _aux_asset_dirs.append(_cs)
-    for _ad in _aux_asset_dirs:
-        try:
-            p_exp_stab = _fetch(f"{_ad}/expanded_stability_val.parquet", None)
-            exp_stab_val_rows = read_observations_parquet(p_exp_stab)
-            print(
-                f"[v6] Loaded expanded stability validation panel: "
-                f"{len(exp_stab_val_rows):,} rows (from {_ad})",
-                flush=True,
-            )
-            break
-        except Exception:  # noqa: BLE001
-            continue
     source_expr_idx = None
     if bool(use_source_expression):
         from presto.data.hitlist_v2_loader import (
@@ -899,13 +892,24 @@ def run_presto_v6(
             )
     print(f"[v6] Staged all shards & val suites in {time.monotonic() - t0:.1f}s", flush=True)
 
-    # Validate Part B schema upfront before wasting GPU time (#203)
-    allele_cat = json.loads(paths["allele_cat"].read_text(encoding="utf-8"))
-    with gzip.open(paths["ppv_suite"], "rt", encoding="utf-8") as fh:
-        ppv_suite = json.load(fh)
-    part_b_check = validate_part_b_suite(ppv_suite, allele_cat, include_999=True)
-    _, ppv_mhc_sha256 = resolve_part_b_inputs(ppv_suite, allele_cat)
-    print(f"[v6] Verified Part B suite: {part_b_check} MHC sha256={ppv_mhc_sha256}", flush=True)
+    # Validate Part B schema upfront when staged (#203, #311)
+    allele_cat: dict[str, Any] | None = None
+    ppv_suite: dict[str, Any] | None = None
+    ppv_mhc_sha256: str | None = None
+    if "allele_cat" in paths and "ppv_suite" in paths:
+        allele_cat = json.loads(paths["allele_cat"].read_text(encoding="utf-8"))
+        with gzip.open(paths["ppv_suite"], "rt", encoding="utf-8") as fh:
+            ppv_suite = json.load(fh)
+        assert allele_cat is not None and ppv_suite is not None
+        part_b_check = validate_part_b_suite(ppv_suite, allele_cat, include_999=True)
+        _, ppv_mhc_sha256 = resolve_part_b_inputs(ppv_suite, allele_cat)
+        print(f"[v6] Verified Part B suite: {part_b_check} MHC sha256={ppv_mhc_sha256}", flush=True)
+    else:
+        print(
+            f"[v6] Historical Part B panel not staged (comparison_panels={comparison_panels!r}); "
+            "running with native Hitlist v2 evaluation.",
+            flush=True,
+        )
 
     # Load stratified training pools with explicit loaded/skipped/stalk-coverage telemetry (#213)
     # Enrich unique MHC entries ONCE per shard with 4-domain stalks + species metadata.
@@ -943,7 +947,7 @@ def run_presto_v6(
     qual_bind_ii: ArrowObservationPool | None = None
     _aff_q_eps = frozenset(("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50", "affinity_mixed"))
     _aff_q_method_matched_eps = frozenset(("ic50", "kd", "ec50", "kd_via_ic50", "kd_via_ec50"))
-    xsp_val_rows = read_observations_parquet(paths["xsp_val"])
+    xsp_val_rows = read_observations_parquet(paths["xsp_val"]) if "xsp_val" in paths else []
 
     assert hl_staged_dir is not None
     from presto.data.embargo import ClassSeparatedProtectedIndex
@@ -971,13 +975,11 @@ def run_presto_v6(
     else:
         c1_val_peps: set[str] = set()
         c2_val_peps: set[str] = set()
-        for v_obs in (
-            read_observations_parquet(paths["aff_val"])
-            + read_observations_parquet(paths["hl_val"])
-            + read_observations_parquet(paths["tc_val"])
-            + xsp_val_rows
-            + exp_stab_val_rows
-        ):
+        _runtime_val_obs: list[Observation] = list(xsp_val_rows) + list(exp_stab_val_rows)
+        for _vk in ("aff_val", "hl_val", "tc_val"):
+            if _vk in paths:
+                _runtime_val_obs.extend(read_observations_parquet(paths[_vk]))
+        for v_obs in _runtime_val_obs:
             cls_v = (
                 (v_obs.mhc[0].class_override or v_obs.mhc[0].mhc_class or "I") if v_obs.mhc else "I"
             )
@@ -985,11 +987,12 @@ def run_presto_v6(
                 c2_val_peps.add(v_obs.peptide.upper())
             else:
                 c1_val_peps.add(v_obs.peptide.upper())
-        for cls_k, entries in (ppv_suite.get("classes") or {}).items():
-            dst_s = c2_val_peps if str(cls_k).upper() == "II" else c1_val_peps
-            for ent in (entries or {}).values():
-                for p_s in ent.get("positives") or ():
-                    dst_s.add(str(p_s).upper())
+        if ppv_suite is not None:
+            for cls_k, entries in (ppv_suite.get("classes") or {}).items():
+                dst_s = c2_val_peps if str(cls_k).upper() == "II" else c1_val_peps
+                for ent in (entries or {}).values():
+                    for p_s in ent.get("positives") or ():
+                        dst_s.add(str(p_s).upper())
         hl_protected = ClassSeparatedProtectedIndex(
             cls1_peptides=c1_val_peps,
             cls2_peptides=c2_val_peps,
@@ -1410,22 +1413,18 @@ def run_presto_v6(
             if nk_tr.has_column("run_group_id")
             else list(nk_tr.group_views_by_columns(("source", "endpoint")))
         )
-    # Keep w10_qabund_buckets empty when run-grouped qMS buckets are active so
-    # quantitative_ms_abundance is owned by ONE unified run-grouped pool.
+    # Keep w10_qabund_buckets empty because quantitative_ms_abundance is owned by ONE
+    # unified run-grouped pool in Hitlist v2 (#306).
     qa_tr = hl_train.streams.get("quantitative_ms_abundance") or empty_arrow_pool(
         "quantitative_ms_abundance"
     )
-    if not use_wave11_shards:
-        w10_qabund_val = _cap_val_obs(hl_val.streams.get("quantitative_ms_abundance"), 12_000)
-        if len(qa_tr) > 0:
-            w10_qabund_buckets = list(qa_tr.group_views_by_columns(("source", "endpoint")))
     print(
         f"[v6] Hitlist v2 holistic pools loaded: "
         f"yeast={len(y_tr):,}/{len(w10_yeast_val):,} ({len(w10_yeast_buckets)} strata) "
         f"ms1_pos/neg={len(w10_ms1_pos):,}/{len(w10_ms1_neg):,} (val={len(w10_ms1_val):,}) "
         f"nk={len(nk_tr):,}/{len(w10_nk_val):,} "
         f"qabund_w10={len(w10_qabund_buckets)}b/{len(w10_qabund_val):,} "
-        f"(qms_total={len(qa_tr):,}, run_grouped_via_w11={bool(use_wave11_shards)})",
+        f"(qms_total={len(qa_tr):,}, run_grouped_via_w11=True)",
         flush=True,
     )
 
@@ -1514,25 +1513,19 @@ def run_presto_v6(
         hl_train.contrasts_table,
         split="train",
         protected=hl_protected,
-        split_policy="presto_canonical_embargo",
+        split_policy="hitlist_native",
     )
     hl_val_ctr = hl_val.contrasts_table
-    # Fail fast if any validation DIA/DDA comparison references a training qMS row (#271)
+    # Fail fast with table-qualified IDs if any native validation DIA/DDA comparison references
+    # a training qMS observation (#271, #308). Never fall back to carving training contrasts!
     _w11_tr_store_tbl = getattr(getattr(w11_tr, "_row_store", None), "_table", None)
+    _tr_obs_ids: list[str] = []
     if (
         _w11_tr_store_tbl is not None
         and "observation_id" in _w11_tr_store_tbl.schema.names
         and int(_w11_tr_store_tbl.num_rows) > 0
     ):
         _tr_obs_ids = _w11_tr_store_tbl["observation_id"].to_pylist()
-        assert_no_cross_partition_contrast_leaks(
-            _tr_obs_ids,
-            hl_train.contrasts_table,
-            contrast_split="validation",
-            contrast_types=("dia_vs_dda",),
-            split_policy="presto_canonical_embargo",
-            protected=hl_protected,
-        )
         if hl_val_ctr is not None:
             assert_no_cross_partition_contrast_leaks(
                 _tr_obs_ids,
@@ -1548,17 +1541,45 @@ def run_presto_v6(
             split="validation",
             split_policy="hitlist_native",
             allow_test_split=False,
+            forbidden_obs_ids=_tr_obs_ids,
         )
         if hl_val_ctr is not None
         else []
     )
     if not w11_diadda_val:
-        w11_diadda_val_src = "presto_canonical_embargo"
-        w11_diadda_val = extract_dia_vs_dda_pairs_from_contrasts(
-            hl_train.contrasts_table,
-            split="validation",
-            split_policy="presto_canonical_embargo",
-        )
+        w11_diadda_val_src = "unavailable_no_disjoint_val"
+    dia_vs_dda_audit = {
+        "selected_validation_source": w11_diadda_val_src,
+        "train_pairs": len(w11_diadda_train),
+        "val_pairs": len(w11_diadda_val),
+        "train_qms_ids_checked": len(_tr_obs_ids),
+        "val_raw_arm_ids_sample": (
+            [
+                {
+                    "obs_id_a": str(a or ""),
+                    "obs_id_b": str(b or ""),
+                    "qualified_obs_id_a": str(qa or ""),
+                    "qualified_obs_id_b": str(qb or ""),
+                }
+                for a, b, qa, qb in list(
+                    zip(
+                        hl_val_ctr["obs_id_a"].to_pylist()[:5],
+                        hl_val_ctr["obs_id_b"].to_pylist()[:5],
+                        hl_val_ctr["qualified_obs_id_a"].to_pylist()[:5],
+                        hl_val_ctr["qualified_obs_id_b"].to_pylist()[:5],
+                        strict=False,
+                    )
+                )
+            ]
+            if (
+                hl_val_ctr is not None
+                and int(hl_val_ctr.num_rows) > 0
+                and {"obs_id_a", "obs_id_b", "qualified_obs_id_a", "qualified_obs_id_b"}
+                <= set(hl_val_ctr.schema.names)
+            )
+            else []
+        ),
+    }
     # Release validation export & contrasts table now that all extracts are built
     hl_val = None
     hl_train.contrasts_table = None
@@ -1843,6 +1864,85 @@ def run_presto_v6(
         cyclic_without_replacement=_cyc,
         seed=int(seed) + 510,
     )
+    # Targeted observation-ID deduplication against active indirect comparison groups (#307).
+    # Unrelated endpoints (e.g. peptide microarrays), singletons, and censored-only samples
+    # are NEVER dropped just because an indirect weight is nonzero.
+    from presto.data.indirect_assay_pairs import (
+        deduplicate_direct_pool_against_indirect,
+        deduplicate_run_buckets_against_indirect,
+    )
+
+    indirect_dedup_reconciliation: dict[str, Any] = {}
+    if bool(dedup_indirect_raw_streams):
+        if indirect_assay_sampler is not None:
+            _y_cov = indirect_assay_sampler.covered_yeast_observation_ids(
+                groups=bool(
+                    float(indirect_yeast_offset_weight) > 0.0
+                    or float(indirect_yeast_rank_gauss_weight) > 0.0
+                ),
+                within_sample=bool(float(indirect_yeast_rank_weight) > 0.0),
+                double_diff=bool(float(indirect_yeast_double_diff_weight) > 0.0),
+            )
+            w10_yeast_buckets, indirect_dedup_reconciliation["yeast_display_binding"] = (
+                deduplicate_run_buckets_against_indirect(
+                    w10_yeast_buckets, _y_cov, stream_name="yeast_display_binding"
+                )
+            )
+            _nk_cov = indirect_assay_sampler.covered_nk_observation_ids(
+                groups=bool(float(indirect_nk_rank_gauss_weight) > 0.0),
+                within_sample=bool(float(indirect_nk_rank_weight) > 0.0),
+                double_diff=bool(float(indirect_nk_double_diff_weight) > 0.0),
+            )
+            w10_nk_buckets, indirect_dedup_reconciliation["nk_receptor_binding"] = (
+                deduplicate_run_buckets_against_indirect(
+                    w10_nk_buckets, _nk_cov, stream_name="nk_receptor_binding"
+                )
+            )
+        if indirect_ms_sampler is not None:
+            _qms_cov = indirect_ms_sampler.covered_mhc_observation_ids(
+                groups=bool(
+                    float(indirect_ms_offset_tobit_weight) > 0.0
+                    or float(indirect_ms_rank_gauss_weight) > 0.0
+                ),
+                same_protein=bool(float(indirect_ms_mhc_same_protein_weight) > 0.0),
+                within_sample=bool(
+                    float(indirect_ms_rank_weight) > 0.0 or float(indirect_ms_huber_weight) > 0.0
+                ),
+                double_diff=bool(float(indirect_ms_double_diff_weight) > 0.0),
+                asymmetric_lod=bool(float(indirect_ms_asymmetric_lod_weight) > 0.0),
+            )
+            w10_qabund_buckets, indirect_dedup_reconciliation["qabund_w10"] = (
+                deduplicate_run_buckets_against_indirect(
+                    w10_qabund_buckets, _qms_cov, stream_name="quantitative_ms_abundance_w10"
+                )
+            )
+            if _qms_cov and w11_run_buckets:
+                _dedup_w11_runs: list[tuple[ArrowPoolView, ArrowPoolView, ArrowPoolView]] = []
+                _qms_b_before = sum(len(rb) for rb, _, _ in w11_run_buckets)
+                _qms_b_removed = 0
+                for rb, obs_r, lod_r in w11_run_buckets:
+                    rb_f, rec_rb = deduplicate_direct_pool_against_indirect(
+                        rb, _qms_cov, stream_name="quantitative_ms_abundance"
+                    )
+                    _qms_b_removed += int(rec_rb["removed_overlap"])
+                    if len(rb_f) > 0:
+                        obs_f, _ = deduplicate_direct_pool_against_indirect(
+                            obs_r, _qms_cov, stream_name="quantitative_ms_abundance_obs"
+                        )
+                        lod_f, _ = deduplicate_direct_pool_against_indirect(
+                            lod_r, _qms_cov, stream_name="quantitative_ms_abundance_lod"
+                        )
+                        _dedup_w11_runs.append((rb_f, obs_f, lod_f))
+                w11_run_buckets = _dedup_w11_runs
+                indirect_dedup_reconciliation["quantitative_ms_abundance"] = {
+                    "stream": "quantitative_ms_abundance",
+                    "before": _qms_b_before,
+                    "covered_ids_provided": len(_qms_cov),
+                    "removed_overlap": _qms_b_removed,
+                    "retained_direct": sum(len(rb) for rb, _, _ in w11_run_buckets),
+                    "buckets_after": len(w11_run_buckets),
+                }
+
     yeast_pool = StratifiedCyclicPool(
         w10_yeast_buckets,
         stream_name="yeast_display_binding",
@@ -2212,10 +2312,13 @@ def run_presto_v6(
                 "train_mhc_groove_overlap_rows": xp.get("train_mhc_groove_overlap_rows"),
             }
 
-    corpus_manifest = {
+    corpus_manifest: dict[str, Any] = {
         "run_id": run_id,
         "ppv_mhc_sha256": ppv_mhc_sha256,
         "biology_sequence_catalog": biology_catalog_receipt,
+        "external_comparison_panels": ext_panels_manifest,
+        "dia_vs_dda_audit": dia_vs_dda_audit,
+        "indirect_dedup_reconciliation": indirect_dedup_reconciliation,
         "corpus_mode": CORPUS_MODE,
         "exact_microbatch_parity": True,
         "stability_quarantine_enabled": True,
@@ -2223,28 +2326,30 @@ def run_presto_v6(
         "stability_quarantined_1014192_194": n_stab_quarantined,
         "stability_merge_receipt": stab_merge_receipt,
         "staged_pools": pool_stats,
-        "wave9_adapters_status": {
-            "quantitative_apc_contrasts_v2": (
-                f"staged_and_supervised ({len(quant_apc_rows):,} rows)"
-            ),
-            "mechanistic_processing_v1": f"staged_and_supervised ({len(mech_proc_rows):,} rows)",
-            "bulk_proteomics_4enzyme_v1": f"staged_and_supervised ({len(bulk_rows):,} rows)",
-            "wave9b_q1_direct_cleavage_v1": (
-                f"staged_and_supervised (train={len(q1_proc_train):,}, val={len(q1_proc_val):,})"
-            ),
-            "wave9b_cross_species_val": (
-                f"evaluated ({paths['xsp_val'].name}, {len(xsp_val_rows):,} rows)"
-            ),
-            "proteometools_ms1": "pending_upstream_staging",
-        },
+        "stream_supervision_reconciliation": {},
         "holdout_coverage": {
-            "part_b_proteome_decoy_ppv": "evaluated (Pres + Pure-Physics + MS_Obs + per-allele)",
-            "affinity_validation_isolated": "evaluated",
-            "purified_half_life_clean74": "evaluated",
-            "tcell_validation_isolated": "evaluated (4 distinct assay-family heads)",
-            "mechanistic_ko_and_cys_audit": "evaluated",
-            "out_of_protein_holdout": "evaluated (Q1 direct proteasome/TAP cleavage)",
-            "cross_species_holdout": xsp_cohort_meta,
+            "part_b_proteome_decoy_ppv": (
+                "pending" if ppv_suite is not None else "disabled_not_staged"
+            ),
+            "affinity_validation_isolated": (
+                "pending" if "aff_val" in paths else "disabled_not_staged"
+            ),
+            "purified_half_life_clean74": (
+                "pending" if "hl_val" in paths else "disabled_not_staged"
+            ),
+            "tcell_validation_isolated": (
+                "pending" if "tc_val" in paths else "disabled_not_staged"
+            ),
+            "mechanistic_ko_and_cys_audit": (
+                "pending" if ppv_suite is not None else "disabled_not_staged"
+            ),
+            "out_of_protein_holdout": "pending" if len(q1_proc_val) > 0 else "empty",
+            "cross_species_holdout": (
+                {"status": "pending", "cohorts": xsp_cohort_meta}
+                if xsp_val_rows
+                else "disabled_not_staged"
+            ),
+            "paired_dia_vs_dda_val": ("pending" if len(w11_diadda_val) > 0 else w11_diadda_val_src),
             "out_of_lab_holdout": "not_implemented",
         },
     }
@@ -2259,8 +2364,8 @@ def run_presto_v6(
         protected_core_famo=bool(protected_core_famo),
         boost_class2_affinity=bool(boost_cls2_ba),
         include_untyped_elution_ms=bool(untyped_elut_pool is not None),
-        include_wave10=bool(use_wave10_shards),
-        include_wave11=bool(use_wave11_shards),
+        include_wave10=True,
+        include_wave11=True,
         stratum_temperature=float(primary_stratify_power),
         class2_affinity_block_size=max(1, int(aff_qii_block_size) or 4),
     )
@@ -2277,6 +2382,7 @@ def run_presto_v6(
         "class2_tcell_response": len(tc_ii_pool),
         "paired_tcr_recognition": len(tc_paired_pool),
         "antigen_processing_cleavage": len(q1_proc_pool),
+        "mapp_proteasome_ms": len(mapp_pool) if mapp_pool is not None else 0,
         "bulk_proteomics_digests": len(bulk_pool),
         "apc_perturbation_contrasts": len(apc_pool),
         "yeast_display_binding": len(yeast_pool),
@@ -2293,38 +2399,6 @@ def run_presto_v6(
         ),
         "pdb_crystal_registers": len(crystal_pool),
     }
-    _suppress_raw_yeast = bool(
-        dedup_indirect_raw_streams
-        and indirect_assay_sampler is not None
-        and (
-            float(indirect_yeast_offset_weight) > 0.0
-            or float(indirect_yeast_rank_weight) > 0.0
-            or float(indirect_yeast_rank_gauss_weight) > 0.0
-            or float(indirect_yeast_double_diff_weight) > 0.0
-        )
-    )
-    _suppress_raw_nk = bool(
-        dedup_indirect_raw_streams
-        and indirect_assay_sampler is not None
-        and (
-            float(indirect_nk_rank_weight) > 0.0
-            or float(indirect_nk_rank_gauss_weight) > 0.0
-            or float(indirect_nk_double_diff_weight) > 0.0
-        )
-    )
-    _suppress_raw_qms = bool(
-        dedup_indirect_raw_streams
-        and indirect_ms_sampler is not None
-        and (
-            float(indirect_ms_offset_tobit_weight) > 0.0
-            or float(indirect_ms_mhc_same_protein_weight) > 0.0
-            or float(indirect_ms_rank_weight) > 0.0
-            or float(indirect_ms_huber_weight) > 0.0
-            or float(indirect_ms_rank_gauss_weight) > 0.0
-            or float(indirect_ms_double_diff_weight) > 0.0
-            or float(indirect_ms_asymmetric_lod_weight) > 0.0
-        )
-    )
     step_allocator = RunnerBatchAllocator(
         batch_recipe,
         _pool_sizes_for_proj,
@@ -2336,9 +2410,9 @@ def run_presto_v6(
             boost_cls2_ba=bool(boost_cls2_ba),
             is_v8=True,
             use_untyped_elution_ms=bool(untyped_elut_pool is not None),
-            use_wave10_shards=bool(use_wave10_shards),
-            use_wave11_shards=bool(use_wave11_shards),
-            balanced_wave11_phys=bool(balanced_wave11_phys),
+            use_wave10_shards=True,
+            use_wave11_shards=True,
+            balanced_wave11_phys=True,
             scale_aux_with_batch_size=bool(scale_aux_with_batch_size),
             apc_batch_size=int(apc_batch_size),
             tcr_paired_batch_size=int(tcr_paired_batch_size),
@@ -2356,10 +2430,14 @@ def run_presto_v6(
             w11_phys_bucket_count=len(w11_phys_buckets),
             qad_i_rows=len(qad_sampler_i) if qad_sampler_i is not None else 0,
             qad_ii_rows=len(qad_sampler_ii) if qad_sampler_ii is not None else 0,
-            suppress_raw_yeast=_suppress_raw_yeast,
-            suppress_raw_nk=_suppress_raw_nk,
-            suppress_raw_qms=_suppress_raw_qms,
+            suppress_raw_yeast=False,
+            suppress_raw_nk=False,
+            suppress_raw_qms=False,
             aux_every_k_steps=int(aux_every_k_steps),
+            fast_peptide_ms_batch_size=int(fast_peptide_ms_batch_size),
+            fast_peptide_ms_weight=float(fast_peptide_ms_weight),
+            w10_ms1_pos_rows=len(w10_ms1_pos),
+            w10_ms1_neg_rows=len(w10_ms1_neg),
         ),
         exact_ligand_batch_size=exact_ligand_batch_size,
     )
@@ -2595,59 +2673,17 @@ def run_presto_v6(
         + _draw_seq(elut_ii, min(512, len(elut_ii)), rng, name="as_seed_ii")
     )
 
-    aff_val = read_observations_parquet(paths["aff_val"])
-    hl_val = read_observations_parquet(paths["hl_val"])
-    tc_val = [
-        enrich_tcell_observation_context(r) for r in read_observations_parquet(paths["tc_val"])
-    ]
+    aff_val = read_observations_parquet(paths["aff_val"]) if "aff_val" in paths else []
+    hl_val = read_observations_parquet(paths["hl_val"]) if "hl_val" in paths else []
+    tc_val = (
+        [enrich_tcell_observation_context(r) for r in read_observations_parquet(paths["tc_val"])]
+        if "tc_val" in paths
+        else []
+    )
 
-    eff_ms_enc = (
-        "dedicated"
-        if str(ms_encoder_mode or "dedicated") == "default"
-        else str(ms_encoder_mode or "dedicated")
-    )
-    model_cfg = PrestoConfig(
-        backbone=BackboneConfig(
-            d_model=arch_dims["d_model"],
-            n_layers=arch_dims["n_layers"],
-            n_heads=arch_dims["n_heads"],
-            d_ff=arch_dims["d_ff"],
-            dropout=float(dropout),
-            pos_encoding=str(sequence_pos_encoding or "rope"),
-            conformer_kernel_size=int(conformer_kernel_size),
-            use_qk_norm=bool(use_qk_norm),
-            use_rmsnorm=bool(use_rmsnorm),
-        ),
-        binding=BindingConfig(
-            groove_grid_mode=str(groove_grid_mode),
-            pfr_pos_mode=str(pfr_pos_mode or "default"),
-            groove_3d_contact_bias=bool(groove_3d_contact_bias),
-            direct_bilinear_rank=int(direct_bilinear_rank),
-            kd_residual_bound=float(boltzmann_kd_residual_bound),
-            half_life_residual_bound=float(half_life_kinetic_residual_bound),
-            thermal_anchor=bool(thermodynamic_thermal_anchor),
-            thermal_residual_bound=float(thermal_residual_bound),
-            groove_topology_dropout_p=float(groove_topology_dropout_p),
-            aff_fluor_open_bound=float(aff_fluor_open_bound),
-        ),
-        processing=ProcessingConfig(
-            mechanistic_erap=bool(use_mechanistic_erap_module),
-        ),
-        presentation=PresentationConfig(
-            bag_agg_mode=str(bag_agg_mode or "logmeanexp"),
-            register_preserving=bool(register_preserving_presentation),
-            wt_delta_bound=float(pres_wt_delta_bound),
-            loading_half_max_kd_nm=float(loading_half_max_kd_nm_init),
-        ),
-        mass_spec=MassSpecConfig(
-            encoder_mode=eff_ms_enc,
-        ),
-        recognition=RecognitionConfig(
-            core_relative=bool(core_relative_recognition),
-            tcr_surface_mode=str(tcr_pep_surface_mode or "default"),
-        ),
-    )
     model: Any = PrestoV8(model_cfg).to(device)
+    # Resolved PrestoConfig including groove_grid_slots & q5_rim_slots (#305)
+    model_cfg = model.config
     opt: Any = build_v8_optimizer(
         model,
         optimizer_type=str(optimizer_type),
@@ -2807,6 +2843,84 @@ def run_presto_v6(
             max_weight=0.58,
         )
 
+    train_exec_plan = HardwareRuntimePlanner.plan_training(
+        model,
+        hardware=hw_profile,
+        allow_fp16=bool(use_fp16_amp),
+        uses_shared_bank=bool(use_shared_bank_negatives),
+    )
+    can_bf16 = bool(train_exec_plan.use_bf16)
+    use_fp16_cuda = bool(train_exec_plan.use_fp16)
+    grad_scaler = torch.amp.GradScaler("cuda") if train_exec_plan.use_grad_scaler else None
+    amp_mode_str = "bf16" if can_bf16 else ("fp16+GradScaler" if use_fp16_cuda else "fp32")
+
+    from presto.data.hitlist_v2_cache import _hash_protected_embargo
+    import hashlib as _hashlib
+
+    _manifest_p_fp = hl_staged_dir / "manifest.json"
+    _manifest_digest_fp = (
+        _hashlib.sha256(_manifest_p_fp.read_bytes()).hexdigest()
+        if _manifest_p_fp.is_file()
+        else "missing"
+    )
+    _embargo_digest_fp = _hash_protected_embargo(hl_protected)
+    continuation_fingerprint: dict[str, Any] = {
+        "run_id": run_id,
+        "manifest_sha256": _manifest_digest_fp,
+        "embargo_sha256": _embargo_digest_fp,
+        "model_config": model.config.to_dict(),
+        "train_config": train_cfg.to_dict(),
+    }
+
+    _stateful_samplers: dict[str, Any] = {
+        "cyclic_decks": cyclic_decks,
+        "elut_i_mono_div": elut_i_mono_div,
+        "elut_i_multi_div": elut_i_multi_div,
+        "aff_qi_div": aff_qi_div,
+        "aff_li_div": aff_li_div,
+        "aff_qii_div": aff_qii_div,
+        "aff_lii_div": aff_lii_div,
+        "untyped_elut_pool": untyped_elut_pool,
+        "stab_pool": stab_pool,
+        "tc_i_pool": tc_i_pool,
+        "tc_ii_pool": tc_ii_pool,
+        "tc_paired_pool": tc_paired_pool,
+        "q1_proc_pool": q1_proc_pool,
+        "mapp_pool": mapp_pool,
+        "bulk_pool": bulk_pool,
+        "apc_pool": apc_pool,
+        "yeast_pool": yeast_pool,
+        "nk_pool": nk_pool,
+        "qabund_pool": qabund_pool,
+        "w11_rt_pool": w11_rt_pool,
+        "w11_im_pool": w11_im_pool,
+        "w11_phys_all_pool": w11_phys_all_pool,
+        "w11_diadda_pool": w11_diadda_pool,
+        "w11_run_deck_pool": w11_run_deck_pool,
+        "crystal_pool": crystal_pool,
+        "nested_sampler": nested_sampler,
+        "qad_sampler_i": qad_sampler_i,
+        "qad_sampler_ii": qad_sampler_ii,
+        "indirect_ms_sampler": indirect_ms_sampler,
+        "indirect_assay_sampler": indirect_assay_sampler,
+    }
+    if elut_ii_div is not None:
+        for _ek, _ev in elut_ii_div.items():
+            _stateful_samplers[f"elut_ii_div.{_ek}"] = _ev
+
+    def _capture_sampler_states() -> dict[str, Any]:
+        out_s: dict[str, Any] = {}
+        for _sk, _so in _stateful_samplers.items():
+            if _so is not None and callable(getattr(_so, "state_dict", None)):
+                out_s[_sk] = _so.state_dict()
+        return out_s
+
+    def _restore_sampler_states(saved_s: Mapping[str, Any]) -> None:
+        for _sk, _sd in saved_s.items():
+            _so = _stateful_samplers.get(_sk)
+            if _so is not None and callable(getattr(_so, "load_state_dict", None)):
+                _so.load_state_dict(_sd)
+
     start_step = 0
     val_hist: list[dict[str, Any]] = []
     eff_resume_from, _, did_auto_resume = resolve_auto_resume_checkpoint(
@@ -2817,14 +2931,6 @@ def run_presto_v6(
         auto_resume=bool(auto_resume),
     )
     if did_auto_resume:
-        telem_local = out_dir / "telemetry.jsonl"
-        if not telem_local.is_file():
-            try:
-                pulled_telem = _fetch(f"{vol_out_prefix}/telemetry.jsonl", force_refresh=True)
-                if pulled_telem.is_file() and pulled_telem.stat().st_size > 0:
-                    telem_local.write_bytes(pulled_telem.read_bytes())
-            except Exception:
-                pass
         print(
             f"[v6] auto_resume: found existing checkpoint {eff_resume_from} for run_id={run_id}",
             flush=True,
@@ -2841,12 +2947,34 @@ def run_presto_v6(
             if Path(eff_resume_from).is_file()
             else _fetch(eff_resume_from, force_refresh=True)
         )
+        restored_samplers: dict[str, Any] = {}
         start_step, val_hist, prev_rid = restore_v6_checkpoint(
-            ckpt_file, model=model, optimizer=opt, famo=famo, rng=rng, device=device, ema=ema
+            ckpt_file,
+            model=model,
+            optimizer=opt,
+            famo=famo,
+            rng=rng,
+            device=device,
+            ema=ema,
+            expected_fingerprint=continuation_fingerprint,
+            scaler=grad_scaler,
+            sampler_state_out=restored_samplers,
         )
+        if restored_samplers:
+            _restore_sampler_states(restored_samplers)
+        if did_auto_resume:
+            telem_local = out_dir / "telemetry.jsonl"
+            if not telem_local.is_file():
+                try:
+                    pulled_telem = _fetch(f"{vol_out_prefix}/telemetry.jsonl", force_refresh=True)
+                    if pulled_telem.is_file() and pulled_telem.stat().st_size > 0:
+                        telem_local.write_bytes(pulled_telem.read_bytes())
+                except Exception:
+                    pass
         print(
             f"[v6] Full continuation resume from {eff_resume_from} (prev_run_id={prev_rid}) "
-            f"at step={start_step} (restored {len(val_hist)} val checkpoints)",
+            f"at step={start_step} (restored {len(val_hist)} val checkpoints, "
+            f"{len(restored_samplers)} stateful samplers)",
             flush=True,
         )
     elif warm_start_from:
@@ -2862,11 +2990,12 @@ def run_presto_v6(
             famo=None,
             rng=None,
             device=device,
+            ema=ema,
             weights_only_warm_start=True,
         )
         print(
             f"[v6] Weights-only warm start from {warm_start_from} (source_run_id={prev_rid}) "
-            f"under fresh run_id={run_id}",
+            f"under fresh run_id={run_id} (EMA reset to loaded weights, updates=0)",
             flush=True,
         )
 
@@ -2880,20 +3009,9 @@ def run_presto_v6(
         f"[v6] Built {arch_lbl} preset={size_preset} ({n_params:,} params, zero sidecars)",
         flush=True,
     )
-
-    train_exec_plan = HardwareRuntimePlanner.plan_training(
-        model,
-        hardware=hw_profile,
-        allow_fp16=bool(use_fp16_amp),
-        uses_shared_bank=bool(use_shared_bank_negatives),
-    )
-    can_bf16 = bool(train_exec_plan.use_bf16)
-    use_fp16_cuda = bool(train_exec_plan.use_fp16)
-    grad_scaler = torch.amp.GradScaler("cuda") if train_exec_plan.use_grad_scaler else None
-    amp_mode_str = "bf16" if can_bf16 else ("fp16+GradScaler" if use_fp16_cuda else "fp32")
     print(f"[v6] Execution plan: {train_exec_plan.summary()}", flush=True)
     print(
-        f"[v6] AMP precision={amp_mode_str} wave11={bool(use_wave11_shards)}",
+        f"[v6] AMP precision={amp_mode_str} wave11=True",
         flush=True,
     )
     # Build unique 4-domain MHC catalog in O(1) directly from Arrow shard metadata!
@@ -3030,6 +3148,7 @@ def run_presto_v6(
             qad_sampler_ii=qad_sampler_ii,
             w10_ms1_pos=w10_ms1_pos,
             w10_ms1_neg=w10_ms1_neg,
+            mapp_pool=mapp_pool,
             draw_seq_fn=_draw_seq,
             quant_allele_diff_hard_frac=float(quant_allele_diff_hard_frac),
             sample_aux_contrasts=run_aux_step,
@@ -3184,11 +3303,6 @@ def run_presto_v6(
                 else _draw_seq(elut_ii, n_e2_req, rng, name="elut_ii")
             )
         bulk_batch = bulk_pool.sample(rng, n_bulk) if n_bulk > 0 else []
-        mapp_batch = (
-            mapp_pool.sample(rng, min(len(mapp_pool), max(8, n_proc // 2)))
-            if (mapp_pool is not None and len(mapp_pool) > 0 and n_proc > 0)
-            else []
-        )
         untyped_batch = (
             untyped_elut_pool.sample(rng, n_elut_untyped)
             if (untyped_elut_pool is not None and n_elut_untyped > 0)
@@ -3270,7 +3384,6 @@ def run_presto_v6(
             + (tc_i_pool.sample(rng, n_tc_i) if n_tc_i > 0 else [])
             + (tc_ii_pool.sample(rng, n_tc_ii) if n_tc_ii > 0 else [])
             + (q1_proc_pool.sample(rng, n_proc) if n_proc > 0 else [])
-            + mapp_batch
             + bulk_batch
             + aux_draws["raw_aux"]
         )
@@ -3330,45 +3443,20 @@ def run_presto_v6(
             if (run_aux_step and indirect_assay_sampler is not None and stg["enable_q0"])
             else None
         )
-        fast_peptide_ms_rows: list[Observation] = []
-        n_fp_req = int(fast_peptide_ms_batch_size)
-        if n_fp_req > 0:
-            n_fp_bulk_pos = (
-                min(len(bulk_pool), max(1, int(round(n_fp_req * 0.14))))
-                if len(bulk_pool) > 0
-                else 0
-            )
-            if n_fp_bulk_pos > 0:
-                fp_bulk_pos = bulk_pool.sample(rng, n_fp_bulk_pos)
-                fast_peptide_ms_rows.extend(
-                    otf.augment_batch(fp_bulk_pos, rng, step=elut_step, total_steps=elut_total)
-                )
-            n_fp_rt = (
-                min(len(w11_rt_pool), max(0, int(round(n_fp_req * 0.24))))
-                if len(w11_rt_pool) > 0
-                else 0
-            )
-            if n_fp_rt > 0:
-                fast_peptide_ms_rows.extend(w11_rt_pool.sample(rng, n_fp_rt))
-            n_fp_im = (
-                min(len(w11_im_pool), max(0, int(round(n_fp_req * 0.24))))
-                if len(w11_im_pool) > 0
-                else 0
-            )
-            if n_fp_im > 0:
-                fast_peptide_ms_rows.extend(w11_im_pool.sample(rng, n_fp_im))
-            n_fp_ms1_h = (
-                min(len(w10_ms1_pos), len(w10_ms1_neg), max(0, int(round(n_fp_req * 0.05))))
-                if (w10_ms1_pos and w10_ms1_neg)
-                else 0
-            )
-            if n_fp_ms1_h > 0:
-                fast_peptide_ms_rows.extend(
-                    _draw_seq(w10_ms1_pos, n_fp_ms1_h, rng, name="fp_ms1_p")
-                )
-                fast_peptide_ms_rows.extend(
-                    _draw_seq(w10_ms1_neg, n_fp_ms1_h, rng, name="fp_ms1_n")
-                )
+        fp_out = sample_fast_peptide_ms_for_step(
+            alloc,
+            rng=rng,
+            bulk_pool=bulk_pool,
+            w11_rt_pool=w11_rt_pool,
+            w11_im_pool=w11_im_pool,
+            w10_ms1_pos=w10_ms1_pos,
+            w10_ms1_neg=w10_ms1_neg,
+            draw_seq_fn=_draw_seq,
+            augment_bulk_fn=lambda rows_b: otf.augment_batch(
+                rows_b, rng, step=elut_step, total_steps=elut_total
+            ),
+        )
+        fast_peptide_ms_rows: list[Observation] = list(fp_out["rows"])
         shared_bank_cpu = (
             sb_engine.build_collated_bank(
                 batch,
@@ -3467,8 +3555,23 @@ def run_presto_v6(
             "fast_peptide_ms_collated": fast_peptide_ms_collated_cpu,
             "run_aux_step": bool(run_aux_step),
             "aux_weight_mult": float(min(aux_k, 4)) if run_aux_step else 0.0,
+            "fast_ms_raw_n": len(fp_out["raw_rows"]),
+            "fast_ms_aug_added": int(fp_out["augmented_rows_added"]),
             "rng_state": rng.getstate(),
+            "committed_rng_state": {
+                "py": rng.getstate(),
+                "np": np.random.get_state(),
+            },
+            "committed_sampler_state": _capture_sampler_states(),
         }
+
+    supervised_step_counts: dict[str, int] = {
+        "total_batches": 0,
+        "raw_batch_rows": 0,
+        "apc_rows": 0,
+        "fast_ms_raw_rows": 0,
+        "fast_ms_augmented_rows": 0,
+    }
 
     def _run_gpu_step(step: int, payload: dict[str, Any], wait_ms: float) -> None:
         nonlocal micro_cap
@@ -3493,6 +3596,16 @@ def run_presto_v6(
         fast_peptide_ms_collated = payload.get("fast_peptide_ms_collated")
         aux_w_mult = float(payload.get("aux_weight_mult", 1.0))
         step_rng_state = payload["rng_state"]
+        committed_rng_state = payload.get("committed_rng_state")
+        committed_sampler_state = payload.get("committed_sampler_state")
+        supervised_step_counts["total_batches"] += 1
+        supervised_step_counts["raw_batch_rows"] += len(batch)
+        supervised_step_counts["apc_rows"] += len(apc_batch)
+        if float(fast_peptide_ms_weight) > 0.0 and fast_peptide_ms_rows:
+            supervised_step_counts["fast_ms_raw_rows"] += int(payload.get("fast_ms_raw_n", 0))
+            supervised_step_counts["fast_ms_augmented_rows"] += int(
+                payload.get("fast_ms_aug_added", 0)
+            )
 
         if step == start_step + 1:
             from presto.data.integrity_gates import (
@@ -3784,13 +3897,17 @@ def run_presto_v6(
                 run_id=run_id,
                 run_name=run_name,
                 size_preset=size_preset,
-                model_config=model_cfg.to_dict(),
+                model_config=model.config.to_dict(),
                 model=model,
                 optimizer=opt,
                 famo=famo,
                 rng=ckpt_rng,
                 val_history=val_hist,
                 ema=ema,
+                sampler_state=committed_sampler_state,
+                scaler=grad_scaler,
+                continuation_fingerprint=continuation_fingerprint,
+                committed_rng_state=committed_rng_state,
             )
             _sync([telem_path, val_path, ckpt_p] if include_val else [telem_path, ckpt_p])
 
@@ -3822,7 +3939,7 @@ def run_presto_v6(
                     val_history=val_hist,
                     corpus_manifest=corpus_manifest,
                 )
-                if use_wave10_shards:
+                if True:
                     from presto.training.isolated_assay_eval import _safe_auroc, _safe_spearman
 
                     w10_probes: dict[str, Any] = {}
@@ -3922,7 +4039,7 @@ def run_presto_v6(
                                     w10_probes["qabund_val_spearman"] = round(float(sp_q), 4)
                     v_rec["wave10_probes"] = w10_probes
                     print(f"[v6] step={step} Wave10 probes: {w10_probes}", flush=True)
-                if use_wave11_shards and (w11_diadda_val or w11_phys_val):
+                if w11_diadda_val or w11_phys_val:
                     from presto.training.isolated_assay_eval import _safe_spearman
 
                     w11_probes: dict[str, Any] = {}
@@ -4408,6 +4525,27 @@ def run_presto_v6(
             v_rec["observed_gpu"] = gpu_name
             v_rec["sota_scoreboard"] = compute_sota_scoreboard(v_rec)
             v_rec["biological_causality"] = compute_biological_causality_scorecard(v_rec)
+            # Update holdout_coverage strictly from completed evaluation metrics (#311)
+            hc = corpus_manifest["holdout_coverage"]
+            if (
+                v_rec.get("ppv_1to99_I_pres") is not None
+                or v_rec.get("ppv_1to99_II_pres") is not None
+            ):
+                hc["part_b_proteome_decoy_ppv"] = "evaluated"
+            if v_rec.get("isolated_binding"):
+                hc["affinity_validation_isolated"] = "evaluated"
+            if v_rec.get("isolated_half_life"):
+                hc["purified_half_life_clean74"] = "evaluated"
+            if v_rec.get("isolated_tcell"):
+                hc["tcell_validation_isolated"] = "evaluated"
+            if v_rec.get("mechanistic_audit"):
+                hc["mechanistic_ko_and_cys_audit"] = "evaluated"
+            if v_rec.get("q1_direct_cleavage_val"):
+                hc["out_of_protein_holdout"] = "evaluated"
+            if v_rec.get("cross_species_val"):
+                hc["cross_species_holdout"] = {"status": "evaluated", "cohorts": xsp_cohort_meta}
+            if (v_rec.get("wave11_probes") or {}).get("dia_dda_val_spearman") is not None:
+                hc["paired_dia_vs_dda_val"] = "evaluated"
             val_hist.append(v_rec)
             v_rec["stage_interference"] = compute_stage_interference_report(val_hist)
             print(
@@ -4456,6 +4594,7 @@ def run_presto_v6(
             "class2_tcell_response": tc_ii_pool,
             "paired_tcr_recognition": tc_paired_pool,
             "antigen_processing_cleavage": q1_proc_pool,
+            "mapp_proteasome_ms": mapp_pool,
             "bulk_proteomics_digests": bulk_pool,
             "apc_perturbation_contrasts": apc_pool,
             "yeast_display_binding": yeast_pool,
@@ -4554,6 +4693,25 @@ def run_presto_v6(
         )
         print(f"[v6] Distinct-row coverage: {_cov_brief}", flush=True)
 
+    # Derive honest per-stream staged/drawn/supervised reconciliation (#311)
+    _stream_rec: dict[str, Any] = {}
+    for _sname, _staged_n in _pool_sizes_for_proj.items():
+        _drawn_n = int((distinct_row_coverage.get(_sname) or {}).get("total_draws", 0))
+        _sup_n = _drawn_n if supervised_step_counts["total_batches"] > 0 else 0
+        _stream_rec[_sname] = format_stream_supervision_status(
+            staged_rows=_staged_n,
+            drawn_rows=_drawn_n,
+            supervised_rows=_sup_n,
+        )
+    corpus_manifest["stream_supervision_reconciliation"] = _stream_rec
+    corpus_manifest["supervised_step_counts"] = supervised_step_counts
+    if not val_hist:
+        for _hk, _hv in list(corpus_manifest["holdout_coverage"].items()):
+            if _hv == "pending":
+                corpus_manifest["holdout_coverage"][_hk] = "interrupted_before_eval"
+            elif isinstance(_hv, dict) and _hv.get("status") == "pending":
+                _hv["status"] = "interrupted_before_eval"
+
     summary = {
         "run_id": run_id,
         "run_name": run_name,
@@ -4564,7 +4722,8 @@ def run_presto_v6(
         "observed_gpu": gpu_name,
         "vram_gb": round(vram_gb, 2),
         "size_preset": size_preset,
-        "model_config": model_cfg.to_dict(),
+        "model_config": model.config.to_dict(),
+        "train_config": train_cfg.to_dict(),
         "arch_dims": arch_dims,
         "params": n_params,
         "steps": steps,
@@ -4601,6 +4760,7 @@ def main(
     local_data_dir: str = "",
     hitlist_export_dir: str = "",
     protected_embargo_file: str = "",
+    comparison_panels: str = "auto",
     sync_volume: bool = True,
     resume_from: str = "",
     auto_resume: bool = False,
@@ -4614,6 +4774,8 @@ def main(
     n_layers: int = 0,
     n_heads: int = 0,
     d_ff: int = 0,
+    d_ctx: int = 0,
+    max_length: int = 512,
     dropout: float = 0.1,
     sequence_pos_encoding: str = "rope",
     conformer_kernel_size: int = 0,
@@ -4629,14 +4791,19 @@ def main(
     thermal_residual_bound: float = 15.0,
     groove_topology_dropout_p: float = 0.15,
     aff_fluor_open_bound: float = 0.5,
+    mod_bound: float = 0.5,
     use_mechanistic_erap_module: bool = False,
+    erap_max_precursor_ext: int = 8,
+    flank_window: int = 12,
     bag_agg_mode: str = "logmeanexp",
     register_preserving_presentation: bool = True,
     pres_wt_delta_bound: float = 1.5,
     loading_half_max_kd_nm_init: float = 500.0,
     ms_encoder_mode: str = "dedicated",
+    charge_dropout_p: float = 0.25,
     core_relative_recognition: bool = True,
     tcr_pep_surface_mode: str = "default",
+    n_tcr_slots: int = 16,
     optimizer_type: str = "muon_adamw",
     lr: float = 8.0e-4,
     warmup_steps: int = 100,
@@ -4690,9 +4857,6 @@ def main(
     include_unknown_reference_year: bool = False,
     boost_cls2_ba: bool = False,
     aff_qii_block_size: int = 0,
-    use_wave10_shards: bool = True,
-    use_wave11_shards: bool = True,
-    balanced_wave11_phys: bool = True,
     unified_famo: bool = True,
     protected_core_famo: bool = True,
     split_affinity_by_class: bool = False,
@@ -4742,7 +4906,10 @@ def main(
     indirect_nk_double_diff_weight: float = 0.0,
     dedup_indirect_raw_streams: bool = True,
 ) -> None:
-    kwargs = dict(locals())
+    from presto.training.train_config import TrainConfig
+
+    train_cfg = TrainConfig.from_runner_kwargs(dict(locals()))
+    kwargs = train_cfg.to_runner_kwargs()
     if kwargs["bilinear_lr_mult"] <= 0.0:
         kwargs["bilinear_lr_mult"] = None
     res = run_presto_v6.remote(**kwargs)

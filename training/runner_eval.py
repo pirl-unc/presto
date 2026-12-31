@@ -141,9 +141,9 @@ def evaluate_v6_suites(
     aff_val: Sequence[Any],
     hl_val: Sequence[Any],
     tc_val: Sequence[Any],
-    ppv_suite: Mapping[str, Any],
-    allele_cat: Mapping[str, Any],
-    step_num: int,
+    ppv_suite: Mapping[str, Any] | None = None,
+    allele_cat: Mapping[str, Any] | None = None,
+    step_num: int = 0,
     include_999: bool = False,
     chunk_size: int = 256,
     q1_proc_val: Sequence[Any] = (),
@@ -173,15 +173,22 @@ def evaluate_v6_suites(
         summarize_release_gates,
     )
 
-    validate_part_b_suite(ppv_suite, allele_cat, include_999=include_999)
-    resolved, digest = resolve_part_b_inputs(ppv_suite, allele_cat)
-    for previous in [corpus_manifest or {}, *val_history]:
-        if previous.get("ppv_mhc_sha256", digest) != digest:
-            raise ValueError("Part B resolved MHC inputs changed within this run")
+    has_part_b = ppv_suite is not None and allele_cat is not None
+    resolved: dict[str, dict[str, MHCInput]] = {"I": {}, "II": {}}
+    digest: str | None = None
+    if has_part_b:
+        assert ppv_suite is not None and allele_cat is not None
+        validate_part_b_suite(ppv_suite, allele_cat, include_999=include_999)
+        resolved, digest = resolve_part_b_inputs(ppv_suite, allele_cat)
+        for previous in [corpus_manifest or {}, *val_history]:
+            prev_dig = previous.get("ppv_mhc_sha256")
+            if prev_dig is not None and prev_dig != digest:
+                raise ValueError("Part B resolved MHC inputs changed within this run")
     model.eval()
     t_ev = time.monotonic()
 
     def _mhc_from_cat(cls_k: str, al: str) -> MHCInput:
+        assert allele_cat is not None
         return resolved[cls_k].get(al) or _catalog_mhc(allele_cat, cls_k, al)
 
     @torch.inference_mode()
@@ -351,7 +358,8 @@ def evaluate_v6_suites(
     ppv_per_allele: dict[str, dict[str, float]] = {}
     ppv_counts: dict[str, dict[str, int]] = {}
     ratios = ((99, "1to99"), (999, "1to999")) if include_999 else ((99, "1to99"),)
-    for cls_k in ("I", "II"):
+    for cls_k in ("I", "II") if has_part_b else ():
+        assert ppv_suite is not None
         alleles_k = list(ppv_suite[f"class_{cls_k}_alleles"])
         pos_list_k = list(ppv_suite["positives"][cls_k])
         dec_pool_k = [
@@ -505,7 +513,12 @@ def evaluate_v6_suites(
 
     # 5. GrooveGeometry audit (V8 sliding softpocket)
     gg_audit: dict[str, dict[str, float]] = {}
-    if getattr(model, "q0_sliding_head", None) is not None and hasattr(model, "forward_batch"):
+    if (
+        has_part_b
+        and allele_cat is not None
+        and getattr(model, "q0_sliding_head", None) is not None
+        and hasattr(model, "forward_batch")
+    ):
         probe_obs: list[Observation] = []
         probe_als: list[tuple[str, str]] = []
         for cls_k, al_list, pep in (
@@ -563,7 +576,8 @@ def evaluate_v6_suites(
     paired_tcr_probe: dict[str, Any] = {}
     q1_enzyme_probe: dict[str, Any] = {}
     general_io_probe: dict[str, Any] = {}
-    if hasattr(model, "forward_batch") and hasattr(model, "training"):
+    if has_part_b and hasattr(model, "forward_batch") and hasattr(model, "training"):
+        assert ppv_suite is not None
         c1_al = next(iter(ppv_suite["class_I_alleles"]), None)
         c2_al = next(iter(ppv_suite["class_II_alleles"]), None)
         if c1_al and c2_al:
@@ -899,12 +913,18 @@ def evaluate_v6_suites(
         rec, val_history=val_history, corpus_manifest=corpus_manifest
     )
     flk_c = (mech_audit or {}).get("flank_missingness_shortcut") or {}
+
+    def _fmt_f(x: Any) -> str:
+        return f"{x:.4f}" if isinstance(x, (int, float)) else "n/a"
+
     print(
         f"[v6-val] step={step_num:4d} ({rec['eval_sec']}s) | "
-        f"1:99 I={rec['ppv_1to99_I_pres']:.4f} "
-        f"(zf={rec.get('ppv_1to99_I_pres_zero_flank')} Phys={rec['ppv_1to99_I_physics']:.4f}) | "
-        f"II={rec['ppv_1to99_II_pres']:.4f} "
-        f"(zf={rec.get('ppv_1to99_II_pres_zero_flank')} Phys={rec['ppv_1to99_II_physics']:.4f}) | "
+        f"1:99 I={_fmt_f(rec.get('ppv_1to99_I_pres'))} "
+        f"(zf={rec.get('ppv_1to99_I_pres_zero_flank')} "
+        f"Phys={_fmt_f(rec.get('ppv_1to99_I_physics'))}) | "
+        f"II={_fmt_f(rec.get('ppv_1to99_II_pres'))} "
+        f"(zf={rec.get('ppv_1to99_II_pres_zero_flank')} "
+        f"Phys={_fmt_f(rec.get('ppv_1to99_II_physics'))}) | "
         f"IC50 I={rec['ic50_i']:.4f} II={rec['ic50_ii']:.4f} | "
         f"HalfLife I={rec['half_life_class_i']} II={rec['half_life_class_ii']} "
         f"(c17={rec.get('half_life_class_ii_clean17')}) | "
