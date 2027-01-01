@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2027-01-01T05:39:38.357486+00:00",
+  "generated_at_utc": "2027-01-01T06:16:45.368404+00:00",
   "test_accessed": false,
   "disjoint_sota_denominators": {
     "i_sa": 0.3818,
@@ -174,6 +174,60 @@
     },
     {
       "rank": 6,
+      "data": "v20",
+      "wave": "G2",
+      "model": "G3 (L synth)@1800*",
+      "step": 1800,
+      "schedule_note": "decay",
+      "metrics_pct_sota": {
+        "i_sa": 92.27,
+        "i_ma": 67.82,
+        "ii_sa": 136.13,
+        "ii_ma": 55.58,
+        "ii_rad": 93.68,
+        "ii_flu": 138.34,
+        "i_td50": 100.8,
+        "cd8_cyt": 112.07,
+        "cd8_hum": 65.84,
+        "cd4_cyt": 111.51,
+        "cd4_act": 77.05,
+        "cd4_mul": 97.55,
+        "ii_fam": 174.73569084943495,
+        "ii_wa": 110.79,
+        "mean12": 95.71999999999998,
+        "med12": 95.61500000000001
+      },
+      "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1500_decay.json"
+    },
+    {
+      "rank": 7,
+      "data": "v20",
+      "wave": "G2",
+      "model": "G2 (L F6)@1500*",
+      "step": 1500,
+      "schedule_note": "peak-LR",
+      "metrics_pct_sota": {
+        "i_sa": 96.91,
+        "i_ma": 66.11,
+        "ii_sa": 108.33,
+        "ii_ma": 55.58,
+        "ii_rad": 103.51,
+        "ii_flu": 158.04,
+        "i_td50": 104.58,
+        "cd8_cyt": 106.87,
+        "cd8_hum": 62.96,
+        "cd4_cyt": 109.85,
+        "cd4_act": 75.12,
+        "cd4_mul": 98.91,
+        "ii_fam": 186.87568355814798,
+        "ii_wa": 134.24,
+        "mean12": 95.56416666666668,
+        "med12": 101.21000000000001
+      },
+      "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1500_decay.json"
+    },
+    {
+      "rank": 8,
       "data": "v19",
       "wave": "F",
       "model": "F5 (F3+C2b)",
@@ -201,7 +255,7 @@
       "source": "2026-12-30_1800_antigravity_v9-wave-f-v19-frontrunners-gcp/results/arms/F5/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 7,
+      "rank": 9,
       "data": "v17",
       "wave": "M2",
       "model": "M3b (exp H-b)",
@@ -229,7 +283,34 @@
       "source": "2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/results/arms/M3b/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 8,
+      "rank": 10,
+      "data": "v20",
+      "wave": "G2",
+      "model": "G0 (M F3)@1900*",
+      "step": 1900,
+      "schedule_note": "decay",
+      "metrics_pct_sota": {
+        "i_sa": 94.89,
+        "i_ma": 71.2,
+        "ii_sa": 109.27,
+        "ii_ma": 55.58,
+        "ii_rad": 105.64,
+        "ii_flu": 146.07,
+        "i_td50": 102.93,
+        "cd8_cyt": 112.16,
+        "cd8_hum": 66.28,
+        "cd4_cyt": 111.82,
+        "cd4_act": 70.54,
+        "cd4_mul": 97.44,
+        "ii_fam": 177.9438570907765,
+        "ii_wa": 120.67,
+        "mean12": 95.31833333333333,
+        "med12": 100.185
+      },
+      "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1500_decay.json"
+    },
+    {
+      "rank": 11,
       "data": "v16",
       "wave": "Wave L",
       "model": "L0 (50:1)",
@@ -256,7 +337,7 @@
       "source": "2026-12-29_1745_antigravity_pos-enc-core-rel-250step/results/v16_disjoint_11ckpt_eval.json"
     },
     {
-      "rank": 9,
+      "rank": 12,
       "data": "v17",
       "wave": "M1",
       "model": "M1a (+RoPE)",
@@ -284,7 +365,34 @@
       "source": "2026-12-29_2320_antigravity_v9-wave-m-part1-v17-gcp/results/disjoint_v16_eval_7arms.json"
     },
     {
-      "rank": 10,
+      "rank": 13,
+      "data": "v20",
+      "wave": "G2",
+      "model": "G2 (L F6)@1800*",
+      "step": 1800,
+      "schedule_note": "decay",
+      "metrics_pct_sota": {
+        "i_sa": 91.62,
+        "i_ma": 74.57,
+        "ii_sa": 111.13,
+        "ii_ma": 50.0,
+        "ii_rad": 101.45,
+        "ii_flu": 150.99,
+        "i_td50": 97.73,
+        "cd8_cyt": 109.52,
+        "cd8_hum": 64.29,
+        "cd4_cyt": 110.51,
+        "cd4_act": 74.85,
+        "cd4_mul": 101.07,
+        "ii_fam": 186.07364199781262,
+        "ii_wa": 127.3,
+        "mean12": 94.81083333333332,
+        "med12": 99.4
+      },
+      "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1500_decay.json"
+    },
+    {
+      "rank": 14,
       "data": "v17",
       "wave": "D",
       "model": "D_C2a (QK+RMS)",
@@ -312,7 +420,7 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D_C2a/disjoint_14panel_eval.json"
     },
     {
-      "rank": 11,
+      "rank": 15,
       "data": "v17",
       "wave": "M2",
       "model": "M3a (disc PFR)",
@@ -340,7 +448,7 @@
       "source": "2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/results/arms/M3a/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 12,
+      "rank": 16,
       "data": "v19",
       "wave": "F",
       "model": "F1 (+M3b)",
@@ -368,7 +476,7 @@
       "source": "2026-12-30_1800_antigravity_v9-wave-f-v19-frontrunners-gcp/results/arms/F1/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 13,
+      "rank": 17,
       "data": "v17",
       "wave": "M1",
       "model": "M0 (sin)",
@@ -396,7 +504,34 @@
       "source": "2026-12-29_2320_antigravity_v9-wave-m-part1-v17-gcp/results/disjoint_v16_eval_7arms.json"
     },
     {
-      "rank": 14,
+      "rank": 18,
+      "data": "v20",
+      "wave": "G2",
+      "model": "G1 (M+B3+C2b)@2200*",
+      "step": 2200,
+      "schedule_note": "decay",
+      "metrics_pct_sota": {
+        "i_sa": 92.27,
+        "i_ma": 81.37,
+        "ii_sa": 113.87,
+        "ii_ma": 50.0,
+        "ii_rad": 96.03,
+        "ii_flu": 143.91,
+        "i_td50": 94.29,
+        "cd8_cyt": 111.95,
+        "cd8_hum": 61.24,
+        "cd4_cyt": 113.12,
+        "cd4_act": 74.2,
+        "cd4_mul": 97.3,
+        "ii_fam": 177.28764126868393,
+        "ii_wa": 109.64,
+        "mean12": 94.12916666666666,
+        "med12": 95.16
+      },
+      "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1500_decay.json"
+    },
+    {
+      "rank": 19,
       "data": "v17",
       "wave": "M2",
       "model": "M4b (eq \u00b1.5)",
@@ -424,7 +559,7 @@
       "source": "2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/results/arms/M4b/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 15,
+      "rank": 20,
       "data": "v17",
       "wave": "M2",
       "model": "M2a_bag",
@@ -452,7 +587,7 @@
       "source": "2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/results/arms/M2a_bag/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 16,
+      "rank": 21,
       "data": "v20",
       "wave": "G2",
       "model": "G2 (L F6)@1200*",
@@ -479,7 +614,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1000_1200.json"
     },
     {
-      "rank": 17,
+      "rank": 22,
       "data": "v17",
       "wave": "M2",
       "model": "M2b_bag",
@@ -507,7 +642,7 @@
       "source": "2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/results/arms/M2b_bag/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 18,
+      "rank": 23,
       "data": "v17",
       "wave": "D",
       "model": "D_C1a (3DCb1)",
@@ -535,7 +670,7 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D_C1a/disjoint_14panel_eval.json"
     },
     {
-      "rank": 19,
+      "rank": 24,
       "data": "v16",
       "wave": "1ep-ref",
       "model": "G1@1000",
@@ -561,7 +696,7 @@
       "source": "2026-12-29_1745_antigravity_pos-enc-core-rel-250step/results/v16_disjoint_11ckpt_eval.json"
     },
     {
-      "rank": 20,
+      "rank": 25,
       "data": "v17",
       "wave": "M2",
       "model": "M_star",
@@ -589,7 +724,7 @@
       "source": "2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/results/arms/M_star/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 21,
+      "rank": 26,
       "data": "v20",
       "wave": "G2",
       "model": "G2 (L F6)@1000*",
@@ -616,7 +751,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1000_1200.json"
     },
     {
-      "rank": 22,
+      "rank": 27,
       "data": "v17",
       "wave": "M2",
       "model": "M4a (eq 0.0)",
@@ -644,7 +779,7 @@
       "source": "2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/results/arms/M4a/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 23,
+      "rank": 28,
       "data": "v19",
       "wave": "F",
       "model": "F2 (+M2b_bag)",
@@ -672,7 +807,7 @@
       "source": "2026-12-30_1800_antigravity_v9-wave-f-v19-frontrunners-gcp/results/arms/F2/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 24,
+      "rank": 29,
       "data": "v17",
       "wave": "D",
       "model": "D0 (M1a anc)",
@@ -700,7 +835,7 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D0/disjoint_14panel_eval.json"
     },
     {
-      "rank": 25,
+      "rank": 30,
       "data": "v17",
       "wave": "D",
       "model": "D_D1 (coreSf)",
@@ -728,7 +863,7 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D_D1/disjoint_14panel_eval.json"
     },
     {
-      "rank": 26,
+      "rank": 31,
       "data": "v17",
       "wave": "D",
       "model": "D_D2 (+physSf)",
@@ -756,7 +891,34 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D_D2/disjoint_14panel_eval.json"
     },
     {
-      "rank": 27,
+      "rank": 32,
+      "data": "v20",
+      "wave": "G2",
+      "model": "G3 (L synth)@1500*",
+      "step": 1500,
+      "schedule_note": "peak-LR",
+      "metrics_pct_sota": {
+        "i_sa": 93.92,
+        "i_ma": 74.57,
+        "ii_sa": 123.13,
+        "ii_ma": 38.92,
+        "ii_rad": 94.05,
+        "ii_flu": 130.6,
+        "i_td50": 94.91,
+        "cd8_cyt": 109.39,
+        "cd8_hum": 67.07,
+        "cd4_cyt": 109.79,
+        "cd4_act": 76.82,
+        "cd4_mul": 97.53,
+        "ii_fam": 179.80313525337223,
+        "ii_wa": 105.58,
+        "mean12": 92.55833333333332,
+        "med12": 94.47999999999999
+      },
+      "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1500_decay.json"
+    },
+    {
+      "rank": 33,
       "data": "v17",
       "wave": "M1",
       "model": "M2a (naive LSE)",
@@ -784,7 +946,7 @@
       "source": "2026-12-29_2320_antigravity_v9-wave-m-part1-v17-gcp/results/disjoint_v16_eval_7arms.json"
     },
     {
-      "rank": 28,
+      "rank": 34,
       "data": "v17",
       "wave": "D",
       "model": "D_C1b (3DCb2)",
@@ -812,7 +974,7 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D_C1b/disjoint_14panel_eval.json"
     },
     {
-      "rank": 29,
+      "rank": 35,
       "data": "v19",
       "wave": "F",
       "model": "F7 (F6+all+T)",
@@ -840,7 +1002,7 @@
       "source": "2026-12-30_1800_antigravity_v9-wave-f-v19-frontrunners-gcp/results/arms/F7/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 30,
+      "rank": 36,
       "data": "v17",
       "wave": "M1",
       "model": "M1b (RoPE SA)",
@@ -868,7 +1030,7 @@
       "source": "2026-12-29_2320_antigravity_v9-wave-m-part1-v17-gcp/results/disjoint_v16_eval_7arms.json"
     },
     {
-      "rank": 31,
+      "rank": 37,
       "data": "v20",
       "wave": "G2",
       "model": "G0 (M F3)@1200*",
@@ -895,7 +1057,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1000_1200.json"
     },
     {
-      "rank": 32,
+      "rank": 38,
       "data": "v17",
       "wave": "D",
       "model": "D_B1 (L dedMS)",
@@ -923,7 +1085,7 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D_B1/disjoint_14panel_eval.json"
     },
     {
-      "rank": 33,
+      "rank": 39,
       "data": "v20",
       "wave": "G2",
       "model": "G1 (M+B3+C2b)@1200*",
@@ -950,7 +1112,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1000_1200.json"
     },
     {
-      "rank": 34,
+      "rank": 40,
       "data": "v20",
       "wave": "G2",
       "model": "G3 (L synth)@1000*",
@@ -977,7 +1139,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1000_1200.json"
     },
     {
-      "rank": 35,
+      "rank": 41,
       "data": "v20",
       "wave": "G2",
       "model": "G3 (L synth)@1200*",
@@ -1004,7 +1166,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1000_1200.json"
     },
     {
-      "rank": 36,
+      "rank": 42,
       "data": "v17",
       "wave": "D",
       "model": "D_A1 (dTermI)",
@@ -1032,7 +1194,7 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D_A1/disjoint_14panel_eval.json"
     },
     {
-      "rank": 37,
+      "rank": 43,
       "data": "v20",
       "wave": "G2",
       "model": "G1 (M+B3+C2b)@1000*",
@@ -1059,7 +1221,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1000_1200.json"
     },
     {
-      "rank": 38,
+      "rank": 44,
       "data": "v17",
       "wave": "D",
       "model": "D_A2 (dTermIM)",
@@ -1087,7 +1249,7 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D_A2/disjoint_14panel_eval.json"
     },
     {
-      "rank": 39,
+      "rank": 45,
       "data": "v19",
       "wave": "F",
       "model": "F4 (F3+Therm)",
@@ -1115,7 +1277,7 @@
       "source": "2026-12-30_1800_antigravity_v9-wave-f-v19-frontrunners-gcp/results/arms/F4/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 40,
+      "rank": 46,
       "data": "v17",
       "wave": "D",
       "model": "D_B3 (L shDfl)",
@@ -1143,7 +1305,34 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D_B3/disjoint_14panel_eval.json"
     },
     {
-      "rank": 41,
+      "rank": 47,
+      "data": "v20",
+      "wave": "G2",
+      "model": "G1 (M+B3+C2b)@1500*",
+      "step": 1500,
+      "schedule_note": "peak-LR",
+      "metrics_pct_sota": {
+        "i_sa": 82.77,
+        "i_ma": 66.11,
+        "ii_sa": 122.2,
+        "ii_ma": 38.92,
+        "ii_rad": 101.41,
+        "ii_flu": 136.3,
+        "i_td50": 94.34,
+        "cd8_cyt": 109.85,
+        "cd8_hum": 63.89,
+        "cd4_cyt": 112.57,
+        "cd4_act": 72.95,
+        "cd4_mul": 97.23,
+        "ii_fam": 177.10535909588043,
+        "ii_wa": 110.35,
+        "mean12": 91.54500000000002,
+        "med12": 95.785
+      },
+      "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1500_decay.json"
+    },
+    {
+      "rank": 48,
       "data": "v17",
       "wave": "M1",
       "model": "M0b (+band)",
@@ -1171,7 +1360,7 @@
       "source": "2026-12-29_2320_antigravity_v9-wave-m-part1-v17-gcp/results/disjoint_v16_eval_7arms.json"
     },
     {
-      "rank": 42,
+      "rank": 49,
       "data": "v17",
       "wave": "M1",
       "model": "M2b (naive loc)",
@@ -1199,7 +1388,34 @@
       "source": "2026-12-29_2320_antigravity_v9-wave-m-part1-v17-gcp/results/disjoint_v16_eval_7arms.json"
     },
     {
-      "rank": 43,
+      "rank": 50,
+      "data": "v20",
+      "wave": "G2",
+      "model": "G0 (M F3)@1500*",
+      "step": 1500,
+      "schedule_note": "peak-LR",
+      "metrics_pct_sota": {
+        "i_sa": 90.65,
+        "i_ma": 72.9,
+        "ii_sa": 91.67,
+        "ii_ma": 33.33,
+        "ii_rad": 100.87,
+        "ii_flu": 139.68,
+        "i_td50": 107.7,
+        "cd8_cyt": 111.62,
+        "cd8_hum": 64.67,
+        "cd4_cyt": 111.11,
+        "cd4_act": 69.93,
+        "cd4_mul": 96.63,
+        "ii_fam": 174.73569084943495,
+        "ii_wa": 115.35,
+        "mean12": 90.89666666666669,
+        "med12": 94.15
+      },
+      "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1500_decay.json"
+    },
+    {
+      "rank": 51,
       "data": "v17",
       "wave": "M1",
       "model": "M0a (mix disp)",
@@ -1227,7 +1443,7 @@
       "source": "2026-12-29_2320_antigravity_v9-wave-m-part1-v17-gcp/results/disjoint_v16_eval_7arms.json"
     },
     {
-      "rank": 44,
+      "rank": 52,
       "data": "v20",
       "wave": "G2",
       "model": "G0 (M F3)@1000*",
@@ -1254,7 +1470,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1000_1200.json"
     },
     {
-      "rank": 45,
+      "rank": 53,
       "data": "v19",
       "wave": "F",
       "model": "F0 (M1a)",
