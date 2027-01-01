@@ -237,7 +237,7 @@ def extract_disjoint_metrics(ck: dict[str, Any]) -> dict[str, float | None]:
         out["ii_wa"] = _pct(c6["within_allele_spearman"], DISJOINT_SOTA["ii_wa"])
 
     vals12: list[float] = [v for k in CORE12_KEYS if (v := out.get(k)) is not None]
-    out["mean12"] = sum(vals12) / len(vals12) if len(vals12) == len(CORE12_KEYS) else None
+    out["mean12"] = statistics.fmean(vals12) if len(vals12) == len(CORE12_KEYS) else None
     out["med12"] = statistics.median(vals12) if len(vals12) == len(CORE12_KEYS) else None
     return out
 
@@ -700,7 +700,7 @@ def _extract_inloop_record(rec: dict[str, Any]) -> dict[str, float | None]:
         out["m6"] = float(m6_raw)
     else:
         m6_vals: list[float] = [v for k in M6_KEYS if (v := out.get(k)) is not None]
-        out["m6"] = sum(m6_vals) / len(m6_vals) if len(m6_vals) == len(M6_KEYS) else None
+        out["m6"] = statistics.fmean(m6_vals) if len(m6_vals) == len(M6_KEYS) else None
     return out
 
 
