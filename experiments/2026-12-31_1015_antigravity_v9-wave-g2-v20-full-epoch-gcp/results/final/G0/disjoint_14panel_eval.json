@@ -1,0 +1,753 @@
+{
+  "test_accessed": false,
+  "checkpoints": {
+    "G0": {
+      "meta": {
+        "path": "/opt/presto-run/output/G0_F3_M_anchor_v20_ep1_clean_s42__M__s42__994c1891/last.pt",
+        "step": 2400,
+        "run_id": "G0_F3_M_anchor_v20_ep1_clean_s42__M__s42__994c1891",
+        "run_name": "G0_F3_M_anchor_v20_ep1_clean_s42",
+        "size_preset": "M",
+        "used_ema": true,
+        "pos_encoding": "rope",
+        "sequence_pos_encoding": "rope",
+        "pfr_pos_mode": "exp_decay_hbond",
+        "bag_agg_mode": "bag_locus_logsumexp",
+        "kd_residual_bound": 0.0,
+        "boltzmann_kd_residual_bound": 0.0,
+        "register_preserving_presentation": true,
+        "core_relative_recognition": true,
+        "ms_encoder_mode": "dedicated",
+        "tcr_surface_mode": "default",
+        "groove_grid_mode": "binding_groove",
+        "n_grid_slots": 87,
+        "params": 16855853
+      },
+      "v16_nonoverlap_cls2_ba_val": {
+        "n_total": 1221,
+        "n_exact": 981,
+        "n_unique_peptides_exact": 259,
+        "n_unique_alleles_exact": 37,
+        "n_500nm": 1205,
+        "n_pos_500nm": 255,
+        "spearman": 0.5556132322918298,
+        "pearson": 0.5804221073252903,
+        "rmse_log10_nm": 1.1029,
+        "bias_log10_nm": 0.0563,
+        "auroc_500nm": 0.8525056759545924,
+        "auprc_500nm": 0.6430947353363524,
+        "by_detector": {
+          "fluorescence_or_luminescence": {
+            "n_exact": 568,
+            "spearman": 0.4365458055567414,
+            "rmse_log10_nm": 1.2233,
+            "bias_log10_nm": -0.1781
+          },
+          "radioactivity": {
+            "n_exact": 409,
+            "spearman": 0.7206603076002006,
+            "rmse_log10_nm": 0.9132,
+            "bias_log10_nm": 0.3851
+          }
+        },
+        "by_assay": {
+          "ic50__competitive__fluorescence_or_luminescence": {
+            "n_total": 701,
+            "n_exact": 555,
+            "n_unique_peptides_exact": 134,
+            "n_unique_alleles_exact": 14,
+            "spearman": 0.4076056903489542,
+            "pearson": 0.4274400414584549,
+            "rmse_log10_nm": 1.2112,
+            "bias_log10_nm": -0.1554,
+            "n_500nm": 687,
+            "n_pos_500nm": 77,
+            "auroc_500nm": 0.7778369171811794,
+            "auprc_500nm": 0.33755149923658234
+          },
+          "ic50__competitive__radioactivity": {
+            "n_total": 424,
+            "n_exact": 374,
+            "n_unique_peptides_exact": 96,
+            "n_unique_alleles_exact": 30,
+            "spearman": 0.7394529826493574,
+            "pearson": 0.7499164929722666,
+            "rmse_log10_nm": 0.8897,
+            "bias_log10_nm": 0.3944,
+            "n_500nm": 422,
+            "n_pos_500nm": 154,
+            "auroc_500nm": 0.9005500096918008,
+            "auprc_500nm": 0.852768540050773
+          },
+          "kd_via_ec50__direct__fluorescence_or_luminescence": {
+            "n_total": 21,
+            "n_exact": 13,
+            "n_unique_peptides_exact": 13,
+            "n_unique_alleles_exact": 2,
+            "spearman": 0.47802197802197804,
+            "pearson": 0.1540015593655639,
+            "rmse_log10_nm": 1.6608,
+            "bias_log10_nm": -1.1469,
+            "n_500nm": 21,
+            "n_pos_500nm": 11,
+            "auroc_500nm": 0.8727272727272728,
+            "auprc_500nm": 0.9223285486443382
+          },
+          "kd_via_ic50__competitive__radioactivity": {
+            "n_total": 68,
+            "n_exact": 35,
+            "n_unique_peptides_exact": 22,
+            "n_unique_alleles_exact": 15,
+            "spearman": 0.5638044599366347,
+            "pearson": 0.5834861617254306,
+            "rmse_log10_nm": 1.135,
+            "bias_log10_nm": 0.2856,
+            "n_500nm": 68,
+            "n_pos_500nm": 11,
+            "auroc_500nm": 0.9186602870813396,
+            "auprc_500nm": 0.8318903318903319
+          }
+        }
+      },
+      "v16_peptide_family_289_disjoint_cls2": {
+        "n_exact": 1363,
+        "n_families": 208,
+        "obs_spearman": 0.4658,
+        "obs_rmse": 1.2829,
+        "obs_bias": 0.1099,
+        "fam_balanced_spearman": 0.4958,
+        "fam_balanced_spearman_ci95": [
+          0.4132,
+          0.5631
+        ],
+        "fam_balanced_pearson": 0.5034,
+        "fam_balanced_rmse": 1.2447,
+        "fam_balanced_bias": 0.1952,
+        "by_assay": {
+          "ec50__purified/direct_biophysical_binding/fluorescence_or_luminescence": {
+            "n_exact": 33,
+            "n_families": 10,
+            "obs_spearman": 0.7385,
+            "obs_rmse": 1.4482,
+            "obs_bias": 1.1275,
+            "fam_balanced_spearman": 0.7525,
+            "fam_balanced_spearman_ci95": [
+              0.3369,
+              0.8301
+            ],
+            "fam_balanced_pearson": 0.835,
+            "fam_balanced_rmse": 1.3905,
+            "fam_balanced_bias": 1.0792
+          },
+          "ic50__cellular/competitive_binding/fluorescence_or_luminescence": {
+            "n_exact": 17,
+            "n_families": 6,
+            "obs_spearman": -0.474,
+            "obs_rmse": 1.5033,
+            "obs_bias": -0.0337,
+            "fam_balanced_spearman": -0.5088,
+            "fam_balanced_spearman_ci95": [
+              -0.742,
+              0.1647
+            ],
+            "fam_balanced_pearson": -0.3282,
+            "fam_balanced_rmse": 1.4501,
+            "fam_balanced_bias": -0.3766
+          },
+          "ic50__purified/competitive_binding/fluorescence_or_luminescence": {
+            "n_exact": 678,
+            "n_families": 115,
+            "obs_spearman": 0.356,
+            "obs_rmse": 1.3946,
+            "obs_bias": 0.1023,
+            "fam_balanced_spearman": 0.3639,
+            "fam_balanced_spearman_ci95": [
+              0.2453,
+              0.471
+            ],
+            "fam_balanced_pearson": 0.3569,
+            "fam_balanced_rmse": 1.3515,
+            "fam_balanced_bias": -0.0032
+          },
+          "ic50__purified/competitive_binding/radiometric": {
+            "n_exact": 526,
+            "n_families": 72,
+            "obs_spearman": 0.6094,
+            "obs_rmse": 1.0226,
+            "obs_bias": 0.1542,
+            "fam_balanced_spearman": 0.6562,
+            "fam_balanced_spearman_ci95": [
+              0.5321,
+              0.7448
+            ],
+            "fam_balanced_pearson": 0.6472,
+            "fam_balanced_rmse": 1.0749,
+            "fam_balanced_bias": 0.4631
+          },
+          "kd_via_ic50__purified/competitive_binding/fluorescence_or_luminescence": {
+            "n_exact": 17,
+            "n_families": 5,
+            "obs_spearman": 0.6054,
+            "obs_rmse": 0.9122,
+            "obs_bias": -0.3041,
+            "fam_balanced_spearman": 0.3862,
+            "fam_balanced_spearman_ci95": [
+              -0.0493,
+              0.8607
+            ],
+            "fam_balanced_pearson": 0.4144,
+            "fam_balanced_rmse": 1.0557,
+            "fam_balanced_bias": -0.0213
+          },
+          "kd_via_ic50__purified/competitive_binding/radiometric": {
+            "n_exact": 77,
+            "n_families": 16,
+            "obs_spearman": 0.1054,
+            "obs_rmse": 1.7638,
+            "obs_bias": -0.4845,
+            "fam_balanced_spearman": 0.4899,
+            "fam_balanced_spearman_ci95": [
+              -0.0456,
+              0.824
+            ],
+            "fam_balanced_pearson": 0.5424,
+            "fam_balanced_rmse": 1.2538,
+            "fam_balanced_bias": 0.1332
+          }
+        }
+      },
+      "v16_disjoint_elution_i_val": {
+        "n_alleles": 4,
+        "n_pos": 197,
+        "n_dec": 19503,
+        "ppv_1to99_pres": 0.3623,
+        "ppv_top0_1pct_pres": 0.5,
+        "auroc_pres": 0.8122,
+        "auprc_pres": 0.3221,
+        "ppv_1to99_physics": null,
+        "mean_pos_pres_logit": -1.4149,
+        "per_allele": {
+          "HLA-B*51:01": {
+            "n_pos": 80,
+            "n_dec": 7920,
+            "ppv_1to99_pres": 0.4125,
+            "ppv_top0_1pct_pres": 0.875,
+            "auroc_pres": 0.8560969065656565,
+            "auprc_pres": 0.33208653883340283,
+            "ppv_1to99_physics": null,
+            "mean_pos_pres_logit": -1.3923
+          },
+          "HLA-A*29:02": {
+            "n_pos": 80,
+            "n_dec": 7920,
+            "ppv_1to99_pres": 0.3,
+            "ppv_top0_1pct_pres": 0.625,
+            "auroc_pres": 0.8772853535353535,
+            "auprc_pres": 0.2295856640932057,
+            "ppv_1to99_physics": null,
+            "mean_pos_pres_logit": -1.5608
+          },
+          "HLA-B*07:02": {
+            "n_pos": 19,
+            "n_dec": 1881,
+            "ppv_1to99_pres": 0.7368,
+            "ppv_top0_1pct_pres": 0.5,
+            "auroc_pres": 0.9609949914659056,
+            "auprc_pres": 0.7126357320395774,
+            "ppv_1to99_physics": null,
+            "mean_pos_pres_logit": 0.0068
+          },
+          "HLA-C*06:02": {
+            "n_pos": 18,
+            "n_dec": 1782,
+            "ppv_1to99_pres": 0.0,
+            "ppv_top0_1pct_pres": 0.0,
+            "auroc_pres": 0.5543396932285821,
+            "auprc_pres": 0.014268978741318487,
+            "ppv_1to99_physics": null,
+            "mean_pos_pres_logit": -2.7135
+          }
+        }
+      },
+      "v16_disjoint_elution_ii_val": {
+        "n_alleles": 4,
+        "n_pos": 198,
+        "n_dec": 19602,
+        "ppv_1to99_pres": 0.1722,
+        "ppv_top0_1pct_pres": 0.375,
+        "auroc_pres": 0.6056,
+        "auprc_pres": 0.1133,
+        "ppv_1to99_physics": null,
+        "mean_pos_pres_logit": -2.4657,
+        "per_allele": {
+          "HLA-DRA*01:01/HLA-DRB1*01:02": {
+            "n_pos": 60,
+            "n_dec": 5940,
+            "ppv_1to99_pres": 0.2,
+            "ppv_top0_1pct_pres": 0.1667,
+            "auroc_pres": 0.6563047138047138,
+            "auprc_pres": 0.10126157595844265,
+            "ppv_1to99_physics": null,
+            "mean_pos_pres_logit": -2.2504
+          },
+          "HLA-DRA*01:01/HLA-DRB1*04:01": {
+            "n_pos": 60,
+            "n_dec": 5940,
+            "ppv_1to99_pres": 0.15,
+            "ppv_top0_1pct_pres": 0.3333,
+            "auroc_pres": 0.6062149270482604,
+            "auprc_pres": 0.05019712454062375,
+            "ppv_1to99_physics": null,
+            "mean_pos_pres_logit": -2.6389
+          },
+          "HLA-DRA*01:01/HLA-DRB1*01:01": {
+            "n_pos": 60,
+            "n_dec": 5940,
+            "ppv_1to99_pres": 0.2833,
+            "ppv_top0_1pct_pres": 1.0,
+            "auroc_pres": 0.6770286195286196,
+            "auprc_pres": 0.28782640978029006,
+            "ppv_1to99_physics": null,
+            "mean_pos_pres_logit": -1.8773
+          },
+          "HLA-DRA*01:01/HLA-DRB1*03:01": {
+            "n_pos": 18,
+            "n_dec": 1782,
+            "ppv_1to99_pres": 0.0556,
+            "ppv_top0_1pct_pres": 0.0,
+            "auroc_pres": 0.4829779274223718,
+            "auprc_pres": 0.013922357406974124,
+            "ppv_1to99_physics": null,
+            "mean_pos_pres_logit": -3.0961
+          }
+        }
+      },
+      "v16_disjoint_multiallele_elution_i_val": {
+        "n_bags": 6,
+        "n_pos": 240,
+        "n_dec": 23760,
+        "ppv_1to99_pres": 0.1958,
+        "ppv_top0_1pct_pres": 0.4583,
+        "auroc_pres": 0.7736,
+        "auprc_pres": 0.1175,
+        "mean_pos_pres_logit": -0.3746,
+        "mean_top1_allele_resp": 0.5306,
+        "mean_resp_norm_entropy": 0.6887,
+        "locus_resp_share": {
+          "HLA-A": 0.43,
+          "HLA-B": 0.4664,
+          "HLA-C": 0.1036
+        },
+        "per_bag": {
+          "bag_0_5al": {
+            "n_alleles": 5,
+            "alleles": [
+              "HLA-A*11:01",
+              "HLA-A*24:02",
+              "HLA-B*13:01",
+              "HLA-B*38:02",
+              "HLA-C*03:04"
+            ],
+            "n_pos": 40,
+            "n_dec": 3960,
+            "ppv_1to99_pres": 0.275,
+            "ppv_top0_1pct_pres": 0.25,
+            "auroc_pres": 0.784425505050505,
+            "auprc_pres": 0.110690432387689,
+            "mean_pos_pres_logit": -0.4624,
+            "mean_top1_allele_resp": 0.5537,
+            "mean_resp_norm_entropy": 0.7041,
+            "locus_resp_share": {
+              "HLA-A": 0.5657,
+              "HLA-B": 0.3805,
+              "HLA-C": 0.0538
+            }
+          },
+          "bag_1_6al": {
+            "n_alleles": 6,
+            "alleles": [
+              "HLA-A*02:01",
+              "HLA-A*33:03",
+              "HLA-B*15:11",
+              "HLA-B*58:01",
+              "HLA-C*03:02",
+              "HLA-C*03:03"
+            ],
+            "n_pos": 40,
+            "n_dec": 3960,
+            "ppv_1to99_pres": 0.125,
+            "ppv_top0_1pct_pres": 0.5,
+            "auroc_pres": 0.7475126262626262,
+            "auprc_pres": 0.08723760899860561,
+            "mean_pos_pres_logit": -0.4679,
+            "mean_top1_allele_resp": 0.4345,
+            "mean_resp_norm_entropy": 0.7684,
+            "locus_resp_share": {
+              "HLA-A": 0.3297,
+              "HLA-B": 0.5024,
+              "HLA-C": 0.1679
+            }
+          },
+          "bag_2_6al": {
+            "n_alleles": 6,
+            "alleles": [
+              "HLA-A*02:01",
+              "HLA-A*32:01",
+              "HLA-B*40:01",
+              "HLA-B*52:01",
+              "HLA-C*07:02",
+              "HLA-C*12:02"
+            ],
+            "n_pos": 40,
+            "n_dec": 3960,
+            "ppv_1to99_pres": 0.175,
+            "ppv_top0_1pct_pres": 0.5,
+            "auroc_pres": 0.8036679292929293,
+            "auprc_pres": 0.12559351169754446,
+            "mean_pos_pres_logit": -0.2628,
+            "mean_top1_allele_resp": 0.5647,
+            "mean_resp_norm_entropy": 0.6366,
+            "locus_resp_share": {
+              "HLA-A": 0.3302,
+              "HLA-B": 0.5689,
+              "HLA-C": 0.1009
+            }
+          },
+          "bag_3_6al": {
+            "n_alleles": 6,
+            "alleles": [
+              "HLA-A*02:03",
+              "HLA-A*11:01",
+              "HLA-B*38:02",
+              "HLA-B*46:01",
+              "HLA-C*02:02",
+              "HLA-C*07:02"
+            ],
+            "n_pos": 40,
+            "n_dec": 3960,
+            "ppv_1to99_pres": 0.325,
+            "ppv_top0_1pct_pres": 0.75,
+            "auroc_pres": 0.7869760101010101,
+            "auprc_pres": 0.17695425265402548,
+            "mean_pos_pres_logit": -0.2105,
+            "mean_top1_allele_resp": 0.591,
+            "mean_resp_norm_entropy": 0.6165,
+            "locus_resp_share": {
+              "HLA-A": 0.6724,
+              "HLA-B": 0.2578,
+              "HLA-C": 0.0698
+            }
+          },
+          "bag_4_6al": {
+            "n_alleles": 6,
+            "alleles": [
+              "HLA-A*02:01",
+              "HLA-A*24:20",
+              "HLA-B*15:01",
+              "HLA-B*55:02",
+              "HLA-C*01:06",
+              "HLA-C*08:01"
+            ],
+            "n_pos": 40,
+            "n_dec": 3960,
+            "ppv_1to99_pres": 0.1,
+            "ppv_top0_1pct_pres": 0.0,
+            "auroc_pres": 0.7282449494949494,
+            "auprc_pres": 0.05504641961411974,
+            "mean_pos_pres_logit": -0.4659,
+            "mean_top1_allele_resp": 0.5449,
+            "mean_resp_norm_entropy": 0.6988,
+            "locus_resp_share": {
+              "HLA-A": 0.3065,
+              "HLA-B": 0.5729,
+              "HLA-C": 0.1206
+            }
+          },
+          "bag_5_6al": {
+            "n_alleles": 6,
+            "alleles": [
+              "HLA-A*02:01",
+              "HLA-A*26:01",
+              "HLA-B*07:02",
+              "HLA-B*54:01",
+              "HLA-C*01:02",
+              "HLA-C*07:02"
+            ],
+            "n_pos": 40,
+            "n_dec": 3960,
+            "ppv_1to99_pres": 0.175,
+            "ppv_top0_1pct_pres": 0.75,
+            "auroc_pres": 0.7908775252525253,
+            "auprc_pres": 0.1492857087785756,
+            "mean_pos_pres_logit": -0.3781,
+            "mean_top1_allele_resp": 0.4948,
+            "mean_resp_norm_entropy": 0.7081,
+            "locus_resp_share": {
+              "HLA-A": 0.3758,
+              "HLA-B": 0.5159,
+              "HLA-C": 0.1083
+            }
+          }
+        }
+      },
+      "v16_disjoint_multiallele_elution_ii_val": {
+        "n_bags": 1,
+        "n_pos": 150,
+        "n_dec": 14850,
+        "ppv_1to99_pres": 0.04,
+        "ppv_top0_1pct_pres": 0.2,
+        "auroc_pres": 0.5713,
+        "auprc_pres": 0.0232,
+        "mean_pos_pres_logit": -1.1376,
+        "mean_top1_allele_resp": 0.5481,
+        "mean_resp_norm_entropy": 0.7033,
+        "locus_resp_share": {
+          "HLA-DQ": 0.2264,
+          "HLA-DR": 0.7736
+        },
+        "per_bag": {
+          "bag_0_6al": {
+            "n_alleles": 6,
+            "alleles": [
+              "HLA-DQA1*01:01/HLA-DQB1*05:01",
+              "HLA-DQA1*01:01/HLA-DQB1*06:02",
+              "HLA-DQA1*01:02/HLA-DQB1*05:01",
+              "HLA-DQA1*01:02/HLA-DQB1*06:02",
+              "HLA-DRA*01:01/HLA-DRB1*01:01",
+              "HLA-DRA*01:01/HLA-DRB1*15:01"
+            ],
+            "n_pos": 150,
+            "n_dec": 14850,
+            "ppv_1to99_pres": 0.04,
+            "ppv_top0_1pct_pres": 0.2,
+            "auroc_pres": 0.5713306397306397,
+            "auprc_pres": 0.023220679916284216,
+            "mean_pos_pres_logit": -1.1376,
+            "mean_top1_allele_resp": 0.5481,
+            "mean_resp_norm_entropy": 0.7033,
+            "locus_resp_share": {
+              "HLA-DQ": 0.2264,
+              "HLA-DR": 0.7736
+            }
+          }
+        }
+      },
+      "v16_disjoint_tcell_i_val": {
+        "n_total": 1449,
+        "n_unique_peptides": 957,
+        "n_families": 3,
+        "macro_auroc": 0.6487,
+        "macro_auprc": 0.7468,
+        "by_family": {
+          "activation_or_proliferation": {
+            "n": 173,
+            "n_pos": 95,
+            "auroc": 0.6200404858299595,
+            "auprc": 0.7229285022448337
+          },
+          "cytotoxicity": {
+            "n": 157,
+            "n_pos": 125,
+            "auroc": 0.59775,
+            "auprc": 0.8690083430899511
+          },
+          "soluble_factor_release": {
+            "n": 1053,
+            "n_pos": 427,
+            "auroc": 0.7284288931620415,
+            "auprc": 0.648501320268801
+          }
+        }
+      },
+      "v16_disjoint_tcell_i_human_8_15_val": {
+        "n_total": 287,
+        "n_unique_peptides": 148,
+        "n_families": 2,
+        "macro_auroc": 0.4257,
+        "macro_auprc": 0.8682,
+        "by_family": {
+          "cytotoxicity": {
+            "n": 57,
+            "n_pos": 48,
+            "auroc": 0.42592592592592593,
+            "auprc": 0.8520395870521131
+          },
+          "soluble_factor_release": {
+            "n": 145,
+            "n_pos": 132,
+            "auroc": 0.4254079254079254,
+            "auprc": 0.8844039178588496
+          }
+        }
+      },
+      "v16_disjoint_tcell_ii_val": {
+        "n_total": 7086,
+        "n_unique_peptides": 2758,
+        "n_families": 4,
+        "macro_auroc": 0.6543,
+        "macro_auprc": 0.7611,
+        "by_family": {
+          "activation_or_proliferation": {
+            "n": 3053,
+            "n_pos": 1292,
+            "auroc": 0.46894904738547444,
+            "auprc": 0.4528875408029897
+          },
+          "cytotoxicity": {
+            "n": 52,
+            "n_pos": 43,
+            "auroc": 0.6330749354005168,
+            "auprc": 0.9159233458952176
+          },
+          "pmhc_multimer": {
+            "n": 490,
+            "n_pos": 289,
+            "auroc": 0.7310592366885297,
+            "auprc": 0.8146319384918455
+          },
+          "soluble_factor_release": {
+            "n": 3491,
+            "n_pos": 2165,
+            "auroc": 0.7841872794596609,
+            "auprc": 0.8608418205859463
+          }
+        }
+      },
+      "oos_stability": {
+        "jappe_td50_disjoint": {
+          "n": 394,
+          "spearman": 0.3128,
+          "rmse": 5.249,
+          "bias": -1.6519
+        },
+        "jappe_td50_all_n400": {
+          "n": 400,
+          "spearman": 0.3073,
+          "rmse": 5.2373,
+          "bias": -1.664
+        },
+        "half_life_disjoint_footnote": {
+          "n": 65,
+          "spearman": 0.289,
+          "rmse": 0.9868,
+          "bias": -0.1361
+        },
+        "half_life_all_n1214_footnote": {
+          "n": 1214,
+          "spearman": 0.7217,
+          "rmse": 0.6336,
+          "bias": -0.0651
+        }
+      },
+      "codex_676_cls2": {
+        "n": 676,
+        "n_eligible_alleles": 13,
+        "within_allele_spearman": 0.493,
+        "pooled_spearman": 0.4675,
+        "rmse_log10_nm": 1.1531,
+        "bias_log10_nm": -0.0799,
+        "optical_n": 495,
+        "optical_spearman": 0.3996,
+        "optical_rmse": 1.2401,
+        "optical_bias": -0.2032,
+        "radiometric_n": 181,
+        "radiometric_spearman": 0.6803,
+        "radiometric_rmse": 0.8719,
+        "pct_sota_within_allele": 129.16,
+        "pct_sota_pooled": 142.92
+      },
+      "elapsed_sec": 22.4,
+      "sota_14panel_summary": {
+        "n_panels": 12,
+        "mean14_pct_sota": 94.46,
+        "median14_pct_sota": 94.97,
+        "panels": {
+          "sa_i": {
+            "label": "Class I SA Elution 1:99",
+            "raw": 0.3623,
+            "ref_tool": "BigMHC_EL",
+            "ref_val": 0.3818,
+            "pct_sota": 94.89
+          },
+          "ma_i": {
+            "label": "Class I MA Diploid 1:99",
+            "raw": 0.1958,
+            "ref_tool": "BigMHC_EL",
+            "ref_val": 0.2458,
+            "pct_sota": 79.66
+          },
+          "sa_ii": {
+            "label": "Class II SA Elution 1:99",
+            "raw": 0.1722,
+            "ref_tool": "NetMHCIIpan_4_3_EL",
+            "ref_val": 0.15,
+            "pct_sota": 114.8
+          },
+          "ma_ii": {
+            "label": "Class II MA Diploid 1:99",
+            "raw": 0.04,
+            "ref_tool": "NetMHCIIpan_4_3_EL",
+            "ref_val": 0.12,
+            "pct_sota": 33.33
+          },
+          "ba2_radio": {
+            "label": "Class II BA: Radio IC50",
+            "raw": 0.7395,
+            "ref_tool": "NetMHCIIpan_4_3_BA",
+            "ref_val": 0.6936,
+            "pct_sota": 106.61
+          },
+          "ba2_fluor": {
+            "label": "Class II BA: Fluor IC50",
+            "raw": 0.4076,
+            "ref_tool": "NetMHCIIpan_4_3_BA",
+            "ref_val": 0.2677,
+            "pct_sota": 152.26
+          },
+          "td50": {
+            "label": "Jappe 2020 Class I Td50",
+            "raw": 0.3128,
+            "ref_tool": "NetMHCstabpan_1_0",
+            "ref_val": 0.3519,
+            "pct_sota": 88.89
+          },
+          "tc1_sf": {
+            "label": "CD8+ T-Cell: Soluble Factor",
+            "raw": 0.7284,
+            "ref_tool": "NetMHCpan_4_2_EL",
+            "ref_val": 0.6324,
+            "pct_sota": 115.18
+          },
+          "tc1_human": {
+            "label": "CD8+ Human 8-15 (Macro)",
+            "raw": 0.4257,
+            "ref_tool": "NetMHCpan_4_2_EL_proxy",
+            "ref_val": 0.6542,
+            "pct_sota": 65.07
+          },
+          "tc2_sf": {
+            "label": "CD4+ T-Cell: Soluble Factor",
+            "raw": 0.7842,
+            "ref_tool": "NetMHCIIpan_4_3_BA",
+            "ref_val": 0.6945,
+            "pct_sota": 112.91
+          },
+          "tc2_act": {
+            "label": "CD4+ T-Cell: Activation",
+            "raw": 0.4689,
+            "ref_tool": "NetMHCIIpan_4_3_EL",
+            "ref_val": 0.6263,
+            "pct_sota": 74.88
+          },
+          "tc2_mult": {
+            "label": "CD4+ T-Cell: Multimer",
+            "raw": 0.7311,
+            "ref_tool": "NetMHCIIpan_4_3_EL",
+            "ref_val": 0.7691,
+            "pct_sota": 95.05
+          }
+        }
+      }
+    }
+  }
+}

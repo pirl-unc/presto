@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2027-01-01T06:16:45.368404+00:00",
+  "generated_at_utc": "2027-01-01T09:25:52.054334+00:00",
   "test_accessed": false,
   "disjoint_sota_denominators": {
     "i_sa": 0.3818,
@@ -203,6 +203,34 @@
       "rank": 7,
       "data": "v20",
       "wave": "G2",
+      "model": "G2 (L F6)@2400",
+      "step": 2400,
+      "schedule_note": "post-decay",
+      "metrics_pct_sota": {
+        "i_sa": 88.19,
+        "i_ma": 69.49,
+        "ii_sa": 130.53,
+        "ii_ma": 50.0,
+        "ii_rad": 97.56,
+        "ii_flu": 163.02,
+        "i_td50": 87.01,
+        "cd8_cyt": 108.21,
+        "cd8_hum": 67.58,
+        "cd4_cyt": 110.11,
+        "cd4_act": 76.26,
+        "cd4_mul": 99.15,
+        "ii_fam": 178.23550856726214,
+        "ii_wa": 135.81,
+        "mean12": 95.59250000000003,
+        "med12": 92.875,
+        "ii_chk": 104.7
+      },
+      "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/final/G2/disjoint_14panel_eval.json"
+    },
+    {
+      "rank": 8,
+      "data": "v20",
+      "wave": "G2",
       "model": "G2 (L F6)@1500*",
       "step": 1500,
       "schedule_note": "peak-LR",
@@ -227,7 +255,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1500_decay.json"
     },
     {
-      "rank": 8,
+      "rank": 9,
       "data": "v19",
       "wave": "F",
       "model": "F5 (F3+C2b)",
@@ -255,7 +283,7 @@
       "source": "2026-12-30_1800_antigravity_v9-wave-f-v19-frontrunners-gcp/results/arms/F5/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 9,
+      "rank": 10,
       "data": "v17",
       "wave": "M2",
       "model": "M3b (exp H-b)",
@@ -283,7 +311,7 @@
       "source": "2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/results/arms/M3b/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 10,
+      "rank": 11,
       "data": "v20",
       "wave": "G2",
       "model": "G0 (M F3)@1900*",
@@ -310,7 +338,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1500_decay.json"
     },
     {
-      "rank": 11,
+      "rank": 12,
       "data": "v16",
       "wave": "Wave L",
       "model": "L0 (50:1)",
@@ -337,7 +365,7 @@
       "source": "2026-12-29_1745_antigravity_pos-enc-core-rel-250step/results/v16_disjoint_11ckpt_eval.json"
     },
     {
-      "rank": 12,
+      "rank": 13,
       "data": "v17",
       "wave": "M1",
       "model": "M1a (+RoPE)",
@@ -365,7 +393,7 @@
       "source": "2026-12-29_2320_antigravity_v9-wave-m-part1-v17-gcp/results/disjoint_v16_eval_7arms.json"
     },
     {
-      "rank": 13,
+      "rank": 14,
       "data": "v20",
       "wave": "G2",
       "model": "G2 (L F6)@1800*",
@@ -392,7 +420,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1500_decay.json"
     },
     {
-      "rank": 14,
+      "rank": 15,
       "data": "v17",
       "wave": "D",
       "model": "D_C2a (QK+RMS)",
@@ -420,7 +448,35 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D_C2a/disjoint_14panel_eval.json"
     },
     {
-      "rank": 15,
+      "rank": 16,
+      "data": "v20",
+      "wave": "G2",
+      "model": "G0 (M F3)@2400",
+      "step": 2400,
+      "schedule_note": "post-decay",
+      "metrics_pct_sota": {
+        "i_sa": 94.89,
+        "i_ma": 79.66,
+        "ii_sa": 114.8,
+        "ii_ma": 33.33,
+        "ii_rad": 106.61,
+        "ii_flu": 152.26,
+        "i_td50": 88.89,
+        "cd8_cyt": 115.18,
+        "cd8_hum": 65.07,
+        "cd4_cyt": 112.91,
+        "cd4_act": 74.88,
+        "cd4_mul": 95.05,
+        "ii_fam": 180.75100255195042,
+        "ii_wa": 129.16,
+        "mean12": 94.46083333333331,
+        "med12": 94.97,
+        "ii_chk": 109.0
+      },
+      "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/final/G0/disjoint_14panel_eval.json"
+    },
+    {
+      "rank": 17,
       "data": "v17",
       "wave": "M2",
       "model": "M3a (disc PFR)",
@@ -448,7 +504,7 @@
       "source": "2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/results/arms/M3a/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 16,
+      "rank": 18,
       "data": "v19",
       "wave": "F",
       "model": "F1 (+M3b)",
@@ -476,7 +532,7 @@
       "source": "2026-12-30_1800_antigravity_v9-wave-f-v19-frontrunners-gcp/results/arms/F1/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 17,
+      "rank": 19,
       "data": "v17",
       "wave": "M1",
       "model": "M0 (sin)",
@@ -504,7 +560,7 @@
       "source": "2026-12-29_2320_antigravity_v9-wave-m-part1-v17-gcp/results/disjoint_v16_eval_7arms.json"
     },
     {
-      "rank": 18,
+      "rank": 20,
       "data": "v20",
       "wave": "G2",
       "model": "G1 (M+B3+C2b)@2200*",
@@ -531,7 +587,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1500_decay.json"
     },
     {
-      "rank": 19,
+      "rank": 21,
       "data": "v17",
       "wave": "M2",
       "model": "M4b (eq \u00b1.5)",
@@ -559,7 +615,7 @@
       "source": "2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/results/arms/M4b/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 20,
+      "rank": 22,
       "data": "v17",
       "wave": "M2",
       "model": "M2a_bag",
@@ -587,7 +643,7 @@
       "source": "2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/results/arms/M2a_bag/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 21,
+      "rank": 23,
       "data": "v20",
       "wave": "G2",
       "model": "G2 (L F6)@1200*",
@@ -614,7 +670,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1000_1200.json"
     },
     {
-      "rank": 22,
+      "rank": 24,
       "data": "v17",
       "wave": "M2",
       "model": "M2b_bag",
@@ -642,7 +698,7 @@
       "source": "2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/results/arms/M2b_bag/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 23,
+      "rank": 25,
       "data": "v17",
       "wave": "D",
       "model": "D_C1a (3DCb1)",
@@ -670,7 +726,7 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D_C1a/disjoint_14panel_eval.json"
     },
     {
-      "rank": 24,
+      "rank": 26,
       "data": "v16",
       "wave": "1ep-ref",
       "model": "G1@1000",
@@ -696,7 +752,7 @@
       "source": "2026-12-29_1745_antigravity_pos-enc-core-rel-250step/results/v16_disjoint_11ckpt_eval.json"
     },
     {
-      "rank": 25,
+      "rank": 27,
       "data": "v17",
       "wave": "M2",
       "model": "M_star",
@@ -724,7 +780,7 @@
       "source": "2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/results/arms/M_star/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 26,
+      "rank": 28,
       "data": "v20",
       "wave": "G2",
       "model": "G2 (L F6)@1000*",
@@ -751,7 +807,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1000_1200.json"
     },
     {
-      "rank": 27,
+      "rank": 29,
       "data": "v17",
       "wave": "M2",
       "model": "M4a (eq 0.0)",
@@ -779,7 +835,7 @@
       "source": "2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/results/arms/M4a/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 28,
+      "rank": 30,
       "data": "v19",
       "wave": "F",
       "model": "F2 (+M2b_bag)",
@@ -807,7 +863,63 @@
       "source": "2026-12-30_1800_antigravity_v9-wave-f-v19-frontrunners-gcp/results/arms/F2/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 29,
+      "rank": 31,
+      "data": "v20",
+      "wave": "G2",
+      "model": "G1 (M+B3+C2b)@2400",
+      "step": 2400,
+      "schedule_note": "post-decay",
+      "metrics_pct_sota": {
+        "i_sa": 95.55,
+        "i_ma": 76.28,
+        "ii_sa": 113.87,
+        "ii_ma": 44.42,
+        "ii_rad": 98.92,
+        "ii_flu": 142.36,
+        "i_td50": 92.19,
+        "cd8_cyt": 112.16,
+        "cd8_hum": 57.77,
+        "cd4_cyt": 113.11,
+        "cd4_act": 74.45,
+        "cd4_mul": 96.15,
+        "ii_fam": 175.02734232592056,
+        "ii_wa": 112.63,
+        "mean12": 93.10250000000002,
+        "med12": 95.85,
+        "ii_chk": 105.0
+      },
+      "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/final/G1/disjoint_14panel_eval.json"
+    },
+    {
+      "rank": 32,
+      "data": "v20",
+      "wave": "G2",
+      "model": "G3 (L synth)@2400",
+      "step": 2400,
+      "schedule_note": "post-decay",
+      "metrics_pct_sota": {
+        "i_sa": 96.57,
+        "i_ma": 71.2,
+        "ii_sa": 119.47,
+        "ii_ma": 44.42,
+        "ii_rad": 94.67,
+        "ii_flu": 135.34,
+        "i_td50": 97.87,
+        "cd8_cyt": 113.21,
+        "cd8_hum": 61.4,
+        "cd4_cyt": 113.08,
+        "cd4_act": 77.53,
+        "cd4_mul": 91.39,
+        "ii_fam": 178.96463725847613,
+        "ii_wa": 95.7,
+        "mean12": 93.01250000000003,
+        "med12": 95.62,
+        "ii_chk": 105.9
+      },
+      "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/final/G3/disjoint_14panel_eval.json"
+    },
+    {
+      "rank": 33,
       "data": "v17",
       "wave": "D",
       "model": "D0 (M1a anc)",
@@ -835,7 +947,7 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D0/disjoint_14panel_eval.json"
     },
     {
-      "rank": 30,
+      "rank": 34,
       "data": "v17",
       "wave": "D",
       "model": "D_D1 (coreSf)",
@@ -863,7 +975,7 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D_D1/disjoint_14panel_eval.json"
     },
     {
-      "rank": 31,
+      "rank": 35,
       "data": "v17",
       "wave": "D",
       "model": "D_D2 (+physSf)",
@@ -891,7 +1003,7 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D_D2/disjoint_14panel_eval.json"
     },
     {
-      "rank": 32,
+      "rank": 36,
       "data": "v20",
       "wave": "G2",
       "model": "G3 (L synth)@1500*",
@@ -918,7 +1030,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1500_decay.json"
     },
     {
-      "rank": 33,
+      "rank": 37,
       "data": "v17",
       "wave": "M1",
       "model": "M2a (naive LSE)",
@@ -946,7 +1058,7 @@
       "source": "2026-12-29_2320_antigravity_v9-wave-m-part1-v17-gcp/results/disjoint_v16_eval_7arms.json"
     },
     {
-      "rank": 34,
+      "rank": 38,
       "data": "v17",
       "wave": "D",
       "model": "D_C1b (3DCb2)",
@@ -974,7 +1086,7 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D_C1b/disjoint_14panel_eval.json"
     },
     {
-      "rank": 35,
+      "rank": 39,
       "data": "v19",
       "wave": "F",
       "model": "F7 (F6+all+T)",
@@ -1002,7 +1114,7 @@
       "source": "2026-12-30_1800_antigravity_v9-wave-f-v19-frontrunners-gcp/results/arms/F7/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 36,
+      "rank": 40,
       "data": "v17",
       "wave": "M1",
       "model": "M1b (RoPE SA)",
@@ -1030,7 +1142,7 @@
       "source": "2026-12-29_2320_antigravity_v9-wave-m-part1-v17-gcp/results/disjoint_v16_eval_7arms.json"
     },
     {
-      "rank": 37,
+      "rank": 41,
       "data": "v20",
       "wave": "G2",
       "model": "G0 (M F3)@1200*",
@@ -1057,7 +1169,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1000_1200.json"
     },
     {
-      "rank": 38,
+      "rank": 42,
       "data": "v17",
       "wave": "D",
       "model": "D_B1 (L dedMS)",
@@ -1085,7 +1197,7 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D_B1/disjoint_14panel_eval.json"
     },
     {
-      "rank": 39,
+      "rank": 43,
       "data": "v20",
       "wave": "G2",
       "model": "G1 (M+B3+C2b)@1200*",
@@ -1112,7 +1224,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1000_1200.json"
     },
     {
-      "rank": 40,
+      "rank": 44,
       "data": "v20",
       "wave": "G2",
       "model": "G3 (L synth)@1000*",
@@ -1139,7 +1251,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1000_1200.json"
     },
     {
-      "rank": 41,
+      "rank": 45,
       "data": "v20",
       "wave": "G2",
       "model": "G3 (L synth)@1200*",
@@ -1166,7 +1278,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1000_1200.json"
     },
     {
-      "rank": 42,
+      "rank": 46,
       "data": "v17",
       "wave": "D",
       "model": "D_A1 (dTermI)",
@@ -1194,7 +1306,7 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D_A1/disjoint_14panel_eval.json"
     },
     {
-      "rank": 43,
+      "rank": 47,
       "data": "v20",
       "wave": "G2",
       "model": "G1 (M+B3+C2b)@1000*",
@@ -1221,7 +1333,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1000_1200.json"
     },
     {
-      "rank": 44,
+      "rank": 48,
       "data": "v17",
       "wave": "D",
       "model": "D_A2 (dTermIM)",
@@ -1249,7 +1361,7 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D_A2/disjoint_14panel_eval.json"
     },
     {
-      "rank": 45,
+      "rank": 49,
       "data": "v19",
       "wave": "F",
       "model": "F4 (F3+Therm)",
@@ -1277,7 +1389,7 @@
       "source": "2026-12-30_1800_antigravity_v9-wave-f-v19-frontrunners-gcp/results/arms/F4/result/disjoint_14panel_eval.json"
     },
     {
-      "rank": 46,
+      "rank": 50,
       "data": "v17",
       "wave": "D",
       "model": "D_B3 (L shDfl)",
@@ -1305,7 +1417,7 @@
       "source": "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp/results/D_B3/disjoint_14panel_eval.json"
     },
     {
-      "rank": 47,
+      "rank": 51,
       "data": "v20",
       "wave": "G2",
       "model": "G1 (M+B3+C2b)@1500*",
@@ -1332,7 +1444,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1500_decay.json"
     },
     {
-      "rank": 48,
+      "rank": 52,
       "data": "v17",
       "wave": "M1",
       "model": "M0b (+band)",
@@ -1360,7 +1472,7 @@
       "source": "2026-12-29_2320_antigravity_v9-wave-m-part1-v17-gcp/results/disjoint_v16_eval_7arms.json"
     },
     {
-      "rank": 49,
+      "rank": 53,
       "data": "v17",
       "wave": "M1",
       "model": "M2b (naive loc)",
@@ -1388,7 +1500,7 @@
       "source": "2026-12-29_2320_antigravity_v9-wave-m-part1-v17-gcp/results/disjoint_v16_eval_7arms.json"
     },
     {
-      "rank": 50,
+      "rank": 54,
       "data": "v20",
       "wave": "G2",
       "model": "G0 (M F3)@1500*",
@@ -1415,7 +1527,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1500_decay.json"
     },
     {
-      "rank": 51,
+      "rank": 55,
       "data": "v17",
       "wave": "M1",
       "model": "M0a (mix disp)",
@@ -1443,7 +1555,7 @@
       "source": "2026-12-29_2320_antigravity_v9-wave-m-part1-v17-gcp/results/disjoint_v16_eval_7arms.json"
     },
     {
-      "rank": 52,
+      "rank": 56,
       "data": "v20",
       "wave": "G2",
       "model": "G0 (M F3)@1000*",
@@ -1470,7 +1582,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/eval_step1000_1200.json"
     },
     {
-      "rank": 53,
+      "rank": 57,
       "data": "v19",
       "wave": "F",
       "model": "F0 (M1a)",
@@ -1503,6 +1615,30 @@
       "rank": 1,
       "data": "v20",
       "wave": "G2",
+      "model": "final",
+      "eval_step": 1600,
+      "max_step": 2400,
+      "phase": "peak-LR",
+      "metrics_pct_sota": {
+        "i_td50": 91.27593066211992,
+        "ii_chk": 109.1,
+        "ppv_1to99_I_pres": 88.6,
+        "ppv_1to99_II_pres": 92.3,
+        "ic50_i": 99.9,
+        "ic50_ii": 70.0,
+        "hl_clean74_rho": 143.6,
+        "cd8_macro_auc": 94.5,
+        "cd4_macro_auc": 95.0,
+        "rt_unseen_study": 103.1,
+        "im_within_run": 104.0,
+        "m6": 98.1
+      },
+      "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/final/G3/val_trajectory.jsonl"
+    },
+    {
+      "rank": 2,
+      "data": "v20",
+      "wave": "G2",
       "model": "G3 (L synth)",
       "eval_step": 1600,
       "max_step": 2400,
@@ -1524,7 +1660,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/G3_val_trajectory.jsonl"
     },
     {
-      "rank": 2,
+      "rank": 3,
       "data": "v13",
       "wave": "W2",
       "model": "B1 (V4 warm-start)",
@@ -1546,7 +1682,7 @@
       "source": "2026-12-20_1905_antigravity_v9-anchor-bulge-physim-and-a1plus/results/B1_a1plus_trackreg_cls2_khard/val_trajectory.jsonl"
     },
     {
-      "rank": 3,
+      "rank": 4,
       "data": "v13",
       "wave": "RegR",
       "model": "R4_distill_netmhc",
@@ -1568,7 +1704,7 @@
       "source": "2026-12-23_1305_antigravity_v9-register-gradients-and-distill-screen/results/R4_distill_netmhc_s42/R4_distill_netmhc_s42__M_5.3M__s42__2fce52ee/val_trajectory.jsonl"
     },
     {
-      "rank": 4,
+      "rank": 5,
       "data": "v13",
       "wave": "W2",
       "model": "B2 (V4 +swap/diff)",
@@ -1590,7 +1726,7 @@
       "source": "2026-12-20_1905_antigravity_v9-anchor-bulge-physim-and-a1plus/results/B2_a1plus_trackreg_cls2_khard_alleleswap/val_trajectory.jsonl"
     },
     {
-      "rank": 5,
+      "rank": 6,
       "data": "v13",
       "wave": "W1",
       "model": "A1 (V4 adapted)",
@@ -1612,7 +1748,7 @@
       "source": "2026-12-20_0900_antigravity_v9-generalizing-v4-causal-register-bakeoff/results/A1_v4_adapted_v13/val_trajectory.jsonl"
     },
     {
-      "rank": 6,
+      "rank": 7,
       "data": "v13",
       "wave": "RegR",
       "model": "R5_synth_R1_R2",
@@ -1634,7 +1770,31 @@
       "source": "2026-12-23_1305_antigravity_v9-register-gradients-and-distill-screen/results/R5_synth_R1_R2_s42/R5_synth_R1_R2_s42__M_5.3M__s42__5f16d3a6/val_trajectory.jsonl"
     },
     {
-      "rank": 7,
+      "rank": 8,
+      "data": "v20",
+      "wave": "G2",
+      "model": "final",
+      "eval_step": 1600,
+      "max_step": 2400,
+      "phase": "peak-LR",
+      "metrics_pct_sota": {
+        "i_td50": 95.02699630576868,
+        "ii_chk": 113.3,
+        "ppv_1to99_I_pres": 89.7,
+        "ppv_1to99_II_pres": 75.0,
+        "ic50_i": 99.8,
+        "ic50_ii": 68.6,
+        "hl_clean74_rho": 139.9,
+        "cd8_macro_auc": 93.6,
+        "cd4_macro_auc": 90.5,
+        "rt_unseen_study": 100.9,
+        "im_within_run": 104.0,
+        "m6": 94.4
+      },
+      "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/final/G1/val_trajectory.jsonl"
+    },
+    {
+      "rank": 9,
       "data": "v20",
       "wave": "G2",
       "model": "G1 (M+B3+C2b)",
@@ -1658,7 +1818,31 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/G1_val_trajectory.jsonl"
     },
     {
-      "rank": 8,
+      "rank": 10,
+      "data": "v20",
+      "wave": "G2",
+      "model": "final",
+      "eval_step": 1600,
+      "max_step": 2400,
+      "phase": "peak-LR",
+      "metrics_pct_sota": {
+        "i_td50": 102.10287013356067,
+        "ii_chk": 110.0,
+        "ppv_1to99_I_pres": 87.8,
+        "ppv_1to99_II_pres": 88.5,
+        "ic50_i": 99.3,
+        "ic50_ii": 74.6,
+        "hl_clean74_rho": 123.2,
+        "cd8_macro_auc": 91.1,
+        "cd4_macro_auc": 90.7,
+        "rt_unseen_study": 101.7,
+        "im_within_run": 103.9,
+        "m6": 94.1
+      },
+      "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/final/G2/val_trajectory.jsonl"
+    },
+    {
+      "rank": 11,
       "data": "v20",
       "wave": "G2",
       "model": "G2 (L F6)",
@@ -1682,7 +1866,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/G2_val_trajectory.jsonl"
     },
     {
-      "rank": 9,
+      "rank": 12,
       "data": "v13",
       "wave": "W3",
       "model": "B4 (V4 groove91)",
@@ -1704,7 +1888,31 @@
       "source": "2026-12-21_1110_antigravity_mhcseqs258-groove-repr-bakeoff/results/B4_a1plus_groove91_alleleswap/val_trajectory.jsonl"
     },
     {
-      "rank": 10,
+      "rank": 13,
+      "data": "v20",
+      "wave": "G2",
+      "model": "final",
+      "eval_step": 1600,
+      "max_step": 2400,
+      "phase": "peak-LR",
+      "metrics_pct_sota": {
+        "i_td50": 105.79710144927537,
+        "ii_chk": 107.1,
+        "ppv_1to99_I_pres": 85.7,
+        "ppv_1to99_II_pres": 76.9,
+        "ic50_i": 99.2,
+        "ic50_ii": 77.6,
+        "hl_clean74_rho": 126.5,
+        "cd8_macro_auc": 90.4,
+        "cd4_macro_auc": 85.4,
+        "rt_unseen_study": 68.3,
+        "im_within_run": 103.9,
+        "m6": 92.7
+      },
+      "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/final/G0/val_trajectory.jsonl"
+    },
+    {
+      "rank": 14,
       "data": "v20",
       "wave": "G2",
       "model": "G0 (M F3)",
@@ -1728,7 +1936,7 @@
       "source": "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/results/mid_eval/G0_val_trajectory.jsonl"
     },
     {
-      "rank": 11,
+      "rank": 15,
       "data": "v14",
       "wave": "Wave G14",
       "model": "G0 (sliding anchor)",
@@ -1752,7 +1960,7 @@
       "source": "2026-12-25_1415_antigravity_v9-wave-g-binding-interfaces/results/G0_anchor_sliding_softpocket_1500_bs1024_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 12,
+      "rank": 16,
       "data": "v14",
       "wave": "Wave G14",
       "model": "G1 (sliding fixed)",
@@ -1776,7 +1984,7 @@
       "source": "2026-12-25_1415_antigravity_v9-wave-g-binding-interfaces/results/G1_fixed_sliding_rep_pfr_1500_bs1024_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 13,
+      "rank": 17,
       "data": "v13",
       "wave": "PureP",
       "model": "P1_em_boltz_core72",
@@ -1798,7 +2006,7 @@
       "source": "2026-12-23_2000_antigravity_v9-pure-em-register-and-lean-encoder/results/P1_em_boltz_core72_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 14,
+      "rank": 18,
       "data": "v14",
       "wave": "Wave G14",
       "model": "G2 (bidir induced-fit)",
@@ -1822,7 +2030,7 @@
       "source": "2026-12-25_1415_antigravity_v9-wave-g-binding-interfaces/results/G2_designB_sliding_bidirectional_1500_bs1024_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 15,
+      "rank": 19,
       "data": "v13",
       "wave": "PureP",
       "model": "P2_em_boltz_pinned_ent",
@@ -1844,7 +2052,7 @@
       "source": "2026-12-23_2000_antigravity_v9-pure-em-register-and-lean-encoder/results/P2_em_boltz_pinned_ent_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 16,
+      "rank": 20,
       "data": "v13",
       "wave": "RegR",
       "model": "R2_nested_reg_kl",
@@ -1866,7 +2074,7 @@
       "source": "2026-12-23_1305_antigravity_v9-register-gradients-and-distill-screen/results/R2_nested_reg_kl_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 17,
+      "rank": 21,
       "data": "v13",
       "wave": "RegR",
       "model": "R1_boltz_unbounded",
@@ -1888,7 +2096,7 @@
       "source": "2026-12-23_1305_antigravity_v9-register-gradients-and-distill-screen/results/R1_boltz_unbounded_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 18,
+      "rank": 22,
       "data": "v13",
       "wave": "Wave C",
       "model": "C1_clean_anchor",
@@ -1910,7 +2118,7 @@
       "source": "2026-12-24_0815_antigravity_v9-wave-c-clean-pure-synthesis/results/C1_clean_anchor_3k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 19,
+      "rank": 23,
       "data": "v13",
       "wave": "W5b",
       "model": "F6_diverse_muon",
@@ -1932,7 +2140,7 @@
       "source": "2026-12-22_1315_antigravity_v9-diversity-optimizer-2x2/results/F6_diverse_muon/val_trajectory.jsonl"
     },
     {
-      "rank": 20,
+      "rank": 24,
       "data": "v13",
       "wave": "RegR",
       "model": "R6_binding_groove87",
@@ -1954,7 +2162,7 @@
       "source": "2026-12-23_1305_antigravity_v9-register-gradients-and-distill-screen/results/R6_binding_groove87_s42/R6_binding_groove87_s42__M_5.3M__s42__a9c0910a/val_trajectory.jsonl"
     },
     {
-      "rank": 21,
+      "rank": 25,
       "data": "v13",
       "wave": "PureP",
       "model": "P3_em_boltz_bg87_rim13",
@@ -1976,7 +2184,7 @@
       "source": "2026-12-23_2000_antigravity_v9-pure-em-register-and-lean-encoder/results/P3_em_boltz_bg87_rim13_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 22,
+      "rank": 26,
       "data": "v13",
       "wave": "Wave D4k",
       "model": "D1_mean6_c1_enzyme",
@@ -1999,7 +2207,7 @@
       "source": "2026-12-24_1510_antigravity_v9-wave-d-diversified-4k/results/D1_mean6_c1_enzyme_4k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 23,
+      "rank": 27,
       "data": "v13",
       "wave": "RegR",
       "model": "R3_boltz_binder_ent",
@@ -2021,7 +2229,7 @@
       "source": "2026-12-23_1305_antigravity_v9-register-gradients-and-distill-screen/results/R3_boltz_binder_ent_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 24,
+      "rank": 28,
       "data": "v13",
       "wave": "W6a",
       "model": "F7m_boltzmann_diverse_muon",
@@ -2043,7 +2251,7 @@
       "source": "2026-12-22_2040_antigravity_v9-boltzmann-kd-and-synth/results/F7m_boltzmann_diverse_muon/val_trajectory.jsonl"
     },
     {
-      "rank": 25,
+      "rank": 29,
       "data": "v14",
       "wave": "Wave G14",
       "model": "G3 (Pairformer+DP)",
@@ -2067,7 +2275,7 @@
       "source": "2026-12-25_1415_antigravity_v9-wave-g-binding-interfaces/results/G3_designA_pairformer_monotone_dp_1500_bs1024_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 26,
+      "rank": 30,
       "data": "v13",
       "wave": "W6b",
       "model": "D1_exo_div_p070",
@@ -2089,7 +2297,7 @@
       "source": "2026-12-22_2325_antigravity_v9-exogenous-diversity-screen/results/D1_exo_div_p070/val_trajectory.jsonl"
     },
     {
-      "rank": 27,
+      "rank": 31,
       "data": "v13",
       "wave": "RegR",
       "model": "R7_bg87_q5rim13",
@@ -2111,7 +2319,7 @@
       "source": "2026-12-23_1305_antigravity_v9-register-gradients-and-distill-screen/results/R7_bg87_q5rim13_s42/R7_bg87_q5rim13_s42__M_5.3M__s42__bc9123c5/val_trajectory.jsonl"
     },
     {
-      "rank": 28,
+      "rank": 32,
       "data": "v13",
       "wave": "Wave D4k",
       "model": "D2_ic50i_c3_unified_famo",
@@ -2134,7 +2342,7 @@
       "source": "2026-12-24_1510_antigravity_v9-wave-d-diversified-4k/results/D2_ic50i_c3_unified_famo_4k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 29,
+      "rank": 33,
       "data": "v13",
       "wave": "RegR",
       "model": "R0_reg_anchor",
@@ -2156,7 +2364,7 @@
       "source": "2026-12-23_1305_antigravity_v9-register-gradients-and-distill-screen/results/R0_reg_anchor_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 30,
+      "rank": 34,
       "data": "v13",
       "wave": "PureP",
       "model": "P4_lean_encoder_bg87",
@@ -2178,7 +2386,7 @@
       "source": "2026-12-23_2000_antigravity_v9-pure-em-register-and-lean-encoder/results/P4_lean_encoder_bg87_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 31,
+      "rank": 35,
       "data": "v14",
       "wave": "Wave E",
       "model": "E3_v14_d2_supply_only",
@@ -2202,7 +2410,7 @@
       "source": "2026-12-25_0115_antigravity_v9-wave-e-v14-d2-d3-d5/results/E3_v14_d2_supply_only_3k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 32,
+      "rank": 36,
       "data": "v16",
       "wave": "Wave J",
       "model": "J0 (10x G1 2k)",
@@ -2225,7 +2433,7 @@
       "source": "2026-12-28_0520_antigravity_v9-wave-j-v16-tier1-screen/results/J0_ctrl_10x_G1_v16_2k_bs2048_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 33,
+      "rank": 37,
       "data": "v13",
       "wave": "Wave D4k",
       "model": "D4_stab_c2_thermo_hl",
@@ -2248,7 +2456,7 @@
       "source": "2026-12-24_1510_antigravity_v9-wave-d-diversified-4k/results/D4_stab_c2_thermo_hl_4k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 34,
+      "rank": 38,
       "data": "v13",
       "wave": "W5b",
       "model": "F5_muon_opt",
@@ -2270,7 +2478,7 @@
       "source": "2026-12-22_1315_antigravity_v9-diversity-optimizer-2x2/results/F5_muon_opt/val_trajectory.jsonl"
     },
     {
-      "rank": 35,
+      "rank": 39,
       "data": "v13",
       "wave": "Wave C",
       "model": "C4_enzyme_contrast",
@@ -2292,7 +2500,7 @@
       "source": "2026-12-24_0815_antigravity_v9-wave-c-clean-pure-synthesis/results/C4_enzyme_contrast_3k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 36,
+      "rank": 40,
       "data": "v14",
       "wave": "Wave F14",
       "model": "F2_v14_hero_uncapped_cyclic",
@@ -2316,7 +2524,7 @@
       "source": "2026-12-25_0820_antigravity_v9-wave-f-v14-hero-fulldata/results/F2_v14_hero_uncapped_cyclic_3k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 37,
+      "rank": 41,
       "data": "v13",
       "wave": "Wave C",
       "model": "C5_streamlined_surface",
@@ -2338,7 +2546,7 @@
       "source": "2026-12-24_0815_antigravity_v9-wave-c-clean-pure-synthesis/results/C5_streamlined_surface_3k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 38,
+      "rank": 42,
       "data": "v13",
       "wave": "Tier2T",
       "model": "T1_pure_core72_detgeom",
@@ -2360,7 +2568,7 @@
       "source": "2026-12-24_0105_antigravity_v9-tier2-3k-pure-ic50ii-and-open-physics/results/T1_pure_core72_detgeom_3k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 39,
+      "rank": 43,
       "data": "v13",
       "wave": "W3",
       "model": "A8_v9_mhcseqs_groove97",
@@ -2382,7 +2590,7 @@
       "source": "2026-12-21_1110_antigravity_mhcseqs258-groove-repr-bakeoff/results/A8_v9_mhcseqs_groove97/val_trajectory.jsonl"
     },
     {
-      "rank": 40,
+      "rank": 44,
       "data": "v14",
       "wave": "Wave E",
       "model": "E6_v14_d3_d5_synth",
@@ -2406,7 +2614,7 @@
       "source": "2026-12-25_0115_antigravity_v9-wave-e-v14-d2-d3-d5/results/E6_v14_d3_d5_synth_3k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 41,
+      "rank": 45,
       "data": "v16",
       "wave": "1ep-ref",
       "model": "G1 (1ep-ref)",
@@ -2428,7 +2636,7 @@
       "source": "2026-12-28_2035_codex_gcp-g1-ligand-epoch/results/curves.json"
     },
     {
-      "rank": 42,
+      "rank": 46,
       "data": "v14",
       "wave": "Wave F14",
       "model": "F1_v14_hero_synth",
@@ -2452,7 +2660,7 @@
       "source": "2026-12-25_0820_antigravity_v9-wave-f-v14-hero-fulldata/results/F1_v14_hero_synth_3k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 43,
+      "rank": 47,
       "data": "v14",
       "wave": "Wave F14",
       "model": "F3_v14_hero_fulldata",
@@ -2476,7 +2684,7 @@
       "source": "2026-12-25_0820_antigravity_v9-wave-f-v14-hero-fulldata/results/F3_v14_hero_fulldata_6k_bs1024_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 44,
+      "rank": 48,
       "data": "v14b",
       "wave": "Wave H",
       "model": "H0",
@@ -2500,7 +2708,7 @@
       "source": "2026-12-26_1744_antigravity_v9-wave-h-tier2-g1-vs-g3/live/H0_val_trajectory.jsonl"
     },
     {
-      "rank": 45,
+      "rank": 49,
       "data": "v13",
       "wave": "Wave C",
       "model": "C3_gentle_lr_tcell",
@@ -2522,7 +2730,7 @@
       "source": "2026-12-24_0815_antigravity_v9-wave-c-clean-pure-synthesis/results/C3_gentle_lr_tcell_3k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 46,
+      "rank": 50,
       "data": "v13",
       "wave": "Wave C",
       "model": "C2_ic50ii_open_bilinear",
@@ -2544,7 +2752,7 @@
       "source": "2026-12-24_0815_antigravity_v9-wave-c-clean-pure-synthesis/results/C2_ic50ii_open_bilinear_3k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 47,
+      "rank": 51,
       "data": "v14",
       "wave": "Wave E",
       "model": "E2_v14_d3_binding",
@@ -2568,7 +2776,7 @@
       "source": "2026-12-25_0115_antigravity_v9-wave-e-v14-d2-d3-d5/results/E2_v14_d3_binding_3k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 48,
+      "rank": 52,
       "data": "v13",
       "wave": "W3",
       "model": "A10_v9_mhcseqs_pocket46",
@@ -2590,7 +2798,7 @@
       "source": "2026-12-21_1110_antigravity_mhcseqs258-groove-repr-bakeoff/results/A10_v9_mhcseqs_pocket46/val_trajectory.jsonl"
     },
     {
-      "rank": 49,
+      "rank": 53,
       "data": "v13",
       "wave": "Tier2T",
       "model": "T4_full_synth_open_physics",
@@ -2612,7 +2820,7 @@
       "source": "2026-12-24_0105_antigravity_v9-tier2-3k-pure-ic50ii-and-open-physics/results/T4_full_synth_open_physics_3k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 50,
+      "rank": 54,
       "data": "v14",
       "wave": "Wave E",
       "model": "E5_v14_d5_split_famo",
@@ -2636,7 +2844,7 @@
       "source": "2026-12-25_0115_antigravity_v9-wave-e-v14-d2-d3-d5/results/E5_v14_d5_split_famo_3k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 51,
+      "rank": 55,
       "data": "v13",
       "wave": "Tier2T",
       "model": "T3_ic50ii_gradflow_allelediff",
@@ -2658,7 +2866,7 @@
       "source": "2026-12-24_0105_antigravity_v9-tier2-3k-pure-ic50ii-and-open-physics/results/T3_ic50ii_gradflow_allelediff_3k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 52,
+      "rank": 56,
       "data": "v16",
       "wave": "Codex3k",
       "model": "G1",
@@ -2681,7 +2889,7 @@
       "source": "2026-12-28_0907_codex_longer-register-comparison/results/runs/G1/val_trajectory.jsonl"
     },
     {
-      "rank": 53,
+      "rank": 57,
       "data": "v14",
       "wave": "Wave G14",
       "model": "G4 (Pairformer+Sinkhorn)",
@@ -2705,7 +2913,7 @@
       "source": "2026-12-25_1415_antigravity_v9-wave-g-binding-interfaces/results/G4_designC_pairformer_sinkhorn_1500_bs1024_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 54,
+      "rank": 58,
       "data": "v14",
       "wave": "Wave E",
       "model": "E1_v14_d2_anchor",
@@ -2729,7 +2937,7 @@
       "source": "2026-12-25_0115_antigravity_v9-wave-e-v14-d2-d3-d5/results/E1_v14_d2_anchor_3k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 55,
+      "rank": 59,
       "data": "v14",
       "wave": "Wave E",
       "model": "E4_v14_d2_d5_fixed_synth",
@@ -2753,7 +2961,7 @@
       "source": "2026-12-25_0115_antigravity_v9-wave-e-v14-d2-d3-d5/results/E4_v14_d2_d5_fixed_synth_3k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 56,
+      "rank": 60,
       "data": "v13",
       "wave": "W2",
       "model": "A7_v9_unified_prior_96grid",
@@ -2775,7 +2983,7 @@
       "source": "2026-12-20_1905_antigravity_v9-anchor-bulge-physim-and-a1plus/results/A7_v9_unified_prior_96grid/val_trajectory.jsonl"
     },
     {
-      "rank": 57,
+      "rank": 61,
       "data": "v13",
       "wave": "Wave D4k",
       "model": "D3_ic50ii_c1_qdiff_fluor",
@@ -2798,7 +3006,7 @@
       "source": "2026-12-24_1510_antigravity_v9-wave-d-diversified-4k/results/D3_ic50ii_c1_qdiff_fluor_4k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 58,
+      "rank": 62,
       "data": "v13",
       "wave": "Tier2T",
       "model": "T2_pure_bg87_rim13_detgeom",
@@ -2820,7 +3028,7 @@
       "source": "2026-12-24_0105_antigravity_v9-tier2-3k-pure-ic50ii-and-open-physics/results/T2_pure_bg87_rim13_detgeom_3k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 59,
+      "rank": 63,
       "data": "v13",
       "wave": "Wave D4k",
       "model": "D5_cd8_c4_recog_anchor",
@@ -2843,7 +3051,7 @@
       "source": "2026-12-24_1510_antigravity_v9-wave-d-diversified-4k/results/D5_cd8_c4_recog_anchor_4k_s42/val_trajectory.jsonl"
     },
     {
-      "rank": 60,
+      "rank": 64,
       "data": "v13",
       "wave": "W2",
       "model": "A6_v9_anchor_bulge_L18M_physIM",
@@ -2865,7 +3073,7 @@
       "source": "2026-12-20_1905_antigravity_v9-anchor-bulge-physim-and-a1plus/results/A6_v9_anchor_bulge_L18M_physIM/val_trajectory.jsonl"
     },
     {
-      "rank": 61,
+      "rank": 65,
       "data": "v13",
       "wave": "W4",
       "model": "V9_C_surface98_L18M_direct_bil",
@@ -2887,7 +3095,7 @@
       "source": "2026-12-21_1815_antigravity_v9-unified-synthesis-bakeoff/results/V9_C_surface98_L18M_direct_bilinear/val_trajectory.jsonl"
     },
     {
-      "rank": 62,
+      "rank": 66,
       "data": "v13",
       "wave": "W5a",
       "model": "F2_topopres",
@@ -2909,7 +3117,7 @@
       "source": "2026-12-22_1115_antigravity_v9-forensics-fast-screen/results/F2_topopres/val_trajectory.jsonl"
     },
     {
-      "rank": 63,
+      "rank": 67,
       "data": "v13",
       "wave": "W5a",
       "model": "F1_core72",
@@ -2931,7 +3139,7 @@
       "source": "2026-12-22_1115_antigravity_v9-forensics-fast-screen/results/F1_core72/val_trajectory.jsonl"
     },
     {
-      "rank": 64,
+      "rank": 68,
       "data": "v13",
       "wave": "W5a",
       "model": "F3_cleanfluor",
@@ -2953,7 +3161,7 @@
       "source": "2026-12-22_1115_antigravity_v9-forensics-fast-screen/results/F3_cleanfluor/val_trajectory.jsonl"
     },
     {
-      "rank": 65,
+      "rank": 69,
       "data": "v13",
       "wave": "W5a",
       "model": "F0_anchor_surface100",
@@ -2975,7 +3183,7 @@
       "source": "2026-12-22_1115_antigravity_v9-forensics-fast-screen/results/F0_anchor_surface100/val_trajectory.jsonl"
     },
     {
-      "rank": 66,
+      "rank": 70,
       "data": "v13",
       "wave": "W5b",
       "model": "F4_diverse_batch",
@@ -2997,7 +3205,7 @@
       "source": "2026-12-22_1315_antigravity_v9-diversity-optimizer-2x2/results/F4_diverse_batch/val_trajectory.jsonl"
     },
     {
-      "rank": 67,
+      "rank": 71,
       "data": "v16",
       "wave": "Codex3k",
       "model": "G3",
