@@ -3781,6 +3781,30 @@ class Presto(nn.Module):
             "row_thermal_log_survival": row_thermal_log_survival,
         }
 
+    def _effective_loading_physics(
+        self,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        detach_params: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return physically bounded Langmuir ``(kd_center_log10_nm, hill_exponent)``.
+
+        Smoothly bounds ``K_50`` within ``+/-0.50 log10`` around ``loading_half_max_kd_nm``
+        (e.g. ``[158, 1581] nM`` for ``500 nM`` init) and the Hill exponent within
+        ``[0.65, 1.50]`` (exact ``500 nM`` and ``1.0`` at Step 0; 100% ``strict=True``
+        checkpoint-compatible) so multi-epoch hard-negative pressure cannot collapse ``K_50``
+        below ``60 nM`` or flatten Hill below ``0.50`` (Wave G2 forensics).
+        """
+        p_center = self.pres_kd_center.detach() if detach_params else self.pres_kd_center
+        p_slope = self.pres_kd_slope_raw.detach() if detach_params else self.pres_kd_slope_raw
+        c0 = math.log10(float(self.config.presentation.loading_half_max_kd_nm))
+        kd_center_f = c0 + 0.50 * torch.tanh((p_center.float() - c0) / 0.50)
+        raw_h = F.softplus(p_slope.float())
+        # sigmoid(ln(7/10)) = 7/17 -> 0.65 + 0.85 * (7/17) == 1.0000 when raw_h == 1.0
+        hill_f = 0.65 + 0.85 * torch.sigmoid((raw_h - 1.0) * 2.5 - 0.35667494393873245)
+        return kd_center_f.to(device=device, dtype=dtype), hill_f.to(device=device, dtype=dtype)
+
     def _compute_binding_loading_logit(
         self,
         c_kd: torch.Tensor,
@@ -3798,11 +3822,10 @@ class Presto(nn.Module):
           ``binding_loading_logit = log(theta_bind(Kd) + pi_bg) + basal_logit``.
         """
         dev = c_kd.device
-        p_slope = self.pres_kd_slope_raw.detach() if detach_params else self.pres_kd_slope_raw
-        p_center = self.pres_kd_center.detach() if detach_params else self.pres_kd_center
         p_proc = self.pres_proc_scale_raw.detach() if detach_params else self.pres_proc_scale_raw
-        kd_slope = F.softplus(p_slope).to(device=dev, dtype=dtype)
-        kd_center = p_center.to(device=dev, dtype=dtype)
+        kd_center, kd_slope = self._effective_loading_physics(
+            device=dev, dtype=dtype, detach_params=detach_params
+        )
         proc_scale = F.softplus(p_proc).to(device=dev, dtype=dtype)
 
         ln10 = math.log(10.0)
@@ -3851,8 +3874,7 @@ class Presto(nn.Module):
         )
         dev = reg_log_kd.device
         m_b, k_reg, _ = reg_feat.shape
-        kd_slope = F.softplus(self.pres_kd_slope_raw).to(device=dev, dtype=dtype)
-        kd_center = self.pres_kd_center.to(device=dev, dtype=dtype)
+        kd_center, kd_slope = self._effective_loading_physics(device=dev, dtype=dtype)
         proc_scale = F.softplus(self.pres_proc_scale_raw).to(device=dev, dtype=dtype)
 
         vb, vr = torch.nonzero(reg_valid, as_tuple=True)
@@ -4011,8 +4033,11 @@ class Presto(nn.Module):
     def presentation_physics_summary(self) -> dict[str, float | str]:
         """Return plain-English presentation loading parameters in nanomolar (nM)."""
         with torch.no_grad():
-            kd_half_nm = float(10.0 ** float(self.pres_kd_center.detach().float().item()))
-            slope_v = float(F.softplus(self.pres_kd_slope_raw.detach().float()).item())
+            kd_center_eff, slope_eff = self._effective_loading_physics(
+                device=self.pres_kd_center.device, dtype=torch.float32, detach_params=True
+            )
+            kd_half_nm = float(10.0 ** float(kd_center_eff.item()))
+            slope_v = float(slope_eff.item())
             proc_v = float(F.softplus(self.pres_proc_scale_raw.detach().float()).item())
             pi_bg = float(
                 torch.sigmoid(self.presentation_background_floor_logit.detach().float())

@@ -776,7 +776,13 @@ def main() -> None:
     if out_p.is_file():
         results = json.loads(out_p.read_text(encoding="utf-8"))
         results.setdefault("checkpoints", {})
-        results["test_accessed"] = False
+        if results.get("test_accessed") is True:
+            raise ValueError(
+                f"Refusing to resume {out_p}: existing output has test_accessed=True; "
+                "use a clean output path instead of clearing prior test-access provenance (#338)."
+            )
+        if "test_accessed" not in results:
+            results["test_accessed"] = "unknown"
     else:
         results = {"test_accessed": False, "checkpoints": {}}
     ckpts_out: dict[str, Any] = results["checkpoints"]

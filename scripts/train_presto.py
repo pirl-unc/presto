@@ -456,7 +456,7 @@ def run_presto(
     shared_bank_size: int = 56,
     shared_bank_disjoint_sets: int = 500,
     fast_peptide_ms_batch_size: int = 2048,
-    aux_every_k_steps: int = 2,
+    aux_every_k_steps: int = 1,
     flank_dropout_p: float = 0.25,
     apc_batch_size: int = 32,
     apc_stratify_by_target: bool = True,
@@ -2509,19 +2509,27 @@ def run_presto(
 
     sb_engine: Any | None = None
     if bool(use_shared_bank_negatives):
-        from presto.training.shared_bank_negatives import SharedBankNegativeEngine
+        from presto.training.shared_bank_negatives import (
+            SharedBankNegativeEngine,
+            build_known_allele_positive_il_index,
+        )
 
+        t_pos_idx = time.monotonic()
+        known_al_pos = build_known_allele_positive_il_index((elut_i, elut_ii))
         sb_engine = SharedBankNegativeEngine(
             otf,
             k_neg=int(shared_bank_k_neg),
             k_hard=int(shared_bank_hard_k),
             bank_size_per_class=int(shared_bank_size),
             n_disjoint_sets=int(shared_bank_disjoint_sets),
+            known_allele_pos_il=known_al_pos,
         )
         print(
             f"[v6] Async Shared-Bank Negative Engine ENABLED: "
-            f"k_neg={shared_bank_k_neg} (k_hard={shared_bank_hard_k} zero-pass replay), "
-            f"bank_size={shared_bank_size}/class, disjoint_sets={shared_bank_disjoint_sets}",
+            f"k_neg={shared_bank_k_neg} (k_hard={shared_bank_hard_k} semi-hard replay, "
+            f"ring={sb_engine.hard_cache.ring_size}), bank_size={shared_bank_size}/class, "
+            f"disjoint_sets={shared_bank_disjoint_sets}, "
+            f"known_pos_excl={len(known_al_pos)} alleles ({time.monotonic() - t_pos_idx:.1f}s)",
             flush=True,
         )
 
@@ -2702,7 +2710,7 @@ def run_presto(
         lr=lr,
         weight_decay=1e-2,
         q0_lr_mult=1.5,
-        scalar_lr_mult=4.0,
+        scalar_lr_mult=1.5,
         adam_beta2=float(adam_beta2),
         bilinear_lr_mult=(
             float(bilinear_lr_mult)
@@ -3219,18 +3227,17 @@ def run_presto(
         n_proc = ac["antigen_processing_cleavage"]
         n_bulk = ac["bulk_proteomics_digests"]
         n_e2_req = 0 if ligand_epoch else min(n_elut_ii, len(elut_ii))
+        mono_e2_warmup_steps = min(300, int(float(monoallelic_cls2_warmup_frac) * elut_total))
         use_mono_e2 = (
             float(monoallelic_cls2_warmup_frac) > 0.0
             and len(elut_ii_mono) >= max(32, n_e2_req)
-            and elut_step < int(float(monoallelic_cls2_warmup_frac) * elut_total)
+            and elut_step < mono_e2_warmup_steps
         )
         if n_e2_req <= 0:
             elut_ii_batch: list[Observation] = []
         elif elut_ii_div is not None:
             if use_mono_e2:
-                prog_m = float(elut_step) / float(
-                    max(1, int(float(monoallelic_cls2_warmup_frac) * elut_total))
-                )
+                prog_m = float(elut_step) / float(max(1, mono_e2_warmup_steps))
                 mono_frac = 0.80 - 0.30 * prog_m  # 80% -> 50% mono-allelic over warmup
                 n_mono = min(len(elut_ii_mono), max(1, int(round(n_e2_req * mono_frac))))
                 n_rest = max(0, n_e2_req - n_mono)
@@ -5007,7 +5014,7 @@ def main(
     shared_bank_size: int = 56,
     shared_bank_disjoint_sets: int = 500,
     fast_peptide_ms_batch_size: int = 2048,
-    aux_every_k_steps: int = 2,
+    aux_every_k_steps: int = 1,
     flank_dropout_p: float = 0.25,
     apc_batch_size: int = 32,
     apc_stratify_by_target: bool = True,
@@ -5082,9 +5089,12 @@ def main(
     indirect_nk_double_diff_weight: float = 0.0,
     dedup_indirect_raw_streams: bool = True,
 ) -> None:
+    # Bind ONLY declared main() arguments before importing helpers (#334).
+    raw_kwargs = dict(locals())
     from presto.training.train_config import TrainConfig
 
-    train_cfg = TrainConfig.from_runner_kwargs(dict(locals()))
+    train_cfg = TrainConfig.from_runner_kwargs(raw_kwargs)
+    train_cfg.validate_for_launch()
     kwargs = train_cfg.to_runner_kwargs()
     if kwargs["bilinear_lr_mult"] <= 0.0:
         kwargs["bilinear_lr_mult"] = None

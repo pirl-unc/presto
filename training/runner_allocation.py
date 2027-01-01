@@ -303,6 +303,26 @@ class RunnerBatchAllocator:
             return self._scheduled_draws_for_step(plan.total_budget, plan.eligible_steps, elig_step)
         return plan.desired_per_step
 
+    def _cap_aux_draw(
+        self,
+        stream_name: str,
+        req_per_step: int,
+        step_i: int,
+        *,
+        elig_steps: int | None = None,
+        elig_step_idx: int | None = None,
+    ) -> int:
+        req = max(0, int(req_per_step))
+        if req <= 0 or not self.config.use_multipass_recipe:
+            return req
+        plan = self._recipe_plans.get(stream_name)
+        if plan is not None and plan.total_budget is not None and plan.eligible_steps > 0:
+            n_elig = int(elig_steps) if elig_steps is not None else int(plan.eligible_steps)
+            s_idx = int(elig_step_idx) if elig_step_idx is not None else int(step_i)
+            eff_budget = min(int(plan.total_budget), req * max(1, n_elig))
+            return self._scheduled_draws_for_step(eff_budget, max(1, n_elig), s_idx)
+        return req
+
     def step_allocation(self, step: int) -> StepStreamAllocation:
         """Compute exact per-stream sampler request counts for 1-indexed ``step``."""
         step_i = int(step)
@@ -474,9 +494,21 @@ class RunnerBatchAllocator:
             sub_counts["mapp_draw"] = mapp_draw
             counts["mapp_proteasome_ms"] = mapp_draw
 
-        # Auxiliary streams gated by configured CLI overrides
-        if avail["paired_tcr_recognition"] > 0:
+        aux_k = max(1, int(cfg.aux_every_k_steps))
+        run_aux_step = (aux_k <= 1) or (((step_i - 1) % aux_k) == 0)
+        aux_elig_steps = (self.total_steps + aux_k - 1) // aux_k
+        aux_elig_idx = ((step_i - 1) // aux_k) + 1
+
+        # Auxiliary streams gated by configured CLI overrides + multipass epoch caps
+        if run_aux_step and avail["paired_tcr_recognition"] > 0:
             n_tp = max(1, int(round(int(cfg.tcr_paired_batch_size) * aux_scale)))
+            n_tp = self._cap_aux_draw(
+                "paired_tcr_recognition",
+                min(avail["paired_tcr_recognition"], n_tp),
+                step_i,
+                elig_steps=aux_elig_steps,
+                elig_step_idx=aux_elig_idx,
+            )
             counts["paired_tcr_recognition"] = min(avail["paired_tcr_recognition"], n_tp)
         if cfg.use_wave10_shards:
             if avail["yeast_display_binding"] > 0 and not cfg.suppress_raw_yeast:
@@ -488,6 +520,9 @@ class RunnerBatchAllocator:
             sub_counts["w10_ms1_half"] = max(1, int(round(16 * aux_scale)))
             if avail["nk_receptor_binding"] > 0 and not cfg.suppress_raw_nk:
                 n_nk = max(1, int(round((24 if cfg.protected_core_famo else 32) * aux_scale)))
+                n_nk = self._cap_aux_draw(
+                    "nk_receptor_binding", min(avail["nk_receptor_binding"], n_nk), step_i
+                )
                 counts["nk_receptor_binding"] = min(avail["nk_receptor_binding"], n_nk)
             if self._qabund_w10_rows > 0 and not cfg.suppress_raw_qms:
                 n_qa = max(1, int(round((16 if cfg.protected_core_famo else 24) * aux_scale)))
@@ -512,10 +547,11 @@ class RunnerBatchAllocator:
                 elif avail["ms_ion_mobility"] > 0 and avail["ms_retention_time"] == 0:
                     counts["ms_ion_mobility"] = sub_counts["w11_phys_all"]
 
-        aux_k = max(1, int(cfg.aux_every_k_steps))
-        run_aux_step = (aux_k <= 1) or (((step_i - 1) % aux_k) == 0)
         if avail["pdb_crystal_registers"] > 0:
-            counts["pdb_crystal_registers"] = min(avail["pdb_crystal_registers"], 16)
+            n_pdb = self._cap_aux_draw(
+                "pdb_crystal_registers", min(avail["pdb_crystal_registers"], 16), step_i
+            )
+            counts["pdb_crystal_registers"] = min(avail["pdb_crystal_registers"], n_pdb)
         if run_aux_step and avail["apc_perturbation_contrasts"] > 0:
             n_apc = max(1, int(round(int(cfg.apc_batch_size) * aux_scale)))
             counts["apc_perturbation_contrasts"] = min(avail["apc_perturbation_contrasts"], n_apc)

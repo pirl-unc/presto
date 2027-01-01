@@ -198,6 +198,7 @@ class CollatedSharedBankDecoys:
     pos_collated: Any | None = None  # optional CollatedV8Batch for N_pos positive rows only
     dctx_erap_arrays: dict[str, torch.Tensor] | None = None  # pre-collated unique ERAP inputs
     dctx_erap_idx: torch.Tensor | None = None  # (U_dctx,) int64 into dctx_erap_arrays
+    pair_is_fresh: torch.Tensor | None = None  # (U_pair,) bool True if seen as fresh bank decoy
 
     def to(
         self, device: torch.device | str, *, non_blocking: bool = False
@@ -254,6 +255,11 @@ class CollatedSharedBankDecoys:
             dctx_erap_idx=(
                 self.dctx_erap_idx.to(device=device, non_blocking=non_blocking)
                 if self.dctx_erap_idx is not None
+                else None
+            ),
+            pair_is_fresh=(
+                self.pair_is_fresh.to(device=device, non_blocking=non_blocking)
+                if self.pair_is_fresh is not None
                 else None
             ),
         )
@@ -328,6 +334,73 @@ def _ms_ctx_signature(row: Observation) -> tuple[Any, ...]:
     return (paradigm, canon, chg, cont)
 
 
+def build_known_allele_positive_il_index(
+    pools: Sequence[Any],
+) -> dict[tuple[str, str, bool | None], frozenset[str]]:
+    """Build per-allele I/L-collapsed known training positive sets for decoy exclusion.
+
+    Uses Arrow columnar ``peptide`` + ``mhc_ids`` directly when available (~2s on 3.5M rows,
+    zero Observation inflation), falling back to iterating ``Observation`` sequences.
+    Explicit negative rows (``value == 0.0``) are never added as positives.
+    """
+    by_al: dict[tuple[str, str, bool | None], set[str]] = {}
+    for pool in pools:
+        if pool is None:
+            continue
+        row_store = getattr(pool, "_row_store", None)
+        mhc_objs = getattr(pool, "_mhc_objs", None)
+        indices = getattr(pool, "_indices", None)
+        table = getattr(row_store, "_table", None) if row_store is not None else None
+        if (
+            row_store is not None
+            and table is not None
+            and mhc_objs is not None
+            and indices is not None
+            and getattr(row_store, "has_columnar_mhc_ids", False)
+            and "peptide" in getattr(row_store, "_cols", ())
+        ):
+            slot_keys = tuple((m.groove1, m.groove2, m.grooves_on_same_chain) for m in mhc_objs)
+            sub_idx = [int(x) for x in indices]
+            peps_all = table["peptide"].to_pylist()
+            mids_all = row_store.mhc_slot_ids_column()
+            vals_all = table["value"].to_pylist() if "value" in row_store._cols else None
+            n_slots = len(slot_keys)
+            for idx_r in sub_idx:
+                if vals_all is not None:
+                    vr = vals_all[idx_r]
+                    if vr is not None and float(vr) <= 0.0:
+                        continue
+                pep = peps_all[idx_r]
+                if not pep:
+                    continue
+                ik = _il_key(str(pep))
+                for sid in mids_all[idx_r]:
+                    if 0 <= sid < n_slots:
+                        ak = slot_keys[sid]
+                        s_al = by_al.get(ak)
+                        if s_al is None:
+                            by_al[ak] = {ik}
+                        else:
+                            s_al.add(ik)
+            continue
+
+        for row in pool:
+            if not getattr(row, "mhc", None) or not getattr(row, "peptide", None):
+                continue
+            val = getattr(row, "value", None)
+            if val is not None and float(val) <= 0.0:
+                continue
+            ik = _il_key(str(row.peptide))
+            for m in row.mhc:
+                ak = (m.groove1, m.groove2, m.grooves_on_same_chain)
+                s_al = by_al.get(ak)
+                if s_al is None:
+                    by_al[ak] = {ik}
+                else:
+                    s_al.add(ik)
+    return {ak: frozenset(v) for ak, v in by_al.items()}
+
+
 class SharedBankNegativeEngine:
     """Async CPU generator for HLApollo-style rotating 50:1 shared-bank negatives + hard replay."""
 
@@ -341,9 +414,11 @@ class SharedBankNegativeEngine:
         n_disjoint_sets: int = 500,
         n_sub_banks: int = 1,
         hard_cache_max_alleles: int = 4096,
-        hard_cache_ring_size: int = 64,
+        hard_cache_ring_size: int = 256,
         hard_push_topk_per_allele: int = 6,
         expr_quant_step: float = 0.25,
+        known_allele_pos_il: Mapping[tuple[str, str, bool | None], frozenset[str]] | None = None,
+        semi_hard_max_logit: float | None = 0.0,
     ) -> None:
         if k_neg <= 0:
             raise ValueError("k_neg must be > 0")
@@ -357,6 +432,12 @@ class SharedBankNegativeEngine:
         self.n_sub_banks = max(1, int(n_sub_banks))
         self.hard_push_topk_per_allele = max(1, int(hard_push_topk_per_allele))
         self.expr_quant_step = max(0.0, float(expr_quant_step))
+        self.known_allele_pos_il: dict[tuple[str, str, bool | None], frozenset[str]] = (
+            dict(known_allele_pos_il) if known_allele_pos_il is not None else {}
+        )
+        self.semi_hard_max_logit: float | None = (
+            None if semi_hard_max_logit is None else float(semi_hard_max_logit)
+        )
         self.hard_cache = HardDecoyReplayCache(
             max_alleles=hard_cache_max_alleles,
             ring_size=hard_cache_ring_size,
@@ -659,7 +740,10 @@ class SharedBankNegativeEngine:
         # Mirror parent N/C flanks & expression presence verbatim with ZERO second dropout roll so
         # positives and decoys have exact 1:1 identical missingness (preventing flank shortcuts!).
         fresh_w = float(self.otf.effective_decoy_weight(step=step, total_steps=total_steps))
-        hard_w = float(self.otf.hard_negative_weight)
+        # Decay hard_negative_weight in lockstep with fresh_w so late-stage cosine decay never
+        # lets replayed hard false positives dominate >60% of diploid BCE weight (Wave G2).
+        base_dec_w = max(1e-6, float(self.otf.decoy_loss_weight))
+        hard_w = float(self.otf.hard_negative_weight) * (fresh_w / base_dec_w)
         eff_k_hard = min(self.k_hard, k_neg)
         expr_idx = self.otf.source_expression_index
         mirror_flank = bool(self.otf.mirror_parent_flank_missingness)
@@ -711,6 +795,7 @@ class SharedBankNegativeEngine:
         pair_decoy_ids: list[int] = []
         pair_decoy_flank_score: list[int] = []
         pair_allele_ids: list[int] = []
+        pair_is_fresh_l: list[bool] = []
         unique_pairs_str: list[tuple[str, str, str, bool | None]] = []
 
         # Deduplicate parent biological contexts & MS contexts
@@ -769,11 +854,17 @@ class SharedBankNegativeEngine:
         if eff_k_hard > 0:
             hard_pool_draw = min(64, max(eff_k_hard * 3, 24))
             for ak in allele_pos_il:
+                known_ak = self.known_allele_pos_il.get(ak)
+                excl_ak: frozenset[str] | set[str] = (
+                    allele_pos_il.get(ak, set()) | known_ak
+                    if known_ak
+                    else allele_pos_il.get(ak, frozenset())
+                )
                 step_hard_by_allele[ak] = self.hard_cache.sample_for_alleles(
                     (ak,),
                     rng,
                     k_hard=hard_pool_draw,
-                    exclude_il_keys=allele_pos_il.get(ak, frozenset()),
+                    exclude_il_keys=excl_ak,
                 )
 
         for slot_i, r_i in enumerate(pos_row_indices):
@@ -797,10 +888,14 @@ class SharedBankNegativeEngine:
             bag_m4_ids: list[int] = []
             bag_al_keys: list[tuple[str, str, bool | None]] = []
             forbid_il: set[str] = {_il_key(row.peptide)}
+            known_bag_sets: list[frozenset[str]] = []
             for m in row.mhc:
                 ak = (m.groove1, m.groove2, m.grooves_on_same_chain)
                 bag_al_keys.append(ak)
                 forbid_il.update(allele_pos_il.get(ak, ()))
+                known_ak = self.known_allele_pos_il.get(ak)
+                if known_ak:
+                    known_bag_sets.append(known_ak)
                 ai = allele_to_idx.get(ak)
                 if ai is None:
                     ai = len(unique_alleles)
@@ -815,6 +910,20 @@ class SharedBankNegativeEngine:
                     unique_mhc4d.append(mk)
                 bag_m4_ids.append(mi)
 
+            used_il = set(forbid_il)
+
+            def _is_forbidden_for_bag(
+                ik_v: str,
+                _used: set[str] = used_il,
+                _known_sets: list[frozenset[str]] = known_bag_sets,
+            ) -> bool:
+                if ik_v in _used:
+                    return True
+                for ks in _known_sets:
+                    if ik_v in ks:
+                        return True
+                return False
+
             # 1. Draw step-shared replayed hard decoys (preferring same length bucket first!)
             allowed_lens = (
                 frozenset(self.otf.unified_lengths)
@@ -825,17 +934,15 @@ class SharedBankNegativeEngine:
             )
             len_lo, len_hi = OnTheFlyElutionDecoySampler._hnm_length_bucket(mhc_class, p_len)
             hard_entries: list[BankDecoyEntry] = []
-            used_il = set(forbid_il)
-            # Scale hard-decoy budget with multi-allele bag cardinality |A| so 6-allele diploid
-            # bags are not starved 6x relative to monoallelic bags (while retaining >= 40% fresh
-            # uniform/length-matched decoys for background calibration).
+            # Gentle diploid hard-decoy scaling (e.g. 8/50 mono -> 12/50 diploid = 24% cap)
+            # keeps >=75% fresh calibration decoys and avoids multi-allele false-negative flooding.
             n_bag_al = len(bag_al_keys)
             if eff_k_hard > 0 and n_bag_al > 0:
                 if n_bag_al == 1:
                     bag_k_hard = eff_k_hard
                 else:
-                    max_hard_cap = max(eff_k_hard, min(28, k_neg - max(4, (k_neg * 2) // 5)))
-                    bag_k_hard = min(max_hard_cap, eff_k_hard * min(n_bag_al, 4))
+                    max_hard_cap = max(eff_k_hard, min(12, k_neg - max(4, (k_neg * 2) // 5)))
+                    bag_k_hard = min(max_hard_cap, eff_k_hard + min(4, n_bag_al - 1))
             else:
                 bag_k_hard = 0
             if bag_k_hard > 0 and bag_al_keys:
@@ -862,7 +969,7 @@ class SharedBankNegativeEngine:
                         while ptr < len(cand_list):
                             e = cand_list[ptr]
                             ptr += 1
-                            if e.il_key in used_il:
+                            if _is_forbidden_for_bag(e.il_key):
                                 continue
                             used_il.add(e.il_key)
                             hard_entries.append(e)
@@ -891,7 +998,7 @@ class SharedBankNegativeEngine:
                             while ptr < len(cand_list):
                                 e = cand_list[ptr]
                                 ptr += 1
-                                if e.il_key in used_il:
+                                if _is_forbidden_for_bag(e.il_key):
                                     continue
                                 used_il.add(e.il_key)
                                 hard_entries.append(e)
@@ -910,7 +1017,7 @@ class SharedBankNegativeEngine:
                 for cand_e in len_bank:
                     if len(chosen) >= target_after_matched:
                         break
-                    if cand_e.il_key in used_il:
+                    if _is_forbidden_for_bag(cand_e.il_key):
                         continue
                     used_il.add(cand_e.il_key)
                     chosen.append((cand_e, False))
@@ -920,7 +1027,7 @@ class SharedBankNegativeEngine:
                 for cand_e in bank:
                     if len(chosen) >= k_neg:
                         break
-                    if cand_e.il_key in used_il:
+                    if _is_forbidden_for_bag(cand_e.il_key):
                         continue
                     used_il.add(cand_e.il_key)
                     chosen.append((cand_e, False))
@@ -1025,11 +1132,15 @@ class SharedBankNegativeEngine:
                         pair_decoy_ids.append(di)
                         pair_decoy_flank_score.append(flank_richness)
                         pair_allele_ids.append(ai)
+                        pair_is_fresh_l.append(not is_hard)
                         g1, g2, sc = unique_alleles[ai]
                         unique_pairs_str.append((dec_e.peptide, g1, g2, sc))
-                    elif flank_richness > pair_decoy_flank_score[pi]:
-                        pair_decoy_ids[pi] = di
-                        pair_decoy_flank_score[pi] = flank_richness
+                    else:
+                        if not is_hard:
+                            pair_is_fresh_l[pi] = True
+                        if flank_richness > pair_decoy_flank_score[pi]:
+                            pair_decoy_ids[pi] = di
+                            pair_decoy_flank_score[pi] = flank_richness
 
                     prk = (pi, dci, mi)
                     pri = pres_to_idx.get(prk)
@@ -1294,6 +1405,7 @@ class SharedBankNegativeEngine:
             pos_collated=pos_collated,
             dctx_erap_arrays=dctx_erap_arrays,
             dctx_erap_idx=dctx_erap_idx,
+            pair_is_fresh=_pin(torch.tensor(pair_is_fresh_l, dtype=torch.bool), pin_memory),
         )
 
     def update_hard_cache_from_scores(
@@ -1301,18 +1413,44 @@ class SharedBankNegativeEngine:
         sb: CollatedSharedBankDecoys,
         pair_max_pres_logit: torch.Tensor,
     ) -> int:
-        """Zero-extra-pass HNM update: push top-K bank false positives per allele (<0.5 ms)."""
+        """Zero-extra-pass semi-hard HNM update (<0.5 ms).
+
+        Harvests fresh bank decoys per allele while:
+          1. Skipping known training elution positives for that allele (``known_allele_pos_il``).
+          2. Skipping already-replayed hard decoys (``pair_is_fresh == False``) to keep the ring
+             buffer rotating with diverse proteome negatives.
+          3. Applying an upper semi-hard logit cap (``semi_hard_max_logit``, default ``0.0`` ->
+             ``p <= 0.5``) so unmeasured true proteome binders are not concentrated into permanent
+             ``y = 0`` hard negatives (Wave G2 forensics).
+        """
         n_pairs = int(pair_max_pres_logit.numel())
         if n_pairs <= 0:
             return 0
         scores_np = pair_max_pres_logit.detach().float().cpu().numpy()
         d_idx_np = sb.pair_decoy_idx.detach().cpu().numpy()
         a_idx_np = sb.pair_allele_idx.detach().cpu().numpy()
+        fresh_np = (
+            sb.pair_is_fresh.detach().cpu().numpy()
+            if isinstance(sb.pair_is_fresh, torch.Tensor)
+            else None
+        )
+        max_logit = self.semi_hard_max_logit
 
         by_al: dict[int, list[tuple[float, int]]] = {}
         for p_i in range(n_pairs):
+            if fresh_np is not None and not bool(fresh_np[p_i]):
+                continue
+            sc = float(scores_np[p_i])
+            if not math.isfinite(sc):
+                continue
+            if max_logit is not None and sc > max_logit:
+                continue
             ai = int(a_idx_np[p_i])
-            by_al.setdefault(ai, []).append((float(scores_np[p_i]), int(d_idx_np[p_i])))
+            di = int(d_idx_np[p_i])
+            known_ak = self.known_allele_pos_il.get(sb.unique_allele_keys[ai])
+            if known_ak and sb.unique_decoys[di].il_key in known_ak:
+                continue
+            by_al.setdefault(ai, []).append((sc, di))
 
         k_push = self.hard_push_topk_per_allele
         updates: dict[tuple[str, str, bool | None], list[BankDecoyEntry]] = {}

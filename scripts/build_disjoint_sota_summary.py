@@ -348,7 +348,70 @@ def _load_json(path: Path) -> dict[str, Any]:
     return _as_dict(json.loads(path.read_text(encoding="utf-8")))
 
 
-def collect_disjoint_rows(exp_root: Path) -> list[DisjointRow]:
+def _new_provenance_tracker() -> dict[str, list[str]]:
+    return {
+        "attested_test_free_sources": [],
+        "unknown_provenance_sources": [],
+        "excluded_test_accessed_sources": [],
+    }
+
+
+def _load_disjoint_envelope(
+    path: Path,
+    *,
+    exp_root: Path,
+    provenance: dict[str, list[str]] | None = None,
+) -> dict[str, Any] | None:
+    """Validate input envelope ``test_accessed`` provenance before admitting rows (#338).
+
+    - ``test_accessed is True`` -> reject rows and record in ``excluded_test_accessed_sources``.
+    - ``test_accessed is False`` -> record in ``attested_test_free_sources``.
+    - Missing / non-bool -> record in ``unknown_provenance_sources`` (legacy metadata).
+    """
+    env = _load_json(path)
+    rel = str(path.relative_to(exp_root))
+    ta = env.get("test_accessed")
+    if ta is True:
+        if provenance is not None and rel not in provenance["excluded_test_accessed_sources"]:
+            provenance["excluded_test_accessed_sources"].append(rel)
+        return None
+    if ta is False:
+        if provenance is not None and rel not in provenance["attested_test_free_sources"]:
+            provenance["attested_test_free_sources"].append(rel)
+        return env
+    if provenance is not None and rel not in provenance["unknown_provenance_sources"]:
+        provenance["unknown_provenance_sources"].append(rel)
+    return env
+
+
+def _summarize_provenance(provenance: dict[str, list[str]]) -> dict[str, Any]:
+    excl = sorted(set(provenance["excluded_test_accessed_sources"]))
+    unk = sorted(set(provenance["unknown_provenance_sources"]))
+    att = sorted(set(provenance["attested_test_free_sources"]))
+    if excl and unk:
+        status = "excluded_flagged_and_unknown_legacy"
+    elif excl:
+        status = "excluded_flagged_inputs"
+    elif unk:
+        status = "contains_unknown_legacy"
+    else:
+        status = "all_false"
+    admitted_test_accessed: bool | str = False if not unk else "unknown"
+    return {
+        "generator_test_accessed": False,
+        "test_accessed": admitted_test_accessed,
+        "inputs_test_accessed_status": status,
+        "attested_test_free_count": len(att),
+        "unknown_provenance_sources": unk,
+        "excluded_test_accessed_sources": excl,
+    }
+
+
+def collect_disjoint_rows(
+    exp_root: Path,
+    *,
+    provenance: dict[str, list[str]] | None = None,
+) -> list[DisjointRow]:
     """Collect all strictly 0%-overlap evaluated checkpoints across v16/v17/v19/v20+."""
     rows: list[DisjointRow] = []
 
@@ -367,7 +430,8 @@ def collect_disjoint_rows(exp_root: Path) -> list[DisjointRow]:
         / "summary.json"
     )
     if v16_path.exists():
-        v16 = _load_json(v16_path).get("checkpoints") or {}
+        v16_env = _load_disjoint_envelope(v16_path, exp_root=exp_root, provenance=provenance)
+        v16 = (v16_env.get("checkpoints") or {}) if v16_env is not None else {}
         for ck_key, wave, label, step, note, sum_p in (
             ("G1_1ep_step2972", "1ep-ref", "G1@2972 (1ep)", 2972, "post-decay", None),
             ("G1_1ep_step1000", "1ep-ref", "G1@1000", 1000, "peak-LR", None),
@@ -387,7 +451,8 @@ def collect_disjoint_rows(exp_root: Path) -> list[DisjointRow]:
     # 2. Wave M1 (Hitlist v17, 7 arms @ 1000)
     m1_path = m1_dir / "results" / "disjoint_v16_eval_7arms.json"
     if m1_path.exists():
-        m1_disj = _load_json(m1_path).get("checkpoints") or {}
+        m1_env = _load_disjoint_envelope(m1_path, exp_root=exp_root, provenance=provenance)
+        m1_disj = (m1_env.get("checkpoints") or {}) if m1_env is not None else {}
         m1_labels = {
             "M0": "M0 (sin)",
             "M0a": "M0a (mix disp)",
@@ -423,7 +488,8 @@ def collect_disjoint_rows(exp_root: Path) -> list[DisjointRow]:
     for arm, lbl in m2_labels.items():
         df = m2_dir / "results" / "arms" / arm / "result" / "disjoint_14panel_eval.json"
         if df.exists():
-            ck = (_load_json(df).get("checkpoints") or {}).get(arm)
+            env = _load_disjoint_envelope(df, exp_root=exp_root, provenance=provenance)
+            ck = ((env.get("checkpoints") or {}) if env is not None else {}).get(arm)
             if isinstance(ck, dict):
                 m = extract_disjoint_metrics(ck)
                 m["ii_chk"] = _extract_chicken_from_summary(df.parent / "summary.json")
@@ -449,7 +515,8 @@ def collect_disjoint_rows(exp_root: Path) -> list[DisjointRow]:
     for arm, lbl in d_labels.items():
         df = d_dir / "results" / arm / "disjoint_14panel_eval.json"
         if df.exists():
-            ck = (_load_json(df).get("checkpoints") or {}).get(arm)
+            env = _load_disjoint_envelope(df, exp_root=exp_root, provenance=provenance)
+            ck = ((env.get("checkpoints") or {}) if env is not None else {}).get(arm)
             if isinstance(ck, dict):
                 m = extract_disjoint_metrics(ck)
                 m["ii_chk"] = _extract_chicken_from_summary(df.parent / "summary.json")
@@ -471,7 +538,8 @@ def collect_disjoint_rows(exp_root: Path) -> list[DisjointRow]:
     for arm, lbl in f_labels.items():
         df = f_dir / "results" / "arms" / arm / "result" / "disjoint_14panel_eval.json"
         if df.exists():
-            ck = (_load_json(df).get("checkpoints") or {}).get(arm)
+            env = _load_disjoint_envelope(df, exp_root=exp_root, provenance=provenance)
+            ck = ((env.get("checkpoints") or {}) if env is not None else {}).get(arm)
             if isinstance(ck, dict):
                 m = extract_disjoint_metrics(ck)
                 m["ii_chk"] = _extract_chicken_from_summary(df.parent / "summary.json")
@@ -490,7 +558,8 @@ def collect_disjoint_rows(exp_root: Path) -> list[DisjointRow]:
     mid_dir = g2_root / "mid_eval"
     mid_files = sorted(mid_dir.glob("eval_step*.json")) if mid_dir.is_dir() else []
     for mid_file in mid_files:
-        ckpts = _load_json(mid_file).get("checkpoints") or {}
+        env = _load_disjoint_envelope(mid_file, exp_root=exp_root, provenance=provenance)
+        ckpts = (env.get("checkpoints") or {}) if env is not None else {}
         for ck_name, ck in ckpts.items():
             if not isinstance(ck, dict) or "_s" not in ck_name:
                 continue
@@ -517,7 +586,8 @@ def collect_disjoint_rows(exp_root: Path) -> list[DisjointRow]:
     for arm, lbl in g2_labels.items():
         fin_df = g2_root / "final" / arm / "disjoint_14panel_eval.json"
         if fin_df.exists():
-            ck = (_load_json(fin_df).get("checkpoints") or {}).get(arm)
+            env = _load_disjoint_envelope(fin_df, exp_root=exp_root, provenance=provenance)
+            ck = ((env.get("checkpoints") or {}) if env is not None else {}).get(arm)
             if isinstance(ck, dict):
                 m = extract_disjoint_metrics(ck)
                 m["ii_chk"] = _extract_chicken_from_summary(fin_df.parent / "summary.json")
@@ -537,7 +607,7 @@ def _infer_v9_experiment_meta(rel_path: str) -> tuple[str, str, str]:
     parts = Path(rel_path).parts
     exp = parts[0]
     run_part = parts[2] if len(parts) > 2 else parts[-1]
-    if run_part in ("arms", "runs", "mid_eval") and len(parts) > 3:
+    if run_part in ("arms", "runs", "mid_eval", "final") and len(parts) > 3:
         run_part = parts[3]
 
     v13_prefixes = ("2026-12-20", "2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24")
@@ -662,8 +732,8 @@ def _extract_inloop_record(rec: dict[str, Any]) -> dict[str, float | None]:
 
 
 def collect_step1500_rows(exp_root: Path) -> list[Step1500Row]:
-    """Collect every V9 model (2026-12-20+) reaching Step >= 1,500 at Step 1,500 (or 1,600)."""
-    rows: list[Step1500Row] = []
+    """Collect every V9 run (2026-12-20+) reaching Step >= 1,500 once per run identity (#337)."""
+    by_run_key: dict[tuple[str, str, int], tuple[tuple[int, int], Step1500Row]] = {}
 
     for vt in sorted(exp_root.rglob("*val_trajectory.jsonl")):
         rel = str(vt.relative_to(exp_root))
@@ -698,12 +768,29 @@ def collect_step1500_rows(exp_root: Path) -> list[Step1500Row]:
                 "G3": "G3 (L synth)",
             }
             model = g2_map.get(model, model)
-            max_st = max(max_st, 2400)
         phase = "post-decay" if eval_st == max_st else "peak-LR"
         mets = _extract_inloop_record(r_pick)
         if mets.get("m6") is None and mets.get("i_td50") is None:
             continue
-        rows.append(Step1500Row(data_v, wave, model, eval_st, max_st, phase, mets, rel))
+        row = Step1500Row(data_v, wave, model, eval_st, max_st, phase, mets, rel)
+        exp_dir = Path(rel).parts[0]
+        rec_run_id = next(
+            (
+                str(r["run_id"]).strip()
+                for r in (r_pick, *recs)
+                if str(r.get("run_id") or "").strip()
+            ),
+            "",
+        )
+        run_ident = rec_run_id or model
+        dedup_key = (exp_dir, run_ident, eval_st)
+        # Prefer the most complete trajectory (higher observed max_step, then final/ over mid_eval/)
+        rank_pri = (max_st, 1 if "final" in vt.parts else 0)
+        prev = by_run_key.get(dedup_key)
+        if prev is None or rank_pri > prev[0]:
+            by_run_key[dedup_key] = (rank_pri, row)
+
+    rows: list[Step1500Row] = [item[1] for item in by_run_key.values()]
 
     g1_curves = exp_root / "2026-12-28_2035_codex_gcp-g1-ligand-epoch" / "results" / "curves.json"
     if g1_curves.exists():
@@ -733,9 +820,27 @@ def collect_step1500_rows(exp_root: Path) -> list[Step1500Row]:
 def render_markdown(
     disjoint_rows: list[DisjointRow],
     step1500_rows: list[Step1500Row],
+    *,
+    provenance_summary: dict[str, Any] | None = None,
 ) -> str:
     """Render the living markdown report."""
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    prov = provenance_summary or _summarize_provenance(_new_provenance_tracker())
+    prov_status = str(prov["inputs_test_accessed_status"])
+    ta_val = prov["test_accessed"]
+    excl_list: list[str] = list(prov.get("excluded_test_accessed_sources") or [])
+    unk_list: list[str] = list(prov.get("unknown_provenance_sources") or [])
+    prov_bullets: list[str] = []
+    if excl_list:
+        prov_bullets.append(
+            f"- **Excluded `test_accessed=True` inputs ({len(excl_list)}):** "
+            + ", ".join(f"`{p}`" for p in excl_list)
+        )
+    if unk_list:
+        prov_bullets.append(
+            f"- **Legacy inputs missing `test_accessed` metadata (`unknown`, {len(unk_list)}):** "
+            + ", ".join(f"`{p}`" for p in unk_list)
+        )
     hygiene_bullets = [
         (
             "- **Canonical leaderboard (`Section 1`) uses ONLY strictly 0%-overlap panels** — "
@@ -773,11 +878,13 @@ def render_markdown(
         "# Presto Strictly 0%-Overlap `% SoTA` Summary & Step-1,500 Comparison",
         "",
         f"*Auto-generated `{now_utc}` by `scripts/build_disjoint_sota_summary.py` "
-        "(`test_accessed = False`).*",
+        f"(`generator_test_accessed = False`, `inputs_test_accessed = {ta_val!r}`, "
+        f"`provenance_status = {prov_status}`).*",
         "",
         "## Benchmark Hygiene Policy",
         "",
         *hygiene_bullets,
+        *prov_bullets,
         "",
         "---",
         "",
@@ -867,14 +974,20 @@ def build_summary(
     json_out: Path = DEFAULT_JSON_OUT,
 ) -> tuple[list[DisjointRow], list[Step1500Row]]:
     """Build and write both markdown and JSON summaries."""
-    disjoint_rows = collect_disjoint_rows(exp_root)
+    provenance = _new_provenance_tracker()
+    disjoint_rows = collect_disjoint_rows(exp_root, provenance=provenance)
     step1500_rows = collect_step1500_rows(exp_root)
-    md = render_markdown(disjoint_rows, step1500_rows)
+    prov_summary = _summarize_provenance(provenance)
+    md = render_markdown(disjoint_rows, step1500_rows, provenance_summary=prov_summary)
     md_out.parent.mkdir(parents=True, exist_ok=True)
     md_out.write_text(md, encoding="utf-8")
     payload = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-        "test_accessed": False,
+        "generator_test_accessed": False,
+        "test_accessed": prov_summary["test_accessed"],
+        "inputs_test_accessed_status": prov_summary["inputs_test_accessed_status"],
+        "excluded_test_accessed_sources": prov_summary["excluded_test_accessed_sources"],
+        "unknown_provenance_sources": prov_summary["unknown_provenance_sources"],
         "disjoint_sota_denominators": DISJOINT_SOTA,
         "core12_keys": list(CORE12_KEYS),
         "disjoint_leaderboard": [

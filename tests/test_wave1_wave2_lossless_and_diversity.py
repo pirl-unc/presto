@@ -201,7 +201,7 @@ def test_wave1_batch_recipe_exogenous_guard_and_stratified_cyclic_pool(tmp_path:
         available_streams={"peptide_mhc_stability": 19_419, "class2_tcell_response": 50},
         total_steps=6000,
     )
-    assert step_counts["peptide_mhc_stability"] == 19  # floor(19419 * 6 / 6000)
+    assert step_counts["peptide_mhc_stability"] == 16  # floor(19419 * 5 / 6000)
     assert step_counts["class2_tcell_response"] == 1  # tiny non-empty stream never drops to 0
 
 

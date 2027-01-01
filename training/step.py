@@ -678,7 +678,7 @@ def train_step(
                 defer_metric_sync=True,
             )
             if il is not None:
-                il_f = il.float()
+                il_f = (float(aux_weight_mult) * il).float()
                 phase2_losses.append(il_f)
                 _record_aux_metrics(im)
                 deferred_total_terms.append(il_f.detach().float().reshape(()))
@@ -697,7 +697,7 @@ def train_step(
                 defer_metric_sync=True,
             )
             if ial is not None:
-                ial_f = ial.float()
+                ial_f = (float(aux_weight_mult) * ial).float()
                 phase2_losses.append(ial_f)
                 _record_aux_metrics(iam)
                 deferred_total_terms.append(ial_f.detach().float().reshape(()))

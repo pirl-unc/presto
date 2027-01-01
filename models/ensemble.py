@@ -60,6 +60,39 @@ def _ensemble_mean(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
     )
 
 
+def _select_archive_checkpoint_member(
+    members: Sequence[str],
+    *,
+    use_ema: bool,
+    archive_path: Path,
+) -> str:
+    """Resolve an archive checkpoint member strictly by basename and ``use_ema`` mode (#340).
+
+    - ``use_ema=True`` prefers ``ema.pt``, falling back to ``last.pt``, then a unique ``*.pt``.
+    - ``use_ema=False`` prefers ``last.pt``, falling back to ``ema.pt`` only if ``last.pt`` is
+      absent, then a unique ``*.pt``.
+    - Rejects ambiguous multiple candidates with the same preferred basename.
+    """
+    pt_members = [m for m in members if Path(m).name.endswith(".pt")]
+    if not pt_members:
+        raise RuntimeError(f"No .pt checkpoint found inside {archive_path}: {list(members)}")
+    pref_order = ("ema.pt", "last.pt") if use_ema else ("last.pt", "ema.pt")
+    for target_name in pref_order:
+        matches = [m for m in pt_members if Path(m).name == target_name]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise ValueError(
+                f"Ambiguous archive {archive_path}: multiple '{target_name}' members: {matches}"
+            )
+    if len(pt_members) == 1:
+        return pt_members[0]
+    raise ValueError(
+        f"Ambiguous archive {archive_path}: multiple '.pt' members without canonical "
+        f"'last.pt'/'ema.pt': {pt_members}"
+    )
+
+
 def load_checkpoint_strict(
     ckpt_path: str | Path,
     *,
@@ -69,19 +102,14 @@ def load_checkpoint_strict(
     """Single canonical ``strict=True`` loader for ``Presto`` ``.pt`` or snapshot ``.tar``."""
     p = Path(ckpt_path)
     raw_pt = p
+    selected_member: str | None = None
     tmp_dir: tempfile.TemporaryDirectory[str] | None = None
     if p.suffix == ".tar" or p.name.endswith(".tar.gz"):
         tmp_dir = tempfile.TemporaryDirectory()
         with tarfile.open(p, "r:*") as tf:
-            members = tf.getnames()
-            pick = next(
-                (m for m in members if m.endswith("ema.pt")),
-                next((m for m in members if m.endswith("last.pt")), None),
-            )
-            if pick is None:
-                pick = next((m for m in members if m.endswith(".pt")), None)
-            if pick is None:
-                raise RuntimeError(f"No .pt checkpoint found inside {p}: {members}")
+            members = [m.name for m in tf.getmembers() if m.isfile()]
+            pick = _select_archive_checkpoint_member(members, use_ema=bool(use_ema), archive_path=p)
+            selected_member = pick
             tf.extract(pick, path=tmp_dir.name, filter="data")
             raw_pt = Path(tmp_dir.name) / pick
     try:
@@ -112,26 +140,38 @@ def load_checkpoint_strict(
         elif isinstance(payload.get("ema_shadow"), Mapping):
             ema_shadow = payload["ema_shadow"]
 
+    ema_overlay_count = 0
     if isinstance(base_sd, Mapping):
         clean_sd = clean_state_dict(base_sd)
         if ema_shadow is not None:
             for k, v in clean_state_dict(ema_shadow).items():
                 if k in clean_sd:
                     clean_sd[k] = v
-    elif ema_shadow is not None:
+                    ema_overlay_count += 1
+    elif ema_shadow is not None and len(ema_shadow) > 0:
         clean_sd = clean_state_dict(ema_shadow)
+        ema_overlay_count = len(clean_sd)
     else:
         raise ValueError(f"Checkpoint {p} missing model weights ('model_state_dict'/'model_state')")
+
+    selected_is_ema_file = (
+        Path(selected_member).name == "ema.pt"
+        if selected_member is not None
+        else p.name == "ema.pt"
+    )
+    used_ema_actual = bool(ema_overlay_count > 0 or selected_is_ema_file)
 
     model.load_state_dict(clean_sd, strict=True)
     model.to(device).eval()
     meta = {
         "path": str(p),
+        "selected_member": selected_member,
         "step": payload.get("step"),
         "run_id": payload.get("run_id"),
         "run_name": payload.get("run_name"),
         "size_preset": payload.get("size_preset"),
-        "used_ema": bool(ema_shadow is not None),
+        "used_ema": used_ema_actual,
+        "ema_overlay_count": int(ema_overlay_count),
         "pos_encoding": cfg.backbone.pos_encoding,
         "sequence_pos_encoding": cfg.backbone.pos_encoding,
         "pfr_pos_mode": cfg.binding.pfr_pos_mode,

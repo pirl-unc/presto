@@ -215,10 +215,10 @@ def test_issue_254_uneven_strata_wraparound_and_exposure_vs_coverage() -> None:
 
 
 def test_issue_255_default_recipe_reproduction_respects_max_target_epochs() -> None:
-    """Exact #255 reproduction: 3-row stream capped at 15 epochs gets 45 draws over 100 steps."""
+    """Exact #255 reproduction: 3-row stream capped at 4 epochs gets 12 draws over 100 steps."""
     recipe = BatchRecipe.default_multipass_recipe()
     stream = "class1_tcell_response"
-    assert recipe.get(stream).max_target_epochs == 15.0
+    assert recipe.get(stream).max_target_epochs == 4.0
 
     proj_list = [
         x
@@ -227,9 +227,9 @@ def test_issue_255_default_recipe_reproduction_respects_max_target_epochs() -> N
     ]
     assert len(proj_list) == 1
     row = proj_list[0]
-    assert row["projected_total_draws"] == 45
-    assert row["projected_epochs"] == 15.0
-    assert row["draws_per_step"] == 0.45
+    assert row["projected_total_draws"] == 12
+    assert row["projected_epochs"] == 4.0
+    assert row["draws_per_step"] == 0.12
     assert row["status"] == "ok"
     assert row["min_rows_conflict"] is False
 
@@ -239,9 +239,9 @@ def test_issue_255_default_recipe_reproduction_respects_max_target_epochs() -> N
         ]
         for s in range(1, 101)
     ]
-    assert sum(realized_per_step) == 45
-    assert realized_per_step.count(1) == 45
-    assert realized_per_step.count(0) == 55
+    assert sum(realized_per_step) == 12
+    assert realized_per_step.count(1) == 12
+    assert realized_per_step.count(0) == 88
     # Beyond total_steps, capped stream draws 0 so total never exceeds budget
     assert (
         recipe.compute_step_counts(512, available_streams={stream: 3}, total_steps=100, step=101)[
@@ -370,15 +370,15 @@ def test_issue_255_runner_allocator_enforces_epoch_cap_across_steps() -> None:
         RunnerBatchAllocationConfig(batch_size=512, total_steps=100, use_multipass_recipe=True),
     )
     proj_by = {r["stream_name"]: r for r in alloc.project_epoch_coverage()}
-    assert proj_by["class1_tcell_response"]["projected_total_draws"] == 45
-    assert proj_by["class1_tcell_response"]["projected_epochs"] == 15.0
-    assert proj_by["peptide_mhc_stability"]["projected_total_draws"] == 12
-    assert proj_by["peptide_mhc_stability"]["projected_epochs"] == 6.0
+    assert proj_by["class1_tcell_response"]["projected_total_draws"] == 12
+    assert proj_by["class1_tcell_response"]["projected_epochs"] == 4.0
+    assert proj_by["peptide_mhc_stability"]["projected_total_draws"] == 10
+    assert proj_by["peptide_mhc_stability"]["projected_epochs"] == 5.0
 
     tc1_steps = [alloc.step_allocation(s).counts["class1_tcell_response"] for s in range(1, 101)]
     stab_steps = [alloc.step_allocation(s).counts["peptide_mhc_stability"] for s in range(1, 101)]
-    assert sum(tc1_steps) == 45
-    assert sum(stab_steps) == 12
+    assert sum(tc1_steps) == 12
+    assert sum(stab_steps) == 10
     assert 0 in tc1_steps and 0 in stab_steps
 
 

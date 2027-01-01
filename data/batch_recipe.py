@@ -587,7 +587,7 @@ class BatchRecipe:
                 stratum_temperature=t_prim,
                 examples_per_stratum_block=1,
                 batch_fraction=aff_q1_f,
-                max_target_epochs=6.0,
+                max_target_epochs=5.0,
             ),
             BatchStreamConfig(
                 stream_name="class1_qualitative_binding",
@@ -602,7 +602,7 @@ class BatchRecipe:
                 stratum_temperature=t_prim,
                 examples_per_stratum_block=c2_blk,
                 batch_fraction=aff_q2_f,
-                max_target_epochs=6.0,
+                max_target_epochs=5.0,
             ),
             BatchStreamConfig(
                 stream_name="class2_qualitative_binding",
@@ -617,7 +617,7 @@ class BatchRecipe:
                 stratum_temperature=0.75,
                 examples_per_stratum_block=1,
                 batch_fraction=stab_f,
-                max_target_epochs=6.0,
+                max_target_epochs=5.0,
             ),
             BatchStreamConfig(
                 stream_name="class1_tcell_response",
@@ -625,7 +625,7 @@ class BatchRecipe:
                 stratum_temperature=0.70,
                 examples_per_stratum_block=1,
                 batch_fraction=tc1_f,
-                max_target_epochs=15.0,
+                max_target_epochs=4.0,
             ),
             BatchStreamConfig(
                 stream_name="class2_tcell_response",
@@ -633,7 +633,7 @@ class BatchRecipe:
                 stratum_temperature=0.70,
                 examples_per_stratum_block=1,
                 batch_fraction=tc2_f,
-                max_target_epochs=15.0,
+                max_target_epochs=4.0,
             ),
             BatchStreamConfig(
                 stream_name="paired_tcr_recognition",
@@ -642,6 +642,7 @@ class BatchRecipe:
                 examples_per_stratum_block=1,
                 batch_fraction=16.0 / 512.0,
                 min_rows_per_step=16,
+                max_target_epochs=6.0,
             ),
             BatchStreamConfig(
                 stream_name="antigen_processing_cleavage",
@@ -673,6 +674,7 @@ class BatchRecipe:
                 examples_per_stratum_block=1,
                 batch_fraction=0.0,
                 min_rows_per_step=16,
+                max_target_epochs=25.0,
             ),
             BatchStreamConfig(
                 stream_name="class2_nested_set_pairs",
@@ -711,6 +713,7 @@ class BatchRecipe:
                         examples_per_stratum_block=1,
                         batch_fraction=float(nk_base) / 512.0,
                         min_rows_per_step=nk_base,
+                        max_target_epochs=5.0,
                     ),
                     BatchStreamConfig(
                         stream_name="quantitative_ms_abundance",

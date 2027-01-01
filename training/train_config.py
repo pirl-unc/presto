@@ -82,7 +82,7 @@ class SamplingConfig:
     shared_bank_size: int = 56
     shared_bank_disjoint_sets: int = 500
     fast_peptide_ms_batch_size: int = 2048
-    aux_every_k_steps: int = 2
+    aux_every_k_steps: int = 1
     flank_dropout_p: float = 0.25
     apc_batch_size: int = 32
     apc_stratify_by_target: bool = True

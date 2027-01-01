@@ -223,7 +223,7 @@ def predict_panel_eval_body(
             kdc_scalar = (
                 kdc_raw.mean()
                 if isinstance(kdc_raw, torch.Tensor)
-                else model.pres_kd_center.to(device=dev, dtype=dt)
+                else model._effective_loading_physics(device=dev, dtype=dt)[0]
             )
             for bc_i in b["row_best_q0"]:
                 if bc_i >= 0:

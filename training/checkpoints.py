@@ -636,13 +636,35 @@ def determine_pending_eval_step(
     return step_i
 
 
+def _trajectory_row_matches(
+    rec: Mapping[str, Any],
+    *,
+    run_id: str,
+    target_step: int,
+    allow_missing_run_id: bool = False,
+) -> bool:
+    if rec.get("step") is None:
+        return False
+    try:
+        rec_step = int(rec["step"])
+    except (TypeError, ValueError):
+        return False
+    if rec_step != target_step:
+        return False
+    rec_rid = rec.get("run_id")
+    if rec_rid is None:
+        return bool(allow_missing_run_id)
+    return str(rec_rid) == str(run_id)
+
+
 def read_val_trajectory_record(
     val_path: Path,
     *,
     run_id: str,
     step: int,
+    allow_missing_run_id: bool = False,
 ) -> dict[str, Any] | None:
-    """Return an existing trajectory record for ``(run_id, step)`` if already persisted (#318)."""
+    """Return the latest persisted trajectory record for ``(run_id, step)`` (#318, #335, #336)."""
     if not val_path.is_file():
         return None
     match: dict[str, Any] | None = None
@@ -655,14 +677,9 @@ def read_val_trajectory_record(
             rec = json.loads(ln)
         except Exception:
             continue
-        if not isinstance(rec, dict) or rec.get("step") is None:
-            continue
-        try:
-            rec_step = int(rec["step"])
-        except (TypeError, ValueError):
-            continue
-        rec_rid = rec.get("run_id")
-        if rec_step == target_step and (rec_rid is None or str(rec_rid) == str(run_id)):
+        if isinstance(rec, dict) and _trajectory_row_matches(
+            rec, run_id=run_id, target_step=target_step, allow_missing_run_id=allow_missing_run_id
+        ):
             match = rec
     return match
 
@@ -691,8 +708,13 @@ def upsert_val_trajectory_record(
     record: Mapping[str, Any],
     *,
     run_id: str,
+    allow_missing_run_id: bool = False,
 ) -> None:
-    """Atomically upsert a ``val_trajectory.jsonl`` row keyed by ``(run_id, step)`` (#318)."""
+    """Atomically upsert a ``val_trajectory.jsonl`` row keyed by ``(run_id, step)`` (#318, #336).
+
+    Deduplicates any prior matching rows for ``(run_id, step)`` while preserving unrelated runs so
+    reads and writes always obey the exact same row-identity contract.
+    """
     rec_d = dict(record)
     rec_d["run_id"] = str(run_id)
     target_step = int(rec_d["step"])
@@ -708,25 +730,24 @@ def upsert_val_trajectory_record(
                 continue
             if isinstance(obj, dict):
                 records.append(obj)
+    out_records: list[dict[str, Any]] = []
     replaced = False
-    for idx, prev in enumerate(records):
-        if prev.get("step") is None:
+    for prev in records:
+        if _trajectory_row_matches(
+            prev, run_id=run_id, target_step=target_step, allow_missing_run_id=allow_missing_run_id
+        ):
+            if not replaced:
+                out_records.append(rec_d)
+                replaced = True
+            # Drop any extra duplicate rows for the same (run_id, step)
             continue
-        try:
-            prev_step = int(prev["step"])
-        except (TypeError, ValueError):
-            continue
-        prev_rid = prev.get("run_id")
-        if prev_step == target_step and (prev_rid is None or str(prev_rid) == str(run_id)):
-            records[idx] = rec_d
-            replaced = True
-            break
+        out_records.append(prev)
     if not replaced:
-        records.append(rec_d)
+        out_records.append(rec_d)
     val_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = val_path.with_suffix(val_path.suffix + ".tmp")
     tmp.write_text(
-        "".join(json.dumps(r) + "\n" for r in records),
+        "".join(json.dumps(r) + "\n" for r in out_records),
         encoding="utf-8",
     )
     tmp.replace(val_path)
@@ -743,21 +764,26 @@ def run_durable_evaluation_step(
     already_saved_pending: bool = False,
     on_result_fn: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Run or recover one evaluation step durably without duplicate writes or stale finals (#318).
+    """Run or recover one evaluation step durably without stale replay or split state (#318/#335).
 
     State transitions:
-      1. Persist checkpoint with ``pending_eval_step=step`` before evaluating (unless already
-         resuming from a pre-evaluation save).
-      2. Recover an already-written ``val_trajectory.jsonl`` record for ``(run_id, step)`` when
-         interrupted between JSONL write and the post-evaluation save; otherwise invoke
-         ``evaluate_fn(step)`` once.
-      3. Idempotently upsert into ``val_history`` and ``val_path``.
+      1. On a fresh evaluation (``already_saved_pending=False``), persist checkpoint with
+         ``pending_eval_step=step`` and ALWAYS invoke ``evaluate_fn(step)`` — never silently reuse
+         a stale ``val_trajectory.jsonl`` row from an earlier run.
+      2. On interrupted-evaluation recovery (``already_saved_pending=True``), replay an exact
+         ``(run_id, step)`` trajectory row if already written between evaluation and post-eval save;
+         otherwise invoke ``evaluate_fn(step)`` once.
+      3. Run ``on_result_fn(v_rec)`` after inserting ``v_rec`` into ``val_history``, then re-upsert
+         the finalized record into ``val_history`` and ``val_path`` so history, JSONL, and the
+         final checkpoint store the exact same finalized record.
       4. Persist checkpoint with ``pending_eval_step=None`` and ``include_val=True``.
     """
     step_i = int(step)
-    if not already_saved_pending:
+    existing: dict[str, Any] | None = None
+    if already_saved_pending:
+        existing = read_val_trajectory_record(val_path, run_id=run_id, step=step_i)
+    else:
         save_checkpoint_fn(step_i, step_i, False)
-    existing = read_val_trajectory_record(val_path, run_id=run_id, step=step_i)
     if existing is not None:
         v_rec = dict(existing)
     else:
@@ -767,6 +793,9 @@ def run_durable_evaluation_step(
     upsert_val_history_record(val_history, v_rec)
     if on_result_fn is not None:
         on_result_fn(v_rec)
+        # Re-upsert so any fields attached by on_result_fn (e.g. stage_interference) live in
+        # val_history, val_trajectory.jsonl, AND the final checkpoint snapshot identically (#336).
+        upsert_val_history_record(val_history, v_rec)
     upsert_val_trajectory_record(val_path, v_rec, run_id=run_id)
     save_checkpoint_fn(step_i, None, True)
     return v_rec
