@@ -4563,11 +4563,15 @@ class Presto(nn.Module):
                 [assay_methods[i] for i in g_td50], device=dev, dtype=dt
             )
             zb_td = z_b.index_select(0, ii)
+            # td_raw is scaled by 25 C in _apply_thermodynamic_thermal; keep assay/pH modulation
+            # bounded to +/-2.0 C (0.08 * 25 C) instead of +/-12.5 C (0.5 * 25 C) so DSF assay
+            # method tags cannot siphon peptide-specific thermal ranking away from canonical Td50.
+            td_mod_b = min(mod_b, 0.08)
             td_mu, td_lv = self.readout(
                 zb_td,
                 e_td,
                 e_am + e_cont.index_select(0, ii),
-                mod_bound=mod_b,
+                mod_bound=td_mod_b,
                 prior_bias=b_td,
             )
             td_c = self._apply_thermodynamic_thermal(
@@ -4594,17 +4598,15 @@ class Presto(nn.Module):
                 kd_canon_mu=kd_canon_mu.index_select(0, ii) if kd_canon_mu is not None else None,
                 _z_decoded=True,
             )
-            e_tm = (
-                self.output_types.embed_canonical("tm", device=dev, dtype=dt)
-                .unsqueeze(0)
-                .expand(len(g_tm), -1)
-            )
-            tm_delta, tm_lv = self.readout(
-                z_b.index_select(0, ii), e_tm, e_cont.index_select(0, ii), mod_bound=0.5
-            )
+            # Thermodynamic identity: Tm (DSF/CD) and Td50 (SPA) measure the same pMHC
+            # unfolding midpoint, differing by a peptide-independent assay-format scalar offset
+            # (bounded +/-10 C) rather than a second peptide-dependent readout that siphons
+            # ranking signal away from Td50 when training data is Tm-only (Wave G2 forensics).
+            b_tm_shift = self.output_types.prior_bias("tm", device=dev, dtype=dt)
+            tm_shift = 10.0 * torch.tanh(b_tm_shift / 10.0)
             idx_parts.append(g_tm)
-            mu_parts.append(td_mu + 10.0 * torch.tanh(tm_delta / 10.0))
-            lv_parts.append(0.5 * (td_lv + tm_lv))
+            mu_parts.append(td_mu + tm_shift)
+            lv_parts.append(td_lv)
 
         if g_koff:
             ii = torch.tensor(g_koff, dtype=torch.long, device=dev)

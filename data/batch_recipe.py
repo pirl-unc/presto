@@ -587,6 +587,7 @@ class BatchRecipe:
                 stratum_temperature=t_prim,
                 examples_per_stratum_block=1,
                 batch_fraction=aff_q1_f,
+                max_target_epochs=6.0,
             ),
             BatchStreamConfig(
                 stream_name="class1_qualitative_binding",
@@ -601,6 +602,7 @@ class BatchRecipe:
                 stratum_temperature=t_prim,
                 examples_per_stratum_block=c2_blk,
                 batch_fraction=aff_q2_f,
+                max_target_epochs=6.0,
             ),
             BatchStreamConfig(
                 stream_name="class2_qualitative_binding",
@@ -615,7 +617,7 @@ class BatchRecipe:
                 stratum_temperature=0.75,
                 examples_per_stratum_block=1,
                 batch_fraction=stab_f,
-                max_target_epochs=20.0,
+                max_target_epochs=6.0,
             ),
             BatchStreamConfig(
                 stream_name="class1_tcell_response",

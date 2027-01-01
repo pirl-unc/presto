@@ -372,13 +372,13 @@ def test_issue_255_runner_allocator_enforces_epoch_cap_across_steps() -> None:
     proj_by = {r["stream_name"]: r for r in alloc.project_epoch_coverage()}
     assert proj_by["class1_tcell_response"]["projected_total_draws"] == 45
     assert proj_by["class1_tcell_response"]["projected_epochs"] == 15.0
-    assert proj_by["peptide_mhc_stability"]["projected_total_draws"] == 40
-    assert proj_by["peptide_mhc_stability"]["projected_epochs"] == 20.0
+    assert proj_by["peptide_mhc_stability"]["projected_total_draws"] == 12
+    assert proj_by["peptide_mhc_stability"]["projected_epochs"] == 6.0
 
     tc1_steps = [alloc.step_allocation(s).counts["class1_tcell_response"] for s in range(1, 101)]
     stab_steps = [alloc.step_allocation(s).counts["peptide_mhc_stability"] for s in range(1, 101)]
     assert sum(tc1_steps) == 45
-    assert sum(stab_steps) == 40
+    assert sum(stab_steps) == 12
     assert 0 in tc1_steps and 0 in stab_steps
 
 

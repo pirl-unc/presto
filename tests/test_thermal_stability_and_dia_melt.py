@@ -445,3 +445,110 @@ def test_aimd_oom_ceiling_alignment_avoids_tiny_third_microbatch() -> None:
     # Second OOM (with skip_ckpt=0) halves with ceiling alignment -> 5760 (2*5760=11520 >= 11472!)
     cap2 = ctrl.on_oom(batch_rows=11472)
     assert cap2 == 5760 and cap2 * 2 >= 11472
+
+
+def test_tm_scalar_offset_prevents_td50_ranking_siphoning_and_preserves_offset() -> None:
+    """Training on DSF Tm-only rows transfers peptide thermal ranking to SPA/untagged Td50."""
+    from scipy.stats import spearmanr
+
+    from presto.data.batch_recipe import BatchRecipe
+    from presto.data.modular import AssayMethod
+
+    torch.manual_seed(73)
+    model = PrestoV8(_cfg(thermodynamic_thermal_anchor=False))
+    model.train()
+    opt = torch.optim.AdamW(model.parameters(), lr=2e-2)
+
+    zb = torch.randn(24, 64)
+    zm = torch.randn(24, 64)
+    true_td = torch.linspace(38.0, 68.0, 24)
+    true_tm = true_td + 6.0
+    am_dsf = [AssayMethod(preparation="purified", mechanism="direct", detector="fluorescence")] * 24
+    am_spa = [
+        AssayMethod(preparation="purified", mechanism="direct", detector="radioactivity")
+    ] * 24
+    am_none = [None] * 24
+
+    # Train ONLY on DSF tm (0 td50 rows — exact Hitlist v19/v20/v21 training regime)
+    for _ in range(80):
+        opt.zero_grad()
+        tm_pred, _ = model._predict_binding_or_stability_batch(
+            ["tm"] * 24, zb, zm, assay_methods=am_dsf, contexts=[None] * 24
+        )
+        loss = torch.nn.functional.smooth_l1_loss(tm_pred, true_tm)
+        loss.backward()
+        opt.step()
+
+    model.eval()
+    with torch.no_grad():
+        tm_out, _ = model._predict_binding_or_stability_batch(
+            ["tm"] * 24, zb, zm, assay_methods=am_dsf, contexts=[None] * 24
+        )
+        td_dsf, _ = model._predict_binding_or_stability_batch(
+            ["td50"] * 24, zb, zm, assay_methods=am_dsf, contexts=[None] * 24
+        )
+        td_spa, _ = model._predict_binding_or_stability_batch(
+            ["td50"] * 24, zb, zm, assay_methods=am_spa, contexts=[None] * 24
+        )
+        td_none, _ = model._predict_binding_or_stability_batch(
+            ["td50"] * 24, zb, zm, assay_methods=am_none, contexts=[None] * 24
+        )
+
+    # Matching assay_method: exact peptide-independent scalar shift (std == 0, |shift| <= 10 C)
+    diffs = tm_out - td_dsf
+    assert float(diffs.std().item()) < 1e-5
+    assert float(diffs.abs().max().item()) <= 10.0 + 1e-4
+    rho_tm = float(spearmanr(tm_out.numpy(), true_td.numpy()).statistic)  # type: ignore[union-attr]
+    rho_td_dsf = float(spearmanr(td_dsf.numpy(), true_td.numpy()).statistic)  # type: ignore[union-attr]
+    rho_td_spa = float(spearmanr(td_spa.numpy(), true_td.numpy()).statistic)  # type: ignore[union-attr]
+    rho_td_none = float(spearmanr(td_none.numpy(), true_td.numpy()).statistic)  # type: ignore[union-attr]
+    assert abs(rho_tm - rho_td_dsf) < 1e-6
+    # Cross-detector transfer (DSF Tm -> SPA / untagged Td50): +/-2 C modulator prevents siphoning
+    assert rho_td_spa > 0.90
+    assert rho_td_none > 0.90
+
+    # Mixed Tm + Td50 training learns positive constant assay offset while preserving rank parity
+    model.train()
+    for _ in range(40):
+        opt.zero_grad()
+        tm_p, _ = model._predict_binding_or_stability_batch(
+            ["tm"] * 24, zb, zm, assay_methods=am_none, contexts=[None] * 24
+        )
+        td_p, _ = model._predict_binding_or_stability_batch(
+            ["td50"] * 24, zb, zm, assay_methods=am_none, contexts=[None] * 24
+        )
+        loss = torch.nn.functional.smooth_l1_loss(
+            tm_p, true_tm
+        ) + torch.nn.functional.smooth_l1_loss(td_p, true_td)
+        loss.backward()
+        opt.step()
+
+    model.eval()
+    with torch.no_grad():
+        tm_m, _ = model._predict_binding_or_stability_batch(
+            ["tm"] * 24, zb, zm, assay_methods=am_none, contexts=[None] * 24
+        )
+        td_m, _ = model._predict_binding_or_stability_batch(
+            ["td50"] * 24, zb, zm, assay_methods=am_none, contexts=[None] * 24
+        )
+    mixed_diffs = tm_m - td_m
+    assert float(mixed_diffs.std().item()) < 1e-5
+    assert float(mixed_diffs.mean().item()) > 0.5
+
+    # Full-epoch BatchRecipe caps stability & quantitative BA to <= 6.0 epochs
+    recipe = BatchRecipe.default_multipass_recipe()
+    proj = {
+        r["stream_name"]: r
+        for r in recipe.project_epoch_coverage(
+            {
+                "peptide_mhc_stability": 17_648,
+                "class1_quantitative_affinity": 219_581,
+                "class2_quantitative_affinity": 107_108,
+            },
+            batch_size=4096,
+            total_steps=2400,
+        )
+    }
+    assert proj["peptide_mhc_stability"]["projected_epochs"] <= 6.0
+    assert proj["class2_quantitative_affinity"]["projected_epochs"] <= 6.0
+    assert proj["class1_quantitative_affinity"]["projected_epochs"] <= 6.0
