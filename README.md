@@ -1,6 +1,6 @@
 # Presto
 
-One shared 6-stage causal observation model (`PrestoV8` / `PrestoConfig`) for MHC
+One shared 6-stage causal observation model (`Presto` / `PrestoConfig`, `model_version="9.0"`) for MHC
 class-I/class-II affinity, stability, processing, presentation, mass-spectrometry
 physics, and TCR/NK recognition, trained directly on a verified Hitlist v2 release.
 
@@ -57,13 +57,13 @@ reset).
 Inference and programmatic configuration are Python-only APIs:
 
 ```python
-from presto.models import PrestoConfig, PrestoV8
+from presto.models import Presto, PrestoConfig
 from presto.training.train_config import TrainConfig
-from presto.inference import PrestoV9Predictor
+from presto.inference import PrestoPredictor
 
 cfg = TrainConfig.preset("M", hitlist_export_dir="/path/to/hitlist/v20", steps=1000)
-model = PrestoV8(cfg.model)
-predictor = PrestoV9Predictor.from_checkpoint("/path/to/last.pt")
+model = Presto(cfg.model)
+predictor = PrestoPredictor.from_checkpoint("/path/to/last.pt")
 ```
 
 ## Architecture and documentation

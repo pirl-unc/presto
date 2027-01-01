@@ -110,6 +110,13 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 from presto.cli.main import main as cli_main
+from presto.inference import PrestoPredictor
+from presto.models import Presto, PrestoConfig
+from presto.training.train_config import TrainConfig
+
+assert PrestoConfig().model_version == '9.0'
+assert callable(PrestoPredictor.from_checkpoint)
+assert Presto(TrainConfig.preset('XS').model).config.model_version == '9.0'
 
 with tempfile.TemporaryDirectory(prefix='presto-v20-wheel-') as td:
     rel = Path(td)

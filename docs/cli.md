@@ -56,6 +56,6 @@ any backend dispatch.
 
 ## Python-only operations
 
-Model inference (`PrestoV9Predictor.from_checkpoint`) and custom offline benchmark
+Model inference (`PrestoPredictor.from_checkpoint`) and custom offline benchmark
 scoring are Python-only APIs; there are no `presto data`, `presto evaluate`, or
 `presto predict` CLI subcommands. See [the current workflow](current_workflow.md).

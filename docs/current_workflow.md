@@ -4,14 +4,14 @@
 
 | Responsibility | Canonical implementation |
 | --- | --- |
-| Model & 6-stage config | `presto.models.PrestoV8`, `PrestoConfig` (`models/v8_config.py`) |
+| Model & 6-stage config | `presto.models.Presto`, `PrestoConfig` (`models/presto.py`, `models/config.py`) |
 | Authoritative training config | `presto.training.train_config.TrainConfig` |
 | Local preflight & verification | `presto.training.preflight.preflight_hitlist_v2_run` |
 | Typed observations | `presto.data.modular.Observation` |
-| Hitlist v20 star-schema loader | `data/hitlist_v2_loader.py` + `data/hitlist_v2_cache.py` |
+| Hitlist v20+ star-schema loader | `data/hitlist_v2_loader.py` + `data/hitlist_v2_cache.py` |
 | Batch recipe & step allocator | `data/batch_recipe.py` + `training/runner_allocation.py` |
-| Training step & checkpoints | `training/v8_step.py`, `training/runner_checkpoints.py`, `scripts/runplz_presto_v6.py` |
-| Public prediction (Python API) | `presto.inference.PrestoV9Predictor` (`inference/v9_unified.py`) |
+| Training step & checkpoints | `training/step.py`, `training/checkpoints.py`, `scripts/train_presto.py` |
+| Public prediction (Python API) | `presto.inference.PrestoPredictor` (`inference/predictor.py`) |
 | Installed CLI | `presto train` (with `--help`, `--preflight`, `--backend {auto,local,remote}`) |
 
 > **Historical note:** Earlier `presto.shared.v7`, `training/modular_run.py`,
@@ -78,9 +78,9 @@ presto train \
 Inference and custom held-out evaluation are Python APIs:
 
 ```python
-from presto.inference import PrestoV9Predictor
+from presto.inference import PrestoPredictor
 
-predictor = PrestoV9Predictor.from_checkpoint("/path/to/last.pt")
+predictor = PrestoPredictor.from_checkpoint("/path/to/last.pt")
 ```
 
 Canonical `TEST` stays strictly sealed (`test_accessed = False`) across all training
