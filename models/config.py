@@ -15,6 +15,8 @@ from .binding_interfaces import VALID_PFR_POS_MODES
 from .imgt_groove import VALID_V8_IMGT_GRID_MODES
 
 PRESTO_MODEL_VERSION: str = "9.0"
+PRESTO_CONFIG_SCHEMA_VERSION: int = 2
+SUPPORTED_PRESTO_CONFIG_SCHEMA_VERSIONS: frozenset[int] = frozenset({2})
 
 DEFAULT_CELL_TYPES: tuple[str, ...] = (
     "pbmc_leukocyte",
@@ -599,36 +601,80 @@ class PrestoConfig:
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a clean JSON-compatible nested stage dict."""
         d = asdict(self)
-        d["schema_version"] = 2
+        d["schema_version"] = PRESTO_CONFIG_SCHEMA_VERSION
         d["groove_grid_slots"] = [[h, p] for h, p in self.groove_grid_slots]
         d["q5_rim_slots"] = [[h, p] for h, p in self.q5_rim_slots]
         return d
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> PrestoConfig:
-        """Construct ``PrestoConfig`` from a nested v2 dict or legacy flat checkpoint dict."""
-        if not isinstance(data, Mapping):
-            raise TypeError(f"Expected Mapping for model_config, got {type(data).__name__}")
-        # New nested v2 config format
-        if "backbone" in data or "schema_version" in data:
-            kwargs: dict[str, Any] = {}
-            if "model_version" in data and data.get("model_version") is not None:
-                kwargs["model_version"] = str(data["model_version"])
-            for st_name, st_cls in _STAGE_TYPES.items():
-                raw_st = data.get(st_name)
-                if isinstance(raw_st, st_cls):
-                    kwargs[st_name] = raw_st
-                elif isinstance(raw_st, Mapping):
-                    valid_f = {f.name for f in fields(st_cls)}
-                    kwargs[st_name] = st_cls(**{k: v for k, v in raw_st.items() if k in valid_f})
-            for sk in ("groove_grid_slots", "q5_rim_slots"):
-                sv = data.get(sk)
-                if isinstance(sv, (list, tuple)):
-                    kwargs[sk] = tuple((str(h), str(p)) for h, p in sv)
-            return cls(**kwargs)
+    def _from_v2_nested_dict(cls, data: Mapping[str, Any]) -> PrestoConfig:
+        """Strictly parse a v2 nested ``PrestoConfig`` dict with full dotted error paths (#320)."""
+        if "schema_version" in data:
+            raw_sv = data["schema_version"]
+            if (
+                isinstance(raw_sv, bool)
+                or not isinstance(raw_sv, int)
+                or raw_sv not in SUPPORTED_PRESTO_CONFIG_SCHEMA_VERSIONS
+            ):
+                raise ValueError(
+                    f"Unsupported PrestoConfig schema_version={raw_sv!r}; "
+                    f"supported versions: {sorted(SUPPORTED_PRESTO_CONFIG_SCHEMA_VERSIONS)}."
+                )
+        allowed_top = {
+            "schema_version",
+            "model_version",
+            "groove_grid_slots",
+            "q5_rim_slots",
+            *_STAGE_TYPES.keys(),
+        }
+        unknown_top = sorted(str(k) for k in data if k not in allowed_top)
+        if unknown_top:
+            raise ValueError(f"Unknown PrestoConfig top-level field(s): {unknown_top}")
 
-        # Legacy flat Wave L2 / P / M1 / M2 / D / F checkpoint dict:
-        # Preserve exact historical defaults for keys that did not exist in earlier checkpoints!
+        kwargs: dict[str, Any] = {}
+        if "model_version" in data and data.get("model_version") is not None:
+            raw_mv = data["model_version"]
+            if not isinstance(raw_mv, str):
+                raise TypeError(
+                    f"Invalid PrestoConfig field 'model_version': expected str, "
+                    f"got {type(raw_mv).__name__}"
+                )
+            kwargs["model_version"] = raw_mv
+        for st_name, st_cls in _STAGE_TYPES.items():
+            if st_name not in data:
+                continue
+            raw_st = data[st_name]
+            if isinstance(raw_st, st_cls):
+                kwargs[st_name] = raw_st
+            elif isinstance(raw_st, Mapping):
+                valid_f = {f.name for f in fields(st_cls)}
+                bad_f = sorted(f"{st_name}.{k}" for k in raw_st if k not in valid_f)
+                if bad_f:
+                    raise ValueError(f"Unknown PrestoConfig field(s): {bad_f}")
+                kwargs[st_name] = st_cls(**dict(raw_st))
+            else:
+                raise TypeError(
+                    f"Invalid PrestoConfig section '{st_name}': expected mapping or "
+                    f"{st_cls.__name__}, got {type(raw_st).__name__}"
+                )
+        for sk in ("groove_grid_slots", "q5_rim_slots"):
+            if sk not in data:
+                continue
+            sv = data[sk]
+            if sv is None:
+                kwargs[sk] = ()
+            elif isinstance(sv, (list, tuple)):
+                kwargs[sk] = tuple((str(h), str(p)) for h, p in sv)
+            else:
+                raise TypeError(
+                    f"Invalid PrestoConfig field '{sk}': expected list or tuple, "
+                    f"got {type(sv).__name__}"
+                )
+        return cls(**kwargs)
+
+    @classmethod
+    def _from_legacy_flat_dict(cls, data: Mapping[str, Any]) -> PrestoConfig:
+        """Convert an unversioned historical flat checkpoint dict with legacy defaults (#320)."""
         legacy_base = cls(
             backbone=BackboneConfig(pos_encoding="sinusoidal"),
             binding=BindingConfig(
@@ -658,6 +704,15 @@ class PrestoConfig:
             elif k in _STAGE_FIELD_MAP:
                 updates[k] = v
         return legacy_base.with_updates(**updates)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PrestoConfig:
+        """Construct ``PrestoConfig`` from strict v2 nested dict or unversioned legacy flat dict."""
+        if not isinstance(data, Mapping):
+            raise TypeError(f"Expected Mapping for model_config, got {type(data).__name__}")
+        if "schema_version" in data or any(k in data for k in _STAGE_TYPES):
+            return cls._from_v2_nested_dict(data)
+        return cls._from_legacy_flat_dict(data)
 
     # Read-only flat attribute delegates for concise internal reads
     @property

@@ -13,7 +13,7 @@ import sys
 from typing import Any, Sequence
 
 from .. import __version__
-from ..training.train_config import RETIRED_TRAIN_FLAGS, TrainConfig
+from ..training.train_config import TrainConfig
 
 
 def cmd_train(args: argparse.Namespace) -> int:
@@ -21,41 +21,33 @@ def cmd_train(args: argparse.Namespace) -> int:
     if forwarded and forwarded[0] == "--":
         forwarded = forwarded[1:]
 
+    # Handle --help / -h locally without importing runplz or dispatching any backend work (#300)
+    if any(tok in ("-h", "--help") for tok in forwarded):
+        TrainConfig.build_arg_parser(
+            prog="presto train",
+            add_backend_option=True,
+            add_preflight_option=True,
+        ).print_help()
+        return 0
+
     parser = TrainConfig.build_arg_parser(
         prog="presto train",
         add_backend_option=True,
         add_preflight_option=True,
     )
-    # Handle --help / -h locally without importing runplz or dispatching any backend work (#300)
-    if any(tok in ("-h", "--help") for tok in forwarded):
-        parser.print_help()
-        return 0
-
-    for tok in forwarded:
-        if tok.startswith("--"):
-            raw_name = tok[2:].split("=", 1)[0]
-            if raw_name.startswith("no-"):
-                raw_name = raw_name[3:]
-            key = raw_name.replace("-", "_")
-            if key in RETIRED_TRAIN_FLAGS:
-                parser.error(f"Retired flag --{raw_name}: {RETIRED_TRAIN_FLAGS[key]}")
-
-    ns = parser.parse_args(forwarded)
-    supplied = dict(vars(ns))
-    backend = str(supplied.pop("backend", "auto"))
-    do_preflight = bool(supplied.pop("preflight", False))
-    size = str(supplied.get("size_preset") or "M")
-    overrides = {k: v for k, v in supplied.items() if k != "size_preset"}
     try:
-        train_cfg = TrainConfig.preset(size, **overrides)
+        train_cfg, extras, parser = TrainConfig.parse_cli_args(
+            forwarded,
+            prog="presto train",
+            add_backend_option=True,
+            add_preflight_option=True,
+        )
+        train_cfg.validate_for_launch()
     except (TypeError, ValueError) as exc:
         parser.error(str(exc))
 
-    if not train_cfg.run.hitlist_export_dir and not train_cfg.run.local_data_dir:
-        parser.error(
-            "Missing training data source: pass --hitlist-export-dir PATH "
-            "(or --local-data-dir PATH for a staged run directory)."
-        )
+    backend = str(extras.get("backend", "auto"))
+    do_preflight = bool(extras.get("preflight", False))
 
     if do_preflight:
         from ..training.preflight import preflight_hitlist_v2_run

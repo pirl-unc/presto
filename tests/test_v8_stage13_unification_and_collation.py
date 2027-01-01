@@ -503,8 +503,26 @@ def test_v8_state_dict_strict_roundtrip_and_gradients() -> None:
 
 def test_presto_v8_config_from_dict_ignores_retired_legacy_keys() -> None:
     base = _cfg(use_mechanistic_erap_module=True)
+    # Unversioned legacy flat checkpoint payloads tolerate retired historical flat keys,
+    # whereas versioned v2 nested payloads reject unknown keys strictly (#320).
     legacy_payload = {
-        **base.to_dict(),
+        "d_model": 64,
+        "n_layers": 2,
+        "n_heads": 4,
+        "d_ff": 128,
+        "dropout": 0.0,
+        "groove_grid_mode": "binding_groove",
+        "direct_bilinear_rank": 8,
+        "dedicated_ms_encoder": True,
+        "sequence_pos_encoding": "rope",
+        "pfr_pos_mode": "exp_decay_hbond",
+        "register_preserving_presentation": True,
+        "core_relative_recognition": True,
+        "half_life_kinetic_residual_bound": 0.45,
+        "thermodynamic_thermal_anchor": True,
+        "thermal_residual_bound": 15.0,
+        "bag_agg_mode": "bag_locus_logsumexp",
+        "use_mechanistic_erap_module": True,
         "n_pockets": 32,
         "n_core_candidates": 4,
         "core_kernels": [3, 5, 7],
@@ -526,6 +544,8 @@ def test_presto_v8_config_from_dict_ignores_retired_legacy_keys() -> None:
     m2 = PrestoV8(restored)
     res = m2.load_state_dict(m1.state_dict(), strict=True)
     assert not res.missing_keys and not res.unexpected_keys
+    with pytest.raises(ValueError, match="Unknown PrestoConfig top-level"):
+        PrestoV8Config.from_dict({**base.to_dict(), "n_pockets": 32})
 
 
 def test_load_v8_checkpoint_strict_supports_runner_legacy_and_tar_formats(tmp_path) -> None:

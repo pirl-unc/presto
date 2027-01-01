@@ -1447,6 +1447,16 @@ class HitlistV2SharedContext:
     id_to_slot: dict[int, int]
     pmap_idx: _PrimaryMappingIndex
     integrity_receipt: dict[str, Any] = field(default_factory=dict)
+    resolved_dir: Path | None = None
+    manifest_sha256: str = ""
+
+    def __post_init__(self) -> None:
+        if self.resolved_dir is None:
+            self.resolved_dir = Path(self.release_dir).resolve()
+        if not self.manifest_sha256:
+            mp = self.resolved_dir / "manifest.json"
+            if mp.is_file():
+                self.manifest_sha256 = hashlib.sha256(mp.read_bytes()).hexdigest()
 
     @classmethod
     def open(
@@ -1455,11 +1465,15 @@ class HitlistV2SharedContext:
         *,
         verify_checksums: bool = True,
     ) -> HitlistV2SharedContext:
-        d = Path(release_dir)
+        d = Path(release_dir).resolve()
         if not is_hitlist_v2_release_dir(d):
             raise FileNotFoundError(
                 f"Not a valid Hitlist v2 open_release directory (missing {_V2_REQUIRED_FILES}): {d}"
             )
+        manifest_p = d / "manifest.json"
+        manifest_sha256 = (
+            hashlib.sha256(manifest_p.read_bytes()).hexdigest() if manifest_p.is_file() else ""
+        )
         integrity_receipt = verify_hitlist_v2_release_integrity(
             d, verify_checksums=verify_checksums
         )
@@ -1481,6 +1495,8 @@ class HitlistV2SharedContext:
             id_to_slot=id_to_slot,
             pmap_idx=pmap_idx,
             integrity_receipt=integrity_receipt,
+            resolved_dir=d,
+            manifest_sha256=manifest_sha256,
         )
 
     def close(self) -> None:
@@ -1494,6 +1510,40 @@ class HitlistV2SharedContext:
                 close_fn()
             except Exception:  # noqa: BLE001
                 pass
+
+
+def resolve_hitlist_v2_release_identity(
+    release_dir: str | Path,
+    *,
+    shared_ctx: HitlistV2SharedContext | None = None,
+) -> tuple[Path, str]:
+    """Resolve canonical release path + manifest SHA-256 and enforce shared_ctx identity (#316)."""
+    d = Path(release_dir).resolve()
+    if not is_hitlist_v2_release_dir(d):
+        raise FileNotFoundError(
+            f"Not a valid Hitlist v2 open_release directory (missing {_V2_REQUIRED_FILES}): {d}"
+        )
+    manifest_p = d / "manifest.json"
+    live_manifest_sha256 = (
+        hashlib.sha256(manifest_p.read_bytes()).hexdigest() if manifest_p.is_file() else ""
+    )
+    if shared_ctx is not None:
+        raw_ctx_dir = getattr(shared_ctx, "resolved_dir", None)
+        ctx_dir = (
+            raw_ctx_dir if isinstance(raw_ctx_dir, Path) else Path(shared_ctx.release_dir)
+        ).resolve()
+        if d != ctx_dir:
+            raise ValueError(
+                f"HitlistV2SharedContext release mismatch (#316): requested release_dir={d} "
+                f"does not match shared_ctx release_dir={ctx_dir}."
+            )
+        ctx_msha = str(getattr(shared_ctx, "manifest_sha256", "") or "").strip()
+        if ctx_msha != live_manifest_sha256:
+            raise ValueError(
+                f"HitlistV2SharedContext manifest changed on disk for {d} (#316): "
+                f"context={ctx_msha[:12] or 'none'} != live={live_manifest_sha256[:12] or 'none'}."
+            )
+    return d, live_manifest_sha256
 
 
 def _filter_canonical_peptides_and_hygiene(
@@ -1703,11 +1753,7 @@ def load_hitlist_v2_release(
     import pyarrow.compute as _pc_mod
 
     pc: Any = _pc_mod
-    d = Path(release_dir)
-    if shared_ctx is None and not is_hitlist_v2_release_dir(d):
-        raise FileNotFoundError(
-            f"Not a valid Hitlist v2 open_release directory (missing {_V2_REQUIRED_FILES}): {d}"
-        )
+    d, manifest_sha256 = resolve_hitlist_v2_release_identity(release_dir, shared_ctx=shared_ctx)
     pol = policy if policy is not None else HitlistV2LoadPolicy()
     canon_splits = {
         _normalize_split_request(s, allow_test_split=bool(pol.allow_test_split))
@@ -1755,14 +1801,19 @@ def load_hitlist_v2_release(
     if eff_cache_dir is not None and not is_test_accessed:
         from .hitlist_v2_cache import compute_hitlist_v2_cache_key, try_load_cached_v2_tables
 
-        cache_key = compute_hitlist_v2_cache_key(d, pol, protected=protected)
+        cache_key = compute_hitlist_v2_cache_key(
+            d, pol, protected=protected, manifest_sha256=manifest_sha256
+        )
         cached = try_load_cached_v2_tables(
             eff_cache_dir,
             cache_key,
             require_integrity_verified=bool(pol.verify_integrity),
+            expected_manifest_sha256=manifest_sha256,
         )
         if cached is not None:
             c_tables, c_contrasts, c_receipt = cached
+            c_receipt["release_dir"] = str(d)
+            c_receipt["manifest_sha256"] = manifest_sha256
             c_receipt["manifest_verification"] = integrity_receipt
             pp_map_c = dict(stream_postprocess or {})
             pools_c: dict[str, ArrowObservationPool] = {}
@@ -3290,6 +3341,8 @@ def load_hitlist_v2_release(
         receipt["stream_row_counts"][sname] = int(merged.num_rows)
         total_loaded += int(merged.num_rows)
 
+    receipt["release_dir"] = str(d)
+    receipt["manifest_sha256"] = manifest_sha256
     receipt["manifest_verification"] = integrity_receipt
     receipt["quarantined_rows"] = {k: v for k, v in quarantine_counts.items() if v > 0}
     if pol.verify_integrity:
@@ -3309,6 +3362,7 @@ def load_hitlist_v2_release(
             contrasts_table,
             receipt,
             integrity_verified=bool(pol.verify_integrity),
+            manifest_sha256=manifest_sha256,
         )
         receipt["disk_cache_hit"] = False
         receipt["disk_cache_written"] = bool(saved_c)
@@ -3342,7 +3396,8 @@ def load_hitlist_v2_proteome_dict(
     import pyarrow.compute as _pc_mod
 
     pc: Any = _pc_mod
-    rel = shared_ctx.rel if shared_ctx is not None else _open_v2_release(Path(release_dir))
+    d, _ = resolve_hitlist_v2_release_identity(release_dir, shared_ctx=shared_ctx)
+    rel = shared_ctx.rel if shared_ctx is not None else _open_v2_release(d)
     tbl = rel.proteins
     if tbl is None or int(tbl.num_rows) == 0:
         return {}
@@ -3373,7 +3428,7 @@ def load_hitlist_v2_expression_index(
     shared_ctx: HitlistV2SharedContext | None = None,
 ) -> SourceExpressionIndex:
     """Build a ``SourceExpressionIndex`` directly from Hitlist v2 ``expression.parquet``."""
-    d = Path(release_dir)
+    d, _ = resolve_hitlist_v2_release_identity(release_dir, shared_ctx=shared_ctx)
     rel = shared_ctx.rel if shared_ctx is not None else _open_v2_release(d)
     expr = rel.expression
     p2g = SourceExpressionIndex.build_protein_to_gene_map(d / "proteins.parquet")
@@ -3454,7 +3509,10 @@ def load_hitlist_v2_structural_registers(
             "Refusing to load 'test' split from structural_registers.parquet while "
             "allow_test_split=False (canonical TEST is strictly sealed)."
         )
-    p = Path(release_dir) / "structural_registers.parquet"
+    d = Path(release_dir).resolve()
+    if shared_ctx is not None:
+        d, _ = resolve_hitlist_v2_release_identity(release_dir, shared_ctx=shared_ctx)
+    p = d / "structural_registers.parquet"
     if not p.is_file():
         return []
     import pyarrow.parquet as pq

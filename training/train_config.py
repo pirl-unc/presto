@@ -301,7 +301,7 @@ class TrainConfig:
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a clean JSON-compatible nested dict."""
         return {
-            "schema_version": 2,
+            "schema_version": TRAIN_CONFIG_SCHEMA_VERSION,
             "model": self.model.to_dict(),
             "run": asdict(self.run),
             "optimizer": asdict(self.optimizer),
@@ -311,27 +311,118 @@ class TrainConfig:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TrainConfig:
-        """Reconstruct ``TrainConfig`` from ``to_dict()`` output, rejecting unknown fields."""
+        """Reconstruct ``TrainConfig`` strictly, enforcing schema version & section types (#320)."""
+        if not isinstance(data, Mapping):
+            raise TypeError(f"Expected Mapping for TrainConfig, got {type(data).__name__}")
+        if "schema_version" in data:
+            raw_sv = data["schema_version"]
+            if (
+                isinstance(raw_sv, bool)
+                or not isinstance(raw_sv, int)
+                or raw_sv not in SUPPORTED_TRAIN_CONFIG_SCHEMA_VERSIONS
+            ):
+                raise ValueError(
+                    f"Unsupported TrainConfig schema_version={raw_sv!r}; "
+                    f"supported versions: {sorted(SUPPORTED_TRAIN_CONFIG_SCHEMA_VERSIONS)}."
+                )
         allowed_top = {"schema_version", "model", *_TRAIN_SECTION_TYPES.keys()}
-        unknown_top = sorted(set(data.keys()) - allowed_top)
+        unknown_top = sorted(str(k) for k in data if k not in allowed_top)
         if unknown_top:
             raise ValueError(f"Unknown TrainConfig top-level keys: {unknown_top}")
         kwargs: dict[str, Any] = {}
-        if isinstance(data.get("model"), Mapping):
-            kwargs["model"] = PrestoConfig.from_dict(data["model"])
-        elif isinstance(data.get("model"), PrestoConfig):
-            kwargs["model"] = data["model"]
+        if "model" in data:
+            raw_m = data["model"]
+            if isinstance(raw_m, PrestoConfig):
+                kwargs["model"] = raw_m
+            elif isinstance(raw_m, Mapping):
+                try:
+                    kwargs["model"] = PrestoConfig.from_dict(raw_m)
+                except (TypeError, ValueError) as exc:
+                    raise type(exc)(f"Invalid TrainConfig section 'model': {exc}") from exc
+            else:
+                raise TypeError(
+                    f"Invalid TrainConfig section 'model': expected mapping or PrestoConfig, "
+                    f"got {type(raw_m).__name__}"
+                )
         for sec_name, sec_cls in _TRAIN_SECTION_TYPES.items():
-            raw_s = data.get(sec_name)
+            if sec_name not in data:
+                continue
+            raw_s = data[sec_name]
             if isinstance(raw_s, sec_cls):
                 kwargs[sec_name] = raw_s
             elif isinstance(raw_s, Mapping):
                 valid_f = {f.name for f in fields(sec_cls)}
                 for k in raw_s:
-                    if k not in valid_f:
-                        _reject_retired_or_unknown(str(k))
+                    ks = str(k)
+                    if ks not in valid_f:
+                        if ks in RETIRED_TRAIN_FLAGS:
+                            raise ValueError(
+                                f"Retired TrainConfig field '{sec_name}.{ks}': "
+                                f"{RETIRED_TRAIN_FLAGS[ks]}"
+                            )
+                        raise ValueError(f"Unknown TrainConfig field '{sec_name}.{ks}'")
                 kwargs[sec_name] = sec_cls(**dict(raw_s))
+            else:
+                raise TypeError(
+                    f"Invalid TrainConfig section '{sec_name}': expected mapping or "
+                    f"{sec_cls.__name__}, got {type(raw_s).__name__}"
+                )
         return cls(**kwargs)
+
+    def validate_for_launch(self) -> None:
+        """Side-effect-free launch validator shared by CLI, preflight, and worker (#319).
+
+        Does not touch the local filesystem so remote-only release specs remain valid.
+        """
+        release_spec = str(self.run.hitlist_export_dir or "").strip().rstrip("/")
+        if not release_spec:
+            raise ValueError(
+                "Missing required --hitlist-export-dir pointing to a Hitlist v2 release "
+                "(--local-data-dir is only an optional search root, not a release path)."
+            )
+        if str(self.run.resume_from or "").strip() and str(self.run.warm_start_from or "").strip():
+            raise ValueError(
+                "Pass at most one of --resume-from (full continuation) or "
+                "--warm-start-from (weights-only)."
+            )
+        if int(self.run.steps) < 1:
+            raise ValueError(f"--steps must be >= 1, got {self.run.steps!r}")
+        if int(self.run.batch_size) < 1:
+            raise ValueError(f"--batch-size must be >= 1, got {self.run.batch_size!r}")
+        if int(self.run.eval_every_steps) < 1:
+            raise ValueError(
+                f"--eval-every-steps must be >= 1 (positive evaluation interval required), "
+                f"got {self.run.eval_every_steps!r}"
+            )
+        if bool(self.sampling.stratified_primary_sampling):
+            strat_mode = str(self.sampling.primary_stratify_mode or "exogenous").strip().lower()
+            if strat_mode not in ("exogenous", "legacy"):
+                raise ValueError(
+                    "primary_stratify_mode must be 'exogenous' or 'legacy', "
+                    f"got {self.sampling.primary_stratify_mode!r}"
+                )
+        if int(self.sampling.exact_ligand_batch_size) < 0:
+            raise ValueError(
+                f"--exact-ligand-batch-size must be >= 0, "
+                f"got {self.sampling.exact_ligand_batch_size!r}"
+            )
+        if self.sampling.exact_ligand_batch_size:
+            if (
+                self.sampling.use_shared_bank_negatives
+                or self.sampling.pool_cap_mode != "uncapped"
+                or int(self.sampling.k_hard_cls2_max) >= 0
+                or (
+                    self.sampling.k_uniform_decoys,
+                    self.sampling.k_uniform_final_decoys,
+                    self.sampling.k_hard_final,
+                    self.sampling.hard_decoy_every_k_steps,
+                )
+                != (6, 6, 2, 1)
+            ):
+                raise ValueError(
+                    "Exact ligand traversal requires uncapped Hitlist V8, no listwise bank, "
+                    "and fixed 6+2+2 decoys mined every step"
+                )
 
     @classmethod
     def from_runner_kwargs(cls, kwargs: Mapping[str, Any]) -> TrainConfig:
@@ -493,13 +584,20 @@ class TrainConfig:
         return parser
 
     @classmethod
-    def from_cli_args(
+    def parse_cli_args(
         cls,
         argv: Sequence[str],
         *,
         prog: str = "presto train",
-    ) -> TrainConfig:
-        """Parse CLI arguments strictly into a validated ``TrainConfig`` (zero dispatch)."""
+        add_backend_option: bool = False,
+        add_preflight_option: bool = False,
+    ) -> tuple[TrainConfig, dict[str, Any], argparse.ArgumentParser]:
+        """Single shared CLI parser -> ``(TrainConfig, extra_opts, parser)`` (#300, #319)."""
+        parser = cls.build_arg_parser(
+            prog=prog,
+            add_backend_option=add_backend_option,
+            add_preflight_option=add_preflight_option,
+        )
         # Give actionable migration errors before argparse rejects retired flags generically
         for tok in argv:
             if tok.startswith("--"):
@@ -509,13 +607,32 @@ class TrainConfig:
                 key = raw_name.replace("-", "_")
                 if key in RETIRED_TRAIN_FLAGS:
                     raise ValueError(f"Retired flag --{raw_name}: {RETIRED_TRAIN_FLAGS[key]}")
-        parser = cls.build_arg_parser(prog=prog, add_backend_option=False)
         ns = parser.parse_args(list(argv))
-        supplied = vars(ns)
+        supplied = dict(vars(ns))
+        extras: dict[str, Any] = {}
+        if add_backend_option:
+            extras["backend"] = str(supplied.pop("backend", "auto"))
+        if add_preflight_option:
+            extras["preflight"] = bool(supplied.pop("preflight", False))
         size = str(supplied.get("size_preset") or "M")
-        base = cls.preset(size)
         overrides = {k: v for k, v in supplied.items() if k != "size_preset"}
-        return base.with_updates(**overrides)
+        cfg = cls.preset(size, **overrides)
+        return cfg, extras, parser
+
+    @classmethod
+    def from_cli_args(
+        cls,
+        argv: Sequence[str],
+        *,
+        prog: str = "presto train",
+    ) -> TrainConfig:
+        """Parse CLI arguments strictly into a validated ``TrainConfig`` (zero dispatch)."""
+        cfg, _, _ = cls.parse_cli_args(argv, prog=prog)
+        return cfg
+
+
+TRAIN_CONFIG_SCHEMA_VERSION: int = 2
+SUPPORTED_TRAIN_CONFIG_SCHEMA_VERSIONS: frozenset[int] = frozenset({2})
 
 
 __all__ = [
@@ -523,6 +640,8 @@ __all__ = [
     "OptimizerConfig",
     "RETIRED_TRAIN_FLAGS",
     "RunConfig",
+    "SUPPORTED_TRAIN_CONFIG_SCHEMA_VERSIONS",
     "SamplingConfig",
+    "TRAIN_CONFIG_SCHEMA_VERSION",
     "TrainConfig",
 ]

@@ -90,6 +90,9 @@ def load_checkpoint_strict(
         if tmp_dir is not None:
             tmp_dir.cleanup()
 
+    from ..training.checkpoints import validate_checkpoint_payload_schema
+
+    validate_checkpoint_payload_schema(payload, path=p)
     raw_cfg = payload.get("model_config") or payload.get("config")
     if not isinstance(raw_cfg, dict):
         raise ValueError(f"Checkpoint {p} missing 'model_config' dict")

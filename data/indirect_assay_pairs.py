@@ -53,7 +53,7 @@ from .hitlist_v2_loader import (
     _PrimaryMappingIndex,
     _read_v2_fact,
     _read_v2_optional_peptide_mappings,
-    is_hitlist_v2_release_dir,
+    resolve_hitlist_v2_release_identity,
 )
 from .modular import MHCInput
 from .ms_intensity_pairs import (
@@ -1104,9 +1104,7 @@ class IndirectAssaySampler:
         protected: Any | None = None,
         shared_ctx: Any | None = None,
     ) -> IndirectAssaySampler:
-        d = Path(release_dir)
-        if shared_ctx is None and not is_hitlist_v2_release_dir(d):
-            raise FileNotFoundError(f"Not a valid Hitlist v2 release directory: {d}")
+        d, _ = resolve_hitlist_v2_release_identity(release_dir, shared_ctx=shared_ctx)
         pol = policy if policy is not None else HitlistV2LoadPolicy()
         for s in pol.splits:
             if str(s).strip():

@@ -44,7 +44,7 @@ from .hitlist_v2_loader import (
     _read_v2_fact,
     _read_v2_optional_peptide_mappings,
     compute_ms_task_eligibility,
-    is_hitlist_v2_release_dir,
+    resolve_hitlist_v2_release_identity,
 )
 from .modular import MHCInput
 
@@ -1037,9 +1037,7 @@ class IndirectMSIntensitySampler:
         shared_ctx: Any | None = None,
     ) -> IndirectMSIntensitySampler:
         """Open a Hitlist v2 release directory via ``hitlist.open_release`` and index pairs."""
-        d = Path(release_dir)
-        if shared_ctx is None and not is_hitlist_v2_release_dir(d):
-            raise FileNotFoundError(f"Not a valid Hitlist v2 release directory: {d}")
+        d, _ = resolve_hitlist_v2_release_identity(release_dir, shared_ctx=shared_ctx)
         pol = policy if policy is not None else HitlistV2LoadPolicy()
         # Validate splits BEFORE opening fact tables (#244)
         for s in pol.splits:

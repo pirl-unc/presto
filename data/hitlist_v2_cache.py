@@ -27,7 +27,7 @@ import uuid
 
 import numpy as np
 
-CACHE_SCHEMA_VERSION = "hitlist_v2_ipc_cache_v6"
+CACHE_SCHEMA_VERSION = "hitlist_v2_ipc_cache_v7"
 
 
 def resolve_default_pool_cache_dir(volume_root: Path | None = None) -> Path | None:
@@ -156,17 +156,25 @@ def compute_hitlist_v2_cache_key(
     release_dir: Path,
     policy: Any,
     protected: Any | None = None,
+    *,
+    manifest_sha256: str | None = None,
 ) -> str | None:
-    """Compute strict fail-closed SHA-256 cache key over the FULL normalized policy (#301)."""
+    """Compute strict fail-closed SHA-256 cache key over the FULL normalized policy (#301, #316)."""
     req_splits = tuple(sorted(str(s).strip().lower() for s in getattr(policy, "splits", ())))
     if "test" in req_splits or bool(getattr(policy, "allow_test_split", False)):
         return None
-    manifest_p = Path(release_dir) / "manifest.json"
-    if not manifest_p.is_file():
-        return None
+    if manifest_sha256 is not None:
+        m_sha = str(manifest_sha256).strip()
+        if not m_sha:
+            return None
+    else:
+        manifest_p = Path(release_dir) / "manifest.json"
+        if not manifest_p.is_file():
+            return None
+        m_sha = hashlib.sha256(manifest_p.read_bytes()).hexdigest()
     payload = {
         "schema": CACHE_SCHEMA_VERSION,
-        "manifest_sha256": hashlib.sha256(manifest_p.read_bytes()).hexdigest(),
+        "manifest_sha256": m_sha,
         "protected_sha256": _hash_protected_embargo(protected),
         "policy": _serialize_full_policy(policy),
     }
@@ -179,6 +187,7 @@ def try_load_cached_v2_tables(
     cache_key: str | None,
     *,
     require_integrity_verified: bool = False,
+    expected_manifest_sha256: str | None = None,
 ) -> tuple[dict[str, Any], Any | None, dict[str, Any]] | None:
     """Load cached normalized Arrow tables + receipt if a complete, valid entry exists."""
     if cache_dir is None or not cache_key:
@@ -197,6 +206,10 @@ def try_load_cached_v2_tables(
             return None
         if require_integrity_verified and not bool(meta.get("integrity_verified", False)):
             return None
+        if expected_manifest_sha256 is not None:
+            stored_msha = str(meta.get("manifest_sha256") or "").strip()
+            if not stored_msha or stored_msha != str(expected_manifest_sha256).strip():
+                return None
         stream_tables: dict[str, Any] = {}
         for sname in meta.get("stream_names", ()):
             fp = entry_dir / f"stream__{sname}.feather"
@@ -225,6 +238,7 @@ def save_cached_v2_tables(
     receipt: Mapping[str, Any],
     *,
     integrity_verified: bool = False,
+    manifest_sha256: str | None = None,
 ) -> bool:
     """Atomically write normalized Arrow stream tables + receipt as LZ4 Feather files."""
     if cache_dir is None or not cache_key:
@@ -265,6 +279,7 @@ def save_cached_v2_tables(
         meta = {
             "schema": CACHE_SCHEMA_VERSION,
             "cache_key": cache_key,
+            "manifest_sha256": str(manifest_sha256 or receipt.get("manifest_sha256") or ""),
             "test_accessed": False,
             "integrity_verified": bool(integrity_verified),
             "stream_names": stream_names,

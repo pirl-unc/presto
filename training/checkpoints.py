@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
 import random
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from ..models.config import (
     MODEL_SIZE_PRESETS,
@@ -16,6 +17,77 @@ from ..models.config import (
 )
 
 CHECKPOINT_SCHEMA_VERSION: int = 2
+SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS: frozenset[int] = frozenset({1, 2})
+
+
+class VolumeUnavailableError(RuntimeError):
+    """Raised when a configured remote volume backend cannot be initialized or reached (#317)."""
+
+
+class CheckpointLookupError(RuntimeError):
+    """Raised when an auto-resume checkpoint lookup fails operationally (#317)."""
+
+
+def _is_confirmed_remote_not_found(exc: BaseException) -> bool:
+    """Return True strictly for confirmed missing-file errors, never timeouts or auth errors."""
+    if isinstance(exc, FileNotFoundError):
+        return True
+    for cls in type(exc).__mro__:
+        if cls.__name__ in {"NotFoundError", "NotFound", "NoSuchKey"}:
+            return True
+    return False
+
+
+def init_modal_volume(
+    volume_name: str,
+    *,
+    required: bool = False,
+    import_fn: Callable[[str], Any] = importlib.import_module,
+) -> Any | None:
+    """Initialize a Modal Volume, distinguishing local-only absence from backend failures (#317)."""
+    try:
+        modal_mod = import_fn("modal")
+    except ImportError as exc:
+        if required:
+            raise VolumeUnavailableError(
+                f"Configured Modal Volume {volume_name!r} is unavailable ('modal' not installed): "
+                f"{exc}"
+            ) from exc
+        return None
+    try:
+        return modal_mod.Volume.from_name(volume_name)
+    except Exception as exc:
+        if required:
+            raise VolumeUnavailableError(
+                f"Configured Modal Volume {volume_name!r} failed to initialize: {exc}"
+            ) from exc
+        return None
+
+
+def validate_checkpoint_payload_schema(
+    ckpt: Any,
+    *,
+    path: Path | str = "<checkpoint>",
+) -> int:
+    """Enforce supported checkpoint format schema versions before mutating any state (#320)."""
+    if not isinstance(ckpt, Mapping):
+        raise ValueError(f"Checkpoint {path} payload must be a mapping, got {type(ckpt).__name__}")
+    raw_ver = ckpt.get("checkpoint_schema_version")
+    if raw_ver is None:
+        return 1  # Explicit unversioned legacy v1 checkpoint policy
+    if isinstance(raw_ver, bool) or not isinstance(raw_ver, int):
+        raise ValueError(
+            f"Invalid checkpoint_schema_version={raw_ver!r} in {path}; expected an integer in "
+            f"{sorted(SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS)}."
+        )
+    if raw_ver not in SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS:
+        raise ValueError(
+            f"Unsupported checkpoint_schema_version={raw_ver} in {path}; supported versions: "
+            f"{sorted(SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS)}."
+        )
+    return int(raw_ver)
+
+
 EXP_NAME = "2026-12-12_presto-v6-unified-causal-dag"
 CORPUS_MODE = "hitlist_v2_open_release"
 VOLUME_NAME = os.environ.get("PRESTO_MODAL_VOLUME", "presto-checkpoints")
@@ -92,8 +164,9 @@ def fetch_volume_file_safe(
     mounted_vol: Path | None = None,
     dst_rel: str | None = None,
     force_refresh: bool = False,
+    require_volume: bool = False,
 ) -> Path:
-    """Collision-safe artifact fetcher keyed by ``(volume_name, full rel path)`` (#211)."""
+    """Collision-safe artifact fetcher keyed by ``(volume_name, full rel path)`` (#211, #317)."""
     if local_root is not None:
         cand = local_root / rel
         if cand.is_file() and cand.stat().st_size > 0:
@@ -111,13 +184,32 @@ def fetch_volume_file_safe(
     if not force_refresh and dst.is_file() and dst.stat().st_size > 0:
         return dst
     if vol is None:
+        if require_volume:
+            raise VolumeUnavailableError(
+                f"Configured volume {volume_name!r} is unavailable while fetching {rel!r}"
+            )
         raise FileNotFoundError(
             f"Could not find {rel!r} locally, in /volume, or via Modal Volume {volume_name!r}"
         )
     tmp = dst.with_suffix(dst.suffix + ".tmp")
-    with tmp.open("wb") as fh:
-        for chunk in vol.read_file(rel):
-            fh.write(chunk)
+    try:
+        with tmp.open("wb") as fh:
+            for chunk in vol.read_file(rel):
+                fh.write(chunk)
+    except Exception as exc:
+        tmp.unlink(missing_ok=True)
+        if _is_confirmed_remote_not_found(exc):
+            raise FileNotFoundError(
+                f"Remote artifact {rel!r} not found on volume {volume_name!r}: {exc}"
+            ) from exc
+        raise CheckpointLookupError(
+            f"Failed to read {rel!r} from volume {volume_name!r}: {exc}"
+        ) from exc
+    if not tmp.is_file() or tmp.stat().st_size == 0:
+        tmp.unlink(missing_ok=True)
+        raise CheckpointLookupError(
+            f"Downloaded empty (0-byte) artifact {rel!r} from volume {volume_name!r}"
+        )
     tmp.replace(dst)
     return dst
 
@@ -315,6 +407,7 @@ def save_checkpoint(
     scaler: Any | None = None,
     continuation_fingerprint: Mapping[str, Any] | None = None,
     committed_rng_state: Mapping[str, Any] | None = None,
+    pending_eval_step: int | None = None,
 ) -> None:
     """Save complete continuation checkpoint (weights, EMA, opt, RNG, samplers) (#211, #310)."""
     import numpy as np
@@ -363,6 +456,7 @@ def save_checkpoint(
         "sampler_state": dict(sampler_state) if sampler_state is not None else None,
         "rng_state": rng_state,
         "val_history": list(val_history),
+        "pending_eval_step": int(pending_eval_step) if pending_eval_step is not None else None,
     }
     tmp = path.with_suffix(path.suffix + ".tmp")
     torch.save(payload, tmp)
@@ -393,14 +487,17 @@ def restore_checkpoint(
     expected_fingerprint: Mapping[str, Any] | None = None,
     scaler: Any | None = None,
     sampler_state_out: dict[str, Any] | None = None,
+    ckpt_meta_out: dict[str, Any] | None = None,
 ) -> tuple[int, list[dict[str, Any]], str | None]:
-    """Restore full continuation state (or explicit weights-only warm start) (#211, #310)."""
+    """Restore full continuation state (or explicit weights-only warm start) (#211, #310, #320)."""
     import numpy as np
     import torch
 
     from presto.models.presto import clean_state_dict
 
     ckpt = torch.load(path, map_location=device, weights_only=False)
+    # Enforce checkpoint payload schema version BEFORE any fingerprint or state mutation (#320)
+    schema_ver = validate_checkpoint_payload_schema(ckpt, path=path)
     # Validate continuation fingerprint BEFORE mutating model/optimizer/EMA/RNG/sampler state (#310)
     if (not weights_only_warm_start) and expected_fingerprint is not None:
         saved_fp = ckpt.get("continuation_fingerprint")
@@ -491,7 +588,188 @@ def restore_checkpoint(
         cuda_states = [s.detach().cpu().to(dtype=torch.uint8) for s in rs["torch_cuda"]]
         if len(cuda_states) == torch.cuda.device_count():
             torch.cuda.set_rng_state_all(cuda_states)
+    if ckpt_meta_out is not None:
+        ckpt_meta_out.clear()
+        ckpt_meta_out["checkpoint_schema_version"] = schema_ver
+        ckpt_meta_out["model_version"] = ckpt.get("model_version")
+        ckpt_meta_out["has_pending_eval_marker"] = "pending_eval_step" in ckpt
+        raw_pending = ckpt.get("pending_eval_step")
+        ckpt_meta_out["pending_eval_step"] = int(raw_pending) if raw_pending is not None else None
     return int(ckpt.get("step", 0)), list(ckpt.get("val_history") or []), ckpt.get("run_id")
+
+
+def determine_pending_eval_step(
+    restored_step: int,
+    val_history: Sequence[Mapping[str, Any]],
+    *,
+    pending_eval_step: int | None,
+    has_explicit_marker: bool,
+    eval_every_steps: int,
+    total_steps: int,
+) -> int | None:
+    """Determine whether a resumed checkpoint has unfinished evaluation work (#318).
+
+    - Checkpoints written with an explicit ``pending_eval_step`` marker are authoritative:
+      an integer step requires evaluation recovery before advancing/finalizing; ``None`` means
+      no evaluation is pending (ordinary periodic saves and completed checkpoints).
+    - Older checkpoints lacking the ``pending_eval_step`` key infer pending evaluation ONLY
+      when ``restored_step`` falls on an evaluation boundary (``% eval_every_steps == 0`` or
+      ``== total_steps``) AND no record for ``restored_step`` exists in ``val_history``.
+    """
+    if has_explicit_marker:
+        return int(pending_eval_step) if pending_eval_step is not None else None
+    step_i = int(restored_step)
+    if step_i <= 0:
+        return None
+    is_eval_boundary = (eval_every_steps > 0 and step_i % int(eval_every_steps) == 0) or (
+        step_i == int(total_steps)
+    )
+    if not is_eval_boundary:
+        return None
+    for rec in val_history:
+        if isinstance(rec, Mapping) and rec.get("step") is not None:
+            try:
+                if int(rec["step"]) == step_i:
+                    return None
+            except (TypeError, ValueError):
+                continue
+    return step_i
+
+
+def read_val_trajectory_record(
+    val_path: Path,
+    *,
+    run_id: str,
+    step: int,
+) -> dict[str, Any] | None:
+    """Return an existing trajectory record for ``(run_id, step)`` if already persisted (#318)."""
+    if not val_path.is_file():
+        return None
+    match: dict[str, Any] | None = None
+    target_step = int(step)
+    for raw_ln in val_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        try:
+            rec = json.loads(ln)
+        except Exception:
+            continue
+        if not isinstance(rec, dict) or rec.get("step") is None:
+            continue
+        try:
+            rec_step = int(rec["step"])
+        except (TypeError, ValueError):
+            continue
+        rec_rid = rec.get("run_id")
+        if rec_step == target_step and (rec_rid is None or str(rec_rid) == str(run_id)):
+            match = rec
+    return match
+
+
+def upsert_val_history_record(
+    val_history: list[dict[str, Any]],
+    record: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Idempotently upsert ``record`` into ``val_history`` keyed by ``step`` (#318)."""
+    rec_d = dict(record)
+    target_step = int(rec_d["step"])
+    for idx, prev in enumerate(val_history):
+        if isinstance(prev, Mapping) and prev.get("step") is not None:
+            try:
+                if int(prev["step"]) == target_step:
+                    val_history[idx] = rec_d
+                    return val_history
+            except (TypeError, ValueError):
+                continue
+    val_history.append(rec_d)
+    return val_history
+
+
+def upsert_val_trajectory_record(
+    val_path: Path,
+    record: Mapping[str, Any],
+    *,
+    run_id: str,
+) -> None:
+    """Atomically upsert a ``val_trajectory.jsonl`` row keyed by ``(run_id, step)`` (#318)."""
+    rec_d = dict(record)
+    rec_d["run_id"] = str(run_id)
+    target_step = int(rec_d["step"])
+    records: list[dict[str, Any]] = []
+    if val_path.is_file():
+        for raw_ln in val_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            try:
+                obj = json.loads(ln)
+            except Exception:
+                continue
+            if isinstance(obj, dict):
+                records.append(obj)
+    replaced = False
+    for idx, prev in enumerate(records):
+        if prev.get("step") is None:
+            continue
+        try:
+            prev_step = int(prev["step"])
+        except (TypeError, ValueError):
+            continue
+        prev_rid = prev.get("run_id")
+        if prev_step == target_step and (prev_rid is None or str(prev_rid) == str(run_id)):
+            records[idx] = rec_d
+            replaced = True
+            break
+    if not replaced:
+        records.append(rec_d)
+    val_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = val_path.with_suffix(val_path.suffix + ".tmp")
+    tmp.write_text(
+        "".join(json.dumps(r) + "\n" for r in records),
+        encoding="utf-8",
+    )
+    tmp.replace(val_path)
+
+
+def run_durable_evaluation_step(
+    *,
+    step: int,
+    run_id: str,
+    val_history: list[dict[str, Any]],
+    val_path: Path,
+    save_checkpoint_fn: Callable[[int, int | None, bool], None],
+    evaluate_fn: Callable[[int], dict[str, Any]],
+    already_saved_pending: bool = False,
+    on_result_fn: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Run or recover one evaluation step durably without duplicate writes or stale finals (#318).
+
+    State transitions:
+      1. Persist checkpoint with ``pending_eval_step=step`` before evaluating (unless already
+         resuming from a pre-evaluation save).
+      2. Recover an already-written ``val_trajectory.jsonl`` record for ``(run_id, step)`` when
+         interrupted between JSONL write and the post-evaluation save; otherwise invoke
+         ``evaluate_fn(step)`` once.
+      3. Idempotently upsert into ``val_history`` and ``val_path``.
+      4. Persist checkpoint with ``pending_eval_step=None`` and ``include_val=True``.
+    """
+    step_i = int(step)
+    if not already_saved_pending:
+        save_checkpoint_fn(step_i, step_i, False)
+    existing = read_val_trajectory_record(val_path, run_id=run_id, step=step_i)
+    if existing is not None:
+        v_rec = dict(existing)
+    else:
+        v_rec = dict(evaluate_fn(step_i))
+    v_rec["step"] = step_i
+    v_rec["run_id"] = str(run_id)
+    upsert_val_history_record(val_history, v_rec)
+    if on_result_fn is not None:
+        on_result_fn(v_rec)
+    upsert_val_trajectory_record(val_path, v_rec, run_id=run_id)
+    save_checkpoint_fn(step_i, None, True)
+    return v_rec
 
 
 def resolve_auto_resume_checkpoint(
@@ -501,31 +779,58 @@ def resolve_auto_resume_checkpoint(
     fetch_fn: Any | None = None,
     resume_from: str = "",
     auto_resume: bool = False,
+    require_remote_backend: bool = False,
 ) -> tuple[str, Path | None, bool]:
-    """Resolve an idempotent Spot auto-resume checkpoint without discarding prior progress.
+    """Resolve an idempotent Spot auto-resume checkpoint without discarding prior progress (#317).
 
     Returns ``(effective_resume_from, local_ckpt_path, did_auto_resume)``:
       1. Explicit ``resume_from`` always takes precedence (``did_auto_resume=False``).
       2. If ``auto_resume`` is False, returns ``("", None, False)``.
-      3. Checks local ``out_dir / "last.pt"`` first (same-disk restart).
-      4. Otherwise attempts ``fetch_fn(f"{vol_out_prefix}/last.pt")`` (Modal Volume recovery
-         after Spot preemption onto a fresh VM); falls back cleanly to a fresh start if absent.
+      3. Checks local ``out_dir / "last.pt"`` first (same-disk restart); fails loudly if empty.
+      4. Otherwise queries ``fetch_fn(f"{vol_out_prefix}/last.pt")``:
+         - Confirmed absence (``FileNotFoundError`` / remote ``NotFoundError`` / ``None``)
+           returns ``("", None, False)`` for a clean fresh start.
+         - Operational read/backend failures (timeouts, auth/permission errors, runtime errors,
+           unavailable configured volume, or empty downloaded files) raise
+           ``CheckpointLookupError`` with the remote path and original cause instead of
+           silently restarting from step 0.
     """
     if resume_from:
         return resume_from, None, False
     if not auto_resume:
         return "", None, False
     local_last = out_dir / "last.pt"
-    if local_last.is_file() and local_last.stat().st_size > 0:
-        return str(local_last), local_last, True
-    if fetch_fn is not None and vol_out_prefix:
+    if local_last.exists():
+        if local_last.is_file() and local_last.stat().st_size > 0:
+            return str(local_last), local_last, True
+        raise CheckpointLookupError(
+            f"Local auto-resume checkpoint is empty or unreadable: {local_last}"
+        )
+    if vol_out_prefix:
         remote_rel = f"{vol_out_prefix}/last.pt"
+        if fetch_fn is None:
+            if require_remote_backend:
+                raise CheckpointLookupError(
+                    f"Auto-resume requested remote recovery for {remote_rel!r}, "
+                    "but the configured remote volume backend is unavailable."
+                )
+            return "", None, False
         try:
             pulled = fetch_fn(remote_rel)
-            if isinstance(pulled, Path) and pulled.is_file() and pulled.stat().st_size > 0:
-                return str(pulled), pulled, True
-        except Exception:
-            pass
+        except Exception as exc:
+            if _is_confirmed_remote_not_found(exc):
+                return "", None, False
+            raise CheckpointLookupError(
+                f"Auto-resume checkpoint lookup failed for {remote_rel!r}: {exc}"
+            ) from exc
+        if pulled is None:
+            return "", None, False
+        if isinstance(pulled, Path) and pulled.is_file() and pulled.stat().st_size > 0:
+            return str(pulled), pulled, True
+        raise CheckpointLookupError(
+            f"Auto-resume checkpoint lookup for {remote_rel!r} returned empty or missing file: "
+            f"{pulled!r}"
+        )
     return "", None, False
 
 

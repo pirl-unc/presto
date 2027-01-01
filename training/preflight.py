@@ -238,6 +238,7 @@ def preflight_hitlist_v2_run(
     Reports ALL missing dependencies together in a single error rather than failing piecemeal.
     Never touches canonical ``TEST`` (``test_accessed=False``).
     """
+    cfg.validate_for_launch()
     errors: list[str] = []
     eff_local = (
         local_root
