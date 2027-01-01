@@ -1,8 +1,8 @@
 # Experiment Workflow
 
-This document defines how Codex, Claude, or any future agent should use `experiments/`.
+This document defines how Codex, Claude, Neon, or any future agent should use `experiments/`.
 
-For Codex/Claude coordination details beyond the basic lifecycle, also read [AGENT_COORDINATION.md](./AGENT_COORDINATION.md).
+For Codex, Claude and Neon coordination details beyond the basic lifecycle, also read [AGENT_COORDINATION.md](./AGENT_COORDINATION.md).
 For the current stable baselines by dataset/metric, use [model_to_beat.md](./model_to_beat.md).
 
 Read this before starting or extending experimental work. It explains:
@@ -19,14 +19,23 @@ Read this before starting or extending experimental work. It explains:
 - make dataset/training contracts explicit
 - separate rough ideas from planned work from completed results
 
+## Read previous results before launching
+
+Start with [model_to_beat.md](model_to_beat.md) and search the [shared log](experiment_log.md)
+by dataset, metric and intervention. From the repository root, for instance, use
+`rg -in 'loader|throughput' experiments/experiment_log.md`. Open the linked READMEs
+for the best comparable baseline and the latest failed attempt. Check the split,
+units, budget and hardware in each manifest. Link both in the plan and say what
+has changed. If the contracts differ, rerun the control under matching conditions.
+
 ## Workflow
 
 1. Put rough ideas in `agents/<agent>/ideas.md`
 2. Promote promising items into `agents/<agent>/todo.md`
-3. For non-trivial experiments, create a detailed plan in `agents/<agent>/plans/`
+3. Before a sweep, paid run, new split or handoff, write a dated plan in `agents/<agent>/plans/`. Neon uses `agents/neon/plans/` even when running a Claude model.
 4. When launching/running an experiment family, create `experiments/YYYY-MM-DD_HHMM_agent_slug/`
 5. Put the local experiment README, reproducibility bundle, summary tables, plots, and artifact links there
-6. Add a final summary entry to `experiment_log.md`
+6. Prepend a summary to `experiment_log.md`, including failed and inconclusive runs
 7. Update `model_to_beat.md` only if the new result changes the practical baseline for a contract
 
 Every new experiment family must contain a reproducibility bundle under:
@@ -64,6 +73,32 @@ An experiment is only considered complete when:
 - `experiment_log.md` has been updated with a contextualized summary
 - validation/test prediction dumps and held-out metrics have been saved for eval experiments, or the absence of a test split has been explicitly justified
 
+## Run and interpret the comparison
+
+- Define the primary metric, minimum useful change, paired seeds, cost ceiling
+  and stop condition before launch. Smoke-test the exact launcher on a small
+  subset and verify the input counts, labels, output files and observed hardware.
+- Record a readable input table in the README linked to `manifest.json`. Include
+  source accession or URL, release, checksum, filters, split, row counts, units
+  and exclusions. Record commit, dependencies, seed, exact launch and analysis
+  commands, job IDs, actual duration, cost and durable artifact locations.
+- Run baseline and candidate with matched data, seeds, hardware and budget. Use
+  validation for model selection. Keep the test split sealed until the final
+  choice is frozen, then evaluate once. Mark deferred test results explicitly.
+- Compare paired differences, variability and failures. Explain limitations and
+  decide whether to adopt, repeat or stop. Link the log entry back to the run
+  directory and the previous comparison. Update the launching agent's queue
+  with the next decision and evidence that would reverse it.
+
+### Example of a log entry (illustrative numbers only)
+
+> **Loader timing · Neon · validation only**
+> Compare a new reader with the baseline on identical input and hardware.
+> The three paired throughput changes were +2%, −1% and +2%. The median gain
+> of 2% missed the planned 5% threshold. Retain the current reader. One run
+> used a cold cache. Repeat only if both readers can start with the same
+> cache state. Link the plan, baseline, run README, manifest and timing table.
+
 ## Parallel-Agent Rules
 
 - Each agent owns its own:
@@ -83,6 +118,7 @@ Experiment directory:
 Examples:
 - `2026-03-11_1300_codex_directness-round3`
 - `2026-03-11_1500_claude_assay-ablation`
+- `2026-03-11_1600_neon_loader-timing`
 - `2026-03-11_1700_codex_claude_joint-runtime-bakeoff`
 
 ## What To Record
@@ -118,7 +154,7 @@ For predictive evaluation experiments, do not stop at aggregate loss plus probe 
 
 The preferred implementation is:
 - save per-example validation predictions
-- save per-example test predictions
+- save per-example test predictions at final evaluation only
 - record the split policy and random seed
 
 If a test split is intentionally omitted, explain that decision explicitly in both the experiment README and the canonical log.
