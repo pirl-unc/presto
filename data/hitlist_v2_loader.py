@@ -470,6 +470,7 @@ class HitlistV2LoadPolicy:
     infer_panel_censoring: bool = True
     verify_integrity: bool = True
     verify_manifest_checksums: bool = True
+    exclude_modified_pmhc_assays: bool = False
 
 
 _SOURCE_TABLE_TO_OBS_PREFIX: dict[str, str] = {
@@ -1541,6 +1542,202 @@ def _filter_canonical_peptides_and_hygiene(
     return table.filter(pc.fill_null(keep, False)).combine_chunks(), stats
 
 
+def audit_modified_pmhc_observations(
+    pmhc: Any,
+    mhc_by_id: Mapping[int, Any] | None = None,
+    *,
+    discordant_log10_threshold: float = 0.5,
+) -> tuple[Any, dict[str, Any]]:
+    """Audit modified ``pmhc_assays`` rows before base-peptide collapse (#297).
+
+    Returns ``(table_with_has_ptm, audit_dict)`` without mutating biological sequence inputs.
+    Quantifies modified rows (``peptide_proforma != peptide``) by endpoint/split/class,
+    distinct ``(mhc_ids, base_peptide)`` keys carrying multiple distinct peptide forms, and
+    colliding keys with incompatible quantitative concentrations or binary/inequality outcomes.
+    """
+    import math
+
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.compute as _pc_mod
+
+    pc: Any = _pc_mod
+    n_total = int(pmhc.num_rows) if pmhc is not None else 0
+    empty_audit: dict[str, Any] = {
+        "total_rows": n_total,
+        "modified_rows": 0,
+        "excluded_modified_rows": 0,
+        "modified_by_endpoint": {},
+        "modified_by_split": {},
+        "modified_by_class": {},
+        "colliding_base_keys": 0,
+        "discordant_collision_keys": 0,
+        "sample_collisions": [],
+    }
+    if pmhc is None or n_total == 0:
+        return pmhc, empty_audit
+
+    names = set(pmhc.schema.names)
+    if "peptide" not in names or "peptide_proforma" not in names:
+        if "has_ptm" not in names:
+            pmhc = pmhc.append_column("has_ptm", pa.array([False] * n_total, type=pa.bool_()))
+        return pmhc, empty_audit
+
+    pep = pc.utf8_upper(
+        pc.utf8_trim_whitespace(pc.fill_null(pmhc["peptide"].cast(pa.string()), ""))
+    )
+    prof = pc.utf8_trim_whitespace(pc.fill_null(pmhc["peptide_proforma"].cast(pa.string()), ""))
+    prof_upper = pc.utf8_upper(prof)
+    is_mod = pc.and_(pc.greater(pc.utf8_length(prof), 0), pc.not_equal(prof_upper, pep))
+    is_mod = pc.fill_null(is_mod, False)
+    if "has_ptm" not in names:
+        pmhc = pmhc.append_column("has_ptm", is_mod)
+    else:
+        existing_ptm = pc.fill_null(pmhc["has_ptm"].cast(pa.bool_()), False)
+        merged_ptm = pc.or_(existing_ptm, is_mod)
+        pmhc = pmhc.set_column(pmhc.schema.get_field_index("has_ptm"), "has_ptm", merged_ptm)
+
+    n_mod = int(pc.sum(is_mod).as_py() or 0)
+    if n_mod == 0:
+        return pmhc, empty_audit
+
+    mod_sub = pmhc.filter(is_mod)
+    mod_eps: dict[str, int] = {}
+    if "endpoint" in names:
+        for e in mod_sub["endpoint"].to_pylist():
+            ek = str(e or "unknown").strip().lower() or "unknown"
+            mod_eps[ek] = mod_eps.get(ek, 0) + 1
+    mod_splits: dict[str, int] = {}
+    if "split" in names:
+        for s in mod_sub["split"].to_pylist():
+            sk = str(s or "unknown").strip().lower() or "unknown"
+            mod_splits[sk] = mod_splits.get(sk, 0) + 1
+    mod_classes: dict[str, int] = {}
+    if mhc_by_id is not None and "mhc_ids" in names:
+        has_m, is_c2 = _classify_mhc_class_array(mod_sub, mhc_by_id)
+        for hm, c2 in zip(has_m.tolist(), is_c2.tolist(), strict=True):
+            ck = ("II" if c2 else "I") if hm else "untyped"
+            mod_classes[ck] = mod_classes.get(ck, 0) + 1
+
+    # Focus collision check strictly on base peptides that appear in at least one modified row
+    mod_base_peps = pc.unique(
+        pc.utf8_upper(
+            pc.utf8_trim_whitespace(pc.fill_null(mod_sub["peptide"].cast(pa.string()), ""))
+        )
+    )
+    rel_mask = pc.fill_null(pc.is_in(pep, value_set=mod_base_peps), False)
+    rel = pmhc.filter(rel_mask)
+    rel_peps = [str(x or "").strip().upper() for x in rel["peptide"].to_pylist()]
+    rel_profs = [str(x or "").strip() for x in rel["peptide_proforma"].to_pylist()]
+    rel_mids = (
+        rel["mhc_ids"].to_pylist() if "mhc_ids" in names else [[] for _ in range(int(rel.num_rows))]
+    )
+    rel_eps = (
+        [str(x or "").strip().lower() for x in rel["endpoint"].to_pylist()]
+        if "endpoint" in names
+        else [""] * int(rel.num_rows)
+    )
+    rel_vals = rel["value"].to_pylist() if "value" in names else [None] * int(rel.num_rows)
+    rel_quals = (
+        [str(x or "=").strip() for x in rel["qualifier"].to_pylist()]
+        if "qualifier" in names
+        else ["="] * int(rel.num_rows)
+    )
+
+    by_key: dict[tuple[tuple[int, ...], str], dict[str, list[tuple[str, float | None, str]]]] = {}
+    for p_s, pf_s, mids, ep_s, val_v, q_s in zip(
+        rel_peps, rel_profs, rel_mids, rel_eps, rel_vals, rel_quals, strict=True
+    ):
+        mk = tuple(sorted(int(m) for m in (mids or []) if m is not None))
+        form_s = pf_s if pf_s else p_s
+        fv: float | None = None
+        if val_v is not None:
+            try:
+                cand_f = float(val_v)
+                if math.isfinite(cand_f):
+                    fv = cand_f
+            except (TypeError, ValueError):
+                fv = None
+        by_key.setdefault((mk, p_s), {}).setdefault(form_s, []).append((ep_s, fv, q_s))
+
+    colliding_n = 0
+    discordant_n = 0
+    disc_samples: list[dict[str, Any]] = []
+    conc_samples: list[dict[str, Any]] = []
+    for (mk, p_s), form_map in sorted(by_key.items()):
+        if len(form_map) < 2:
+            continue
+        colliding_n += 1
+        ep_to_form_vals: dict[str, dict[str, list[tuple[float | None, str]]]] = {}
+        for form_s, entries in form_map.items():
+            for ep_s, fv, q_s in entries:
+                ep_to_form_vals.setdefault(ep_s, {}).setdefault(form_s, []).append((fv, q_s))
+        is_disc = False
+        disc_detail: dict[str, Any] | None = None
+        for ep_s, fm in sorted(ep_to_form_vals.items()):
+            if len(fm) < 2:
+                continue
+            per_form_meds: list[float] = []
+            per_form_quals: set[str] = set()
+            is_binary_ep = ep_s in ("qualitative_binding", "tcell_response", "tcr_binding")
+            for _fs, pairs in fm.items():
+                pos_vs = [v for v, _ in pairs if v is not None]
+                for _, q_s in pairs:
+                    if q_s in ("<", "<=", ">", ">="):
+                        per_form_quals.add(q_s[0])
+                if is_binary_ep and pos_vs:
+                    per_form_meds.append(float(np.median(pos_vs)))
+                else:
+                    log_vs = [math.log10(v) for v in pos_vs if v > 0.0]
+                    if log_vs:
+                        per_form_meds.append(float(np.median(log_vs)))
+            if is_binary_ep and len(per_form_meds) >= 2:
+                if (max(per_form_meds) >= 0.5) != (min(per_form_meds) >= 0.5):
+                    is_disc = True
+                    disc_detail = {"endpoint": ep_s, "reason": "opposing_binary_calls"}
+                    break
+            elif len(per_form_meds) >= 2:
+                spread = max(per_form_meds) - min(per_form_meds)
+                if spread >= float(discordant_log10_threshold):
+                    is_disc = True
+                    disc_detail = {
+                        "endpoint": ep_s,
+                        "reason": "concentration_log10_spread",
+                        "log10_spread": round(spread, 4),
+                    }
+                    break
+                if "<" in per_form_quals and ">" in per_form_quals:
+                    is_disc = True
+                    disc_detail = {"endpoint": ep_s, "reason": "opposing_inequalities"}
+                    break
+        rec_s = {
+            "peptide": p_s,
+            "mhc_ids": list(mk),
+            "forms": sorted(form_map.keys()),
+            "discordant": is_disc,
+            **(disc_detail or {}),
+        }
+        if is_disc:
+            discordant_n += 1
+            if len(disc_samples) < 10:
+                disc_samples.append(rec_s)
+        elif len(conc_samples) < 10:
+            conc_samples.append(rec_s)
+    samples = (disc_samples + conc_samples)[:10]
+
+    return pmhc, {
+        "total_rows": n_total,
+        "modified_rows": n_mod,
+        "excluded_modified_rows": 0,
+        "modified_by_endpoint": dict(sorted(mod_eps.items())),
+        "modified_by_split": dict(sorted(mod_splits.items())),
+        "modified_by_class": dict(sorted(mod_classes.items())),
+        "colliding_base_keys": colliding_n,
+        "discordant_collision_keys": discordant_n,
+        "sample_collisions": samples,
+    }
+
+
 def _deduplicate_ms_presence_table(table: Any) -> tuple[Any, int]:
     """Deduplicate ``(study_id, mhc_ids, peptide_proforma)`` in C++/NumPy (#242 Rule 3)."""
     n = int(table.num_rows)
@@ -2577,6 +2774,18 @@ def load_hitlist_v2_release(
                         )
                         quarantine_counts["unsupported_qualifier"] += n_q_bad
                         pmhc = pmhc.filter(pc.fill_null(q_row_ok, False)).combine_chunks()
+
+            if int(pmhc.num_rows) > 0:
+                pmhc, mod_audit = audit_modified_pmhc_observations(pmhc, mhc_by_id=mhc_by_id)
+                if pol.exclude_modified_pmhc_assays and mod_audit["modified_rows"] > 0:
+                    unmod_mask = pc.invert(pc.fill_null(pmhc["has_ptm"].cast(pa.bool_()), False))
+                    n_mod_drop = int(pmhc.num_rows) - int(pc.sum(unmod_mask).as_py() or 0)
+                    quarantine_counts["modified_pmhc_excluded"] = (
+                        quarantine_counts.get("modified_pmhc_excluded", 0) + n_mod_drop
+                    )
+                    mod_audit["excluded_modified_rows"] = n_mod_drop
+                    pmhc = pmhc.filter(unmod_mask).combine_chunks()
+                receipt["modified_pmhc_audit"] = mod_audit
 
             if int(pmhc.num_rows) > 0 and pol.infer_panel_censoring and not is_val_req:
                 from .measurement_curation import screen_v2_pmhc_censoring
