@@ -4,19 +4,36 @@ One shared 6-stage causal observation model (`Presto` / `PrestoConfig`, `model_v
 class-I/class-II affinity, stability, processing, presentation, mass-spectrometry
 physics, and TCR/NK recognition, trained directly on a verified Hitlist v2 release.
 
-## Install and quickstart (Hitlist v20+, schema 12)
+## Installation
 
-Requires Python 3.11 or newer.
+Presto 0.1.26 requires Python 3.11 or newer. Use the wheel and its SHA-256
+checksum from [GitHub Releases](https://github.com/pirl-unc/presto/releases).
+The PyPI name `presto` belongs to a different project. The wheel includes the
+software and packaged resources. Training data and checkpoint weights are separate.
+For checkpoint reports, supply the pinned validation reference file with
+`--sota-json` to `scripts/eval_v16_disjoint_checkpoints.py`. Averages require
+all reference values for the corresponding panel set.
+
+For development with Hitlist v20+ (schema 12), install from this checkout.
+The requirements file pins the public Hitlist source revision while the required
+version is unavailable on PyPI.
 
 ```bash
-python -m pip install -e '.[hitlist,dev]'
+python -m pip install -r requirements-ci.txt -e '.[hitlist,dev]'
 presto --help
 presto train --help
 python -c 'import presto; print(presto.__file__, presto.__version__)'
 ```
 
-The PyPI name `presto` belongs to another project. Use this repository or its
-GitHub release wheels.
+### Publishing a release
+
+Bump `__version__` in `__init__.py` on the feature branch. Verify the version,
+lint, tests, and installed wheel. Wait for the pull request and feature push
+checks on the final head before merging. After a successful merged-main CI run,
+publish its exact wheel and source distribution to GitHub Releases. Include
+both SHA-256 checksums and the full merged commit ID in the release notes.
+
+## Quickstart
 
 Point Presto at a local Hitlist v20+ release directory (`manifest.json` + star-schema
 Parquet tables, keeping canonical `TEST` sealed), run local preflight verification
@@ -48,9 +65,10 @@ affinity/half-life/T-cell validation Parquets, cross-species panels) are separat
 from the standalone Hitlist v20 contract via `--comparison-panels {none,auto,historical}`
 (or a comma-separated subset). Checkpoints save the fully resolved `PrestoConfig`,
 `TrainConfig`, continuation fingerprint, optimizer/EMA/scaler state, and exact
-sampler cursors; resume with `--resume-from /path/to/last.pt` (verified continuation)
-or `--warm-start-from /path/to/last.pt` (explicit weights-only warm start with EMA
-reset).
+sampler state. Use `--resume-from /path/to/last.pt` to continue the same run
+with the original `--steps` budget. The budget determines the training schedule
+and run ID. To change it, use `--warm-start-from /path/to/last.pt` to start a
+new schedule with the saved weights and a fresh optimizer and EMA.
 
 ### Python API (training config & inference)
 

@@ -21,13 +21,13 @@ into one canonical, device-agnostic module:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 import os
 import types
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 import torch
 from torch import nn
@@ -38,6 +38,38 @@ AUX_SEQ_BUCKETS: tuple[int, ...] = (16, 32, 64, 96, 128, 256, 512)
 # PyTorch's CUTLASS grouped_mm kernel checks `num_groups < 1024` (strictly less than 1024,
 # so 1024 groups throws RuntimeError!). Cap at 512 and self-verify the boundary in our probe.
 CUDA_GROUPED_MM_MAX_GROUPS: int = 512
+
+
+_Chunk = TypeVar("_Chunk")
+
+
+def is_out_of_memory(exc: RuntimeError) -> bool:
+    """Backends may use either the PyTorch exception or a plain runtime error."""
+    return isinstance(exc, torch.OutOfMemoryError) or "out of memory" in str(exc).lower()
+
+
+def iter_inference_chunks(
+    total: int, limit: int, evaluate: Callable[[int, int], _Chunk]
+) -> Iterator[tuple[int, int, _Chunk]]:
+    """Yield successful slices in order. Retry only failed evaluations at a smaller width."""
+    start = 0
+    width = max(1, limit)
+    while start < total:
+        end = min(start + width, total)
+        try:
+            result = evaluate(start, end)
+        except RuntimeError as exc:
+            if end - start == 1 or not is_out_of_memory(exc):
+                raise
+            width = (end - start) // 2
+        else:
+            yield start, end, result
+            del result
+            start = end
+            continue
+        # Release the failed frame and its tensor references before recycling memory.
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 def _align_int(value: float, multiple: int, *, minimum: int, maximum: int) -> int:

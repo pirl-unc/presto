@@ -451,7 +451,6 @@ def test_tm_scalar_offset_prevents_td50_ranking_siphoning_and_preserves_offset()
     """Training on DSF Tm-only rows transfers peptide thermal ranking to SPA/untagged Td50."""
     from scipy.stats import spearmanr
 
-    from presto.data.batch_recipe import BatchRecipe
     from presto.data.modular import AssayMethod
 
     torch.manual_seed(73)
@@ -534,21 +533,3 @@ def test_tm_scalar_offset_prevents_td50_ranking_siphoning_and_preserves_offset()
     mixed_diffs = tm_m - td_m
     assert float(mixed_diffs.std().item()) < 1e-5
     assert float(mixed_diffs.mean().item()) > 0.5
-
-    # Full-epoch BatchRecipe caps stability & quantitative BA to <= 6.0 epochs
-    recipe = BatchRecipe.default_multipass_recipe()
-    proj = {
-        r["stream_name"]: r
-        for r in recipe.project_epoch_coverage(
-            {
-                "peptide_mhc_stability": 17_648,
-                "class1_quantitative_affinity": 219_581,
-                "class2_quantitative_affinity": 107_108,
-            },
-            batch_size=4096,
-            total_steps=2400,
-        )
-    }
-    assert proj["peptide_mhc_stability"]["projected_epochs"] <= 6.0
-    assert proj["class2_quantitative_affinity"]["projected_epochs"] <= 6.0
-    assert proj["class1_quantitative_affinity"]["projected_epochs"] <= 6.0

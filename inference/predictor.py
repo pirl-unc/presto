@@ -42,6 +42,7 @@ from ..data.modular import (
 )
 from ..data.tensor_batch import collate_observations_to_v8_batch
 from ..models.execution_policy import (
+    iter_inference_chunks,
     HardwareRuntimePlanner,
     InferenceExecutionPlan,
     V8CompileRegistry,
@@ -95,8 +96,6 @@ def resolve_v9_endpoint(endpoint: str) -> str:
     """Resolve plain-English V9 endpoint aliases to canonical catalog names."""
     return V9_ENDPOINT_ALIASES.get(str(endpoint), str(endpoint))
 
-
-_UNAVAILABLE_ENDPOINTS: dict[str, str] = {}
 
 _REQUIRES_MHC: frozenset[str] = frozenset(
     (
@@ -642,6 +641,32 @@ class PrestoPredictor:
         run_tag = str(meta.get("run_id") or p.stem)
         return cls(model, checkpoint_id=f"{run_tag}@{digest}")
 
+    def _fit_calibration(
+        self, run_id: str, pairs: Sequence[tuple[Sample, Question]], observed: Sequence[float]
+    ) -> tuple[float, float]:
+        """Validate every raw anchor before updating a run-specific calibration."""
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("Calibration requires a nonempty run_id")
+        if len(pairs) < 2 or len(pairs) != len(observed):
+            raise ValueError("Calibration requires at least two paired anchors")
+        y = np.asarray(observed, dtype=np.float64)
+        if y.shape != (len(pairs),) or not np.isfinite(y).all():
+            raise ValueError("Calibration requires finite observations")
+        answers = self.batch(pairs)
+        if len(answers) != len(pairs) or any(a.status != "ok" or a.value is None for a in answers):
+            raise ValueError("Calibration requires a valid raw prediction for every anchor")
+        x = np.asarray([a.value for a in answers], dtype=np.float64)
+        if not np.isfinite(x).all() or np.all(x == x[0]):
+            raise ValueError("Calibration requires distinct finite predictions")
+        try:
+            with np.errstate(over="raise", invalid="raise", divide="raise"):
+                coefficients, _, rank, _, _ = np.polyfit(x, y, 1, full=True)
+        except (np.linalg.LinAlgError, FloatingPointError) as exc:
+            raise ValueError("Calibration fit failed") from exc
+        if rank != 2 or not np.isfinite(coefficients).all():
+            raise ValueError("Calibration fit is degenerate or nonfinite")
+        return float(coefficients[0]), float(coefficients[1])
+
     def calibrate_run_rt(
         self,
         run_id: str,
@@ -651,16 +676,11 @@ class PrestoPredictor:
         unit: str = "min",
     ) -> tuple[float, float]:
         """Optional few-shot affine calibration mapping standardized iRT -> run-specific RT."""
-        if len(peptides) < 2 or len(peptides) != len(observed_rt):
-            raise ValueError("Need >= 2 paired (peptide, observed_rt) anchors for RT calibration")
-        samples = [Sample(f"cal_{i}", peptide=p) for i, p in enumerate(peptides)]
-        qs = [Question("retention_time")] * len(samples)
-        ans = self.batch(list(zip(samples, qs, strict=True)))
-        x = np.asarray([float(a.value or 0.0) for a in ans], dtype=np.float64)
-        y = np.asarray([float(v) for v in observed_rt], dtype=np.float64)
-        slope, intercept = np.polyfit(x, y, 1)
-        self._rt_calibrations[str(run_id)] = (float(slope), float(intercept), str(unit))
-        return float(slope), float(intercept)
+        question = Question("retention_time")
+        pairs = [(Sample(f"cal_{i}", peptide=p), question) for i, p in enumerate(peptides)]
+        fit = self._fit_calibration(run_id, pairs, observed_rt)
+        self._rt_calibrations[run_id] = (*fit, str(unit))
+        return fit
 
     def calibrate_run_im(
         self,
@@ -671,8 +691,6 @@ class PrestoPredictor:
         charges: Sequence[int | None] | None = None,
     ) -> tuple[float, float]:
         """Optional few-shot affine calibration refining physical ``1/K0`` on a target run."""
-        if len(peptides) < 2 or len(peptides) != len(observed_inv_k0):
-            raise ValueError("Need >= 2 paired (peptide, observed_inv_k0) anchors")
         chgs = list(charges) if charges is not None else [None] * len(peptides)
         pairs = [
             (
@@ -681,12 +699,9 @@ class PrestoPredictor:
             )
             for i, (p, z) in enumerate(zip(peptides, chgs, strict=True))
         ]
-        ans = self.batch(pairs)
-        x = np.asarray([float(a.value or 0.0) for a in ans], dtype=np.float64)
-        y = np.asarray([float(v) for v in observed_inv_k0], dtype=np.float64)
-        slope, intercept = np.polyfit(x, y, 1)
-        self._im_calibrations[str(run_id)] = (float(slope), float(intercept))
-        return float(slope), float(intercept)
+        fit = self._fit_calibration(run_id, pairs, observed_inv_k0)
+        self._im_calibrations[run_id] = fit
+        return fit
 
     @torch.inference_mode()
     def batch(
@@ -716,17 +731,6 @@ class PrestoPredictor:
             if ep not in V9_OUTPUT_UNITS:
                 raise ValueError(f"Unknown V9 endpoint: {req_ep!r}")
             unit = V9_OUTPUT_UNITS[ep]
-            if ep in _UNAVAILABLE_ENDPOINTS:
-                out[idx] = Answer(
-                    observation_id=sample.observation_id,
-                    endpoint=req_ep,
-                    value=None,
-                    unit=unit,
-                    status="unavailable",
-                    issues=(_UNAVAILABLE_ENDPOINTS[ep],),
-                    checkpoint=self.checkpoint_id,
-                )
-                continue
             missing: list[str] = []
             if not sample.peptide:
                 missing.append("peptide")
@@ -759,45 +763,32 @@ class PrestoPredictor:
                 else max(1, int(plan.row_batch_size))
             )
             eff_collated = plan.use_collated if use_collated is None else bool(use_collated)
-            n_active = len(active_obs)
-            start = 0
-            while start < n_active:
-                end = min(n_active, start + cur_bs)
+
+            def evaluate(start: int, end: int) -> dict[str, Any]:
                 chunk_obs = active_obs[start:end]
+                need_receptors = any(ep in _REQUIRES_RECEPTORS for ep in active_ep[start:end])
+                with plan.autocast_context(use_autocast):
+                    if eff_collated:
+                        coll = collate_observations_to_v8_batch(
+                            chunk_obs,
+                            self.model,
+                            compute_receptors=need_receptors,
+                            training=False,
+                            pin_memory=plan.pin_memory,
+                        )
+                        return self.model.forward_collated(
+                            coll, compute_tcell_candidates=need_receptors
+                        )
+                    return self.model.forward_batch(
+                        chunk_obs,
+                        compute_receptors=need_receptors,
+                        compute_tcell_candidates=need_receptors,
+                    )
+
+            for start, end, fb in iter_inference_chunks(len(active_obs), cur_bs, evaluate):
                 chunk_pos = active_pos[start:end]
                 chunk_key = active_key[start:end]
                 chunk_ep = active_ep[start:end]
-                need_receptors = any(ep in _REQUIRES_RECEPTORS for ep in chunk_ep)
-                try:
-                    with plan.autocast_context(use_autocast):
-                        if eff_collated:
-                            coll = collate_observations_to_v8_batch(
-                                chunk_obs,
-                                self.model,
-                                compute_receptors=need_receptors,
-                                training=False,
-                                pin_memory=plan.pin_memory,
-                            )
-                            fb = self.model.forward_collated(
-                                coll, compute_tcell_candidates=need_receptors
-                            )
-                        else:
-                            fb = self.model.forward_batch(
-                                chunk_obs,
-                                compute_receptors=need_receptors,
-                                compute_tcell_candidates=need_receptors,
-                            )
-                except (torch.OutOfMemoryError, RuntimeError) as exc:
-                    if (
-                        not isinstance(exc, torch.OutOfMemoryError)
-                        and "out of memory" not in str(exc).lower()
-                    ) or cur_bs <= 1:
-                        raise
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                    cur_bs = max(1, cur_bs // 2)
-                    continue
-
                 vals_by_key = {
                     k: fb[k].detach().float().cpu().tolist()
                     for k in (
@@ -946,7 +937,7 @@ class PrestoPredictor:
                         used=tuple(used),
                         checkpoint=self.checkpoint_id,
                     )
-                start = end
+                del fb
 
         return [a for a in out if a is not None]
 
@@ -979,6 +970,9 @@ class PrestoPredictor:
         }
 
     def panel(self, sample: Sample, questions: Sequence[Question]) -> dict[str, Answer]:
+        """Key answers by requested spelling, including aliases. Use batch for repeats."""
+        if len({q.endpoint for q in questions}) != len(questions):
+            raise ValueError("Duplicate endpoint in panel. Use batch for repeated measurements.")
         ans = self.batch([(sample, q) for q in questions])
         return {q.endpoint: a for q, a in zip(questions, ans, strict=True)}
 

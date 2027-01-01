@@ -332,6 +332,11 @@ class CollatedV8Batch:
     groups: CollatedEndpointGroups | None
     erap_arrays: dict[str, torch.Tensor] | None = None
 
+    def require_rows(self, rows: Sequence[Observation]) -> None:
+        """Prevent applying packed predictions to labels from another batch or permutation."""
+        if self.n != len(rows) or self.rows != tuple(rows):
+            raise ValueError("Collated batch does not match input rows in order")
+
     def to(self, device: torch.device | str, *, non_blocking: bool = False) -> CollatedV8Batch:
         return CollatedV8Batch(
             n=self.n,

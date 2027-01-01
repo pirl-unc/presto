@@ -10,6 +10,9 @@ from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
+from .metrics import safe_spearman
+from .validation import evaluation_mode
+
 if TYPE_CHECKING:
     from presto.data.modular import MHCInput
 
@@ -154,9 +157,7 @@ def evaluate_suites(
     use_bf16: bool = False,
 ) -> dict[str, Any]:
     """Run held-out validation with canonical targets, method tracks, Part B & 4 Release Gates."""
-    import torch
-
-    with torch.no_grad():
+    with evaluation_mode(model):
         return _evaluate_suites_impl(
             model,
             aff_val=aff_val,
@@ -198,7 +199,6 @@ def _evaluate_suites_impl(
     from contextlib import nullcontext
 
     import numpy as np
-    from scipy.stats import spearmanr
     from sklearn.metrics import roc_auc_score
     import torch
 
@@ -228,7 +228,6 @@ def _evaluate_suites_impl(
             prev_dig = previous.get("ppv_mhc_sha256")
             if prev_dig is not None and prev_dig != digest:
                 raise ValueError("Part B resolved MHC inputs changed within this run")
-    model.eval()
     t_ev = time.monotonic()
     _first_p = next(model.parameters(), None)
     _eval_on_cuda = bool(_first_p is not None and _first_p.device.type == "cuda")
@@ -287,42 +286,19 @@ def _evaluate_suites_impl(
     aff_valid = [r for r in aff_val if r.mhc and len(r.peptide) >= 5]
     s_aff_all = _score_batches(aff_valid)["prim"] if aff_valid else np.array([], dtype=np.float64)
     iso_bind = compute_isolated_affinity_metrics(aff_valid, s_aff_all) if aff_valid else {}
-    ic_i_idx = [
-        i
-        for i, r in enumerate(aff_valid)
-        if r.endpoint == "ic50"
-        and r.qualifier == "="
-        and r.value is not None
-        and r.mhc[0].mhc_class == "I"
-    ]
-    ic_ii_idx = [
-        i
-        for i, r in enumerate(aff_valid)
-        if r.endpoint == "ic50"
-        and r.qualifier == "="
-        and r.value is not None
-        and r.mhc[0].mhc_class == "II"
-    ]
-    ic50_i_sp = (
-        float(
-            spearmanr(
-                [observation_target(aff_valid[i]) for i in ic_i_idx],
-                s_aff_all[ic_i_idx],
-            ).statistic
+
+    def _ic50_spearman(cls: str) -> float | None:
+        idx = [
+            i
+            for i, r in enumerate(aff_valid)
+            if r.endpoint == "ic50"
+            and r.qualifier == "="
+            and r.value is not None
+            and (r.mhc[0].class_override or r.mhc[0].mhc_class) == cls
+        ]
+        return safe_spearman(
+            [observation_target(aff_valid[i]) for i in idx], s_aff_all[idx], min_n=2, decimals=4
         )
-        if len(ic_i_idx) >= 2
-        else 0.0
-    )
-    ic50_ii_sp = (
-        float(
-            spearmanr(
-                [observation_target(aff_valid[i]) for i in ic_ii_idx],
-                s_aff_all[ic_ii_idx],
-            ).statistic
-        )
-        if len(ic_ii_idx) >= 2
-        else 0.0
-    )
 
     def _iso_sp(prefix: str) -> float | None:
         vals = [
@@ -350,11 +326,7 @@ def _evaluate_suites_impl(
     ]
     s_hl = _score_batches(hl_ex)["prim"] if hl_ex else np.array([], dtype=np.float64)
     iso_hl = compute_isolated_half_life_metrics(hl_ex, s_hl) if hl_ex else {}
-    hl_sp = (
-        float(spearmanr([observation_target(r) for r in hl_ex], s_hl).statistic)
-        if len(hl_ex) >= 2
-        else 0.0
-    )
+    hl_sp = safe_spearman([observation_target(r) for r in hl_ex], s_hl, min_n=2, decimals=4)
     hl_clean_rho = clean_hl74_correlation(iso_hl, "spearman")
     hl_clean_pr = clean_hl74_correlation(iso_hl, "pearson")
     # Clean Class II dissociation half-life (excludes PMID 22394599 ProImmune REVEAL t1/2_on #1718)
@@ -365,18 +337,8 @@ def _evaluate_suites_impl(
         and str((r.provenance or {}).get("study_id") or "") != "22394599"
         and str((r.provenance or {}).get("pmid") or "") != "22394599"
     ]
-    hl_c2_clean17_rho = (
-        round(
-            float(
-                spearmanr(
-                    [observation_target(hl_ex[i]) for i in _hl_c2_clean_idx],
-                    [float(s_hl[i]) for i in _hl_c2_clean_idx],
-                ).statistic
-            ),
-            4,
-        )
-        if len(_hl_c2_clean_idx) >= 3
-        else None
+    hl_c2_clean17_rho = safe_spearman(
+        [observation_target(hl_ex[i]) for i in _hl_c2_clean_idx], s_hl[_hl_c2_clean_idx], decimals=4
     )
 
     # Optional expanded peptide-disjoint stability validation panel (v14+: Class I t1/2 & Jappe Tm)
@@ -398,17 +360,17 @@ def _evaluate_suites_impl(
                 if r.endpoint == "td50":
                     al_e = str((r.mhc[0].provenance or {}).get("reported_restriction") or "unknown")
                     by_tm_al.setdefault(al_e, []).append(i)
-            for k_ep, idxs in sorted(by_ep.items()):
-                if len(idxs) >= 5:
-                    rho_e = float(spearmanr(y_exp[idxs], s_exp[idxs]).statistic)
-                    if math.isfinite(rho_e):
-                        exp_stab_summary[k_ep] = {"n": len(idxs), "spearman": round(rho_e, 4)}
-            tm_per_al: dict[str, dict[str, Any]] = {}
-            for al_e, idxs in sorted(by_tm_al.items()):
-                if len(idxs) >= 5:
-                    rho_a = float(spearmanr(y_exp[idxs], s_exp[idxs]).statistic)
-                    if math.isfinite(rho_a):
-                        tm_per_al[al_e] = {"n": len(idxs), "spearman": round(rho_a, 4)}
+
+            def _summaries(groups: dict[str, list[int]]) -> dict[str, dict[str, Any]]:
+                result = {}
+                for key, idxs in sorted(groups.items()):
+                    rho = safe_spearman(y_exp[idxs], s_exp[idxs], min_n=5, decimals=4)
+                    if rho is not None:
+                        result[key] = {"n": len(idxs), "spearman": rho}
+                return result
+
+            exp_stab_summary.update(_summaries(by_ep))
+            tm_per_al = _summaries(by_tm_al)
             if tm_per_al:
                 exp_stab_summary["td50_by_allele"] = tm_per_al
 
@@ -929,13 +891,13 @@ def _evaluate_suites_impl(
     rec = {
         "step": step_num,
         "eval_sec": round(time.monotonic() - t_ev, 1),
-        "ic50_i": round(ic50_i_sp, 4),
+        "ic50_i": _ic50_spearman("I"),
         "ic50_i_radio": ic50_i_radio,
         "ic50_i_fluor": ic50_i_fluor,
-        "ic50_ii": round(ic50_ii_sp, 4),
+        "ic50_ii": _ic50_spearman("II"),
         "ic50_ii_radio": ic50_ii_radio,
         "ic50_ii_fluor": ic50_ii_fluor,
-        "hl_rho": round(hl_sp, 4),
+        "hl_rho": hl_sp,
         "hl_clean74_rho": hl_clean_rho,
         "half_life_class_i": hl_clean_rho,
         "half_life_class_ii": _hl_ii_rho,
@@ -985,7 +947,7 @@ def _evaluate_suites_impl(
         f"II={_fmt_f(rec.get('ppv_1to99_II_pres'))} "
         f"(zf={rec.get('ppv_1to99_II_pres_zero_flank')} "
         f"Phys={_fmt_f(rec.get('ppv_1to99_II_physics'))}) | "
-        f"IC50 I={rec['ic50_i']:.4f} II={rec['ic50_ii']:.4f} | "
+        f"IC50 I={_fmt_f(rec['ic50_i'])} II={_fmt_f(rec['ic50_ii'])} | "
         f"HalfLife I={rec['half_life_class_i']} II={rec['half_life_class_ii']} "
         f"(c17={rec.get('half_life_class_ii_clean17')}) | "
         f"CD8={rec['cd8_macro_auc']} (MM={rec['cd8_multimer_auc']}) "

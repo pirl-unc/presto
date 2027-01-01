@@ -26,6 +26,7 @@ from torch import nn
 
 from ..data.ectodomain import STANDARD_RECEPTOR_BUNDLE, ReceptorInput
 from ..data.modular import Observation
+from .batch_outputs import primary_fields
 from .presto import (
     Presto,
     PrestoConfig,
@@ -460,10 +461,7 @@ class PrestoEnsemble(nn.Module):
         n = int(b0.get("n", 0))
         if n == 0:
             return {
-                "n": 0,
-                "primary_mu": b0["primary_mu"],
-                "primary_values": b0["primary_mu"],
-                "primary_log_var": b0["primary_log_var"],
+                **primary_fields(0, b0["primary_mu"], b0["primary_log_var"]),
                 "n_ensemble_members": len(outs),
             }
 
@@ -545,10 +543,7 @@ class PrestoEnsemble(nn.Module):
 
         # Explicitly construct the ensemble contract (never copying member-0 private latents)
         return {
-            "n": n,
-            "primary_mu": prim_mu,
-            "primary_values": prim_mu,
-            "primary_log_var": prim_lv,
+            **primary_fields(n, prim_mu, prim_lv),
             "q0": q0_ens,
             "q0_pairs": q0_ens,
             "binding": q0_ens,

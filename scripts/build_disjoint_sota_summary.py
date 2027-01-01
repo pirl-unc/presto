@@ -21,12 +21,19 @@ Scientific hygiene:
 from __future__ import annotations
 
 import argparse
+import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import statistics
-from typing import Any
+from typing import TYPE_CHECKING, Any
+import warnings
+
+if TYPE_CHECKING or __package__:
+    from .disjoint_panels import CORE, historical_scores
+else:
+    from disjoint_panels import CORE, historical_scores
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXPERIMENTS_DIR = REPO_ROOT / "experiments"
@@ -35,53 +42,15 @@ DEFAULT_JSON_OUT = EXPERIMENTS_DIR / "reports" / "disjoint_sota_summary.json"
 
 # Strictly 0%-overlap External SoTA denominators (2026-12-29 verified disjoint benchmark)
 DISJOINT_SOTA: dict[str, float] = {
-    "i_sa": 0.3818,  # Class I Single-Allele Elution 1:99 PPV (BigMHC_EL)
-    "i_ma": 0.2458,  # Class I Multi-Allele Diploid Elution 1:99 PPV (BigMHC_EL)
-    "ii_sa": 0.1500,  # Class II Single-Allele Elution 1:99 PPV (NetMHCIIpan 4.3 EL)
-    "ii_ma": 0.1200,  # Class II Multi-Allele Diploid Elution 1:99 PPV (NetMHCIIpan 4.3 EL)
-    "ii_rad": 0.6936,  # Class II Competitive Radiometric IC50 Spearman (NetMHCIIpan 4.3 BA)
-    "ii_flu": 0.2677,  # Class II Competitive Fluorescence IC50 Spearman (NetMHCIIpan 4.3 BA)
-    "i_td50": 0.3519,  # Class I Post-2016 Thermal Stability Td50 Spearman (NetMHCstabpan 1.0)
-    "cd8_cyt": 0.6324,  # CD8+ Cytokine / Soluble Factor AUROC (NetMHCpan 4.2 EL)
-    "cd8_hum": 0.6542,  # CD8+ Human 8-15mer Macro AUROC (NetMHCpan 4.2 EL proxy)
-    "cd4_cyt": 0.6945,  # CD4+ Cytokine / Soluble Factor AUROC (NetMHCIIpan 4.3 BA)
-    "cd4_act": 0.6263,  # CD4+ Activation / Proliferation AUROC (NetMHCIIpan 4.3 EL)
-    "cd4_mul": 0.7691,  # CD4+ pMHC Multimer AUROC (NetMHCIIpan 4.3 EL)
+    **{panel.key: panel.baseline for panel in CORE},
     # Supplemental 0%-overlap diagnostics (excluded from Mean-12 to avoid double-counting)
     "ii_fam": 0.2743,  # Class II Peptide-Family-Balanced BA (#289) Spearman (NetMHCIIpan 4.3 BA)
     "ii_wa": 0.3817,  # Class II Codex-676 Within-Allele BA Spearman (NetMHCIIpan 4.3e BA)
     "ii_chk": 0.6029,  # Zero-Shot Chicken MHC-II BLB*02:01 Zero-Flank AUROC (NetMHCIIpan 4.3 BA)
 }
 
-CORE12_KEYS: tuple[str, ...] = (
-    "i_sa",
-    "i_ma",
-    "ii_sa",
-    "ii_ma",
-    "ii_rad",
-    "ii_flu",
-    "i_td50",
-    "cd8_cyt",
-    "cd8_hum",
-    "cd4_cyt",
-    "cd4_act",
-    "cd4_mul",
-)
-
-LEGACY_S14_MAP: dict[str, str] = {
-    "i_sa": "sa_i",
-    "i_ma": "ma_i",
-    "ii_sa": "sa_ii",
-    "ii_ma": "ma_ii",
-    "ii_rad": "ba2_radio",
-    "ii_flu": "ba2_fluor",
-    "i_td50": "td50",
-    "cd8_cyt": "tc1_sf",
-    "cd8_hum": "tc1_human",
-    "cd4_cyt": "tc2_sf",
-    "cd4_act": "tc2_act",
-    "cd4_mul": "tc2_mult",
-}
+CORE12_KEYS = tuple(panel.key for panel in CORE)
+LEGACY_S14_MAP = {panel.key: panel.code for panel in CORE}
 
 # Legacy in-loop denominators (used ONLY in Section 2 historical Step-1500 bridge table)
 INLOOP_SOTA: dict[str, float] = {
@@ -257,66 +226,15 @@ def _fmt(val: float | None, bold: bool = False) -> str:
 
 def extract_disjoint_metrics(ck: dict[str, Any]) -> dict[str, float | None]:
     """Extract all 12 core + 2 BA supplemental strictly-disjoint % SoTA metrics."""
-    out: dict[str, float | None] = {}
-    s14 = (ck.get("sota_14panel_summary") or {}).get("panels") or {}
-    if isinstance(s14, dict):
-        for new_k, old_k in LEGACY_S14_MAP.items():
-            panel = s14.get(old_k)
-            if isinstance(panel, dict):
-                if panel.get("pct_sota") is not None:
-                    out[new_k] = float(panel["pct_sota"])
-                elif panel.get("raw") is not None:
-                    out[new_k] = _pct(panel["raw"], DISJOINT_SOTA[new_k])
-
-    el1 = ck.get("v16_disjoint_elution_i_val") or {}
-    ma1 = ck.get("v16_disjoint_multiallele_elution_i_val") or {}
-    el2 = ck.get("v16_disjoint_elution_ii_val") or {}
-    ma2 = ck.get("v16_disjoint_multiallele_elution_ii_val") or {}
-    ba2 = ck.get("v16_nonoverlap_cls2_ba_val") or {}
-    ba2_by = ba2.get("by_assay") or {}
+    out = historical_scores(ck)
     pf = ck.get("v16_peptide_family_289_disjoint_cls2") or {}
     c6 = ck.get("codex_676_cls2") or {}
-    st = ck.get("oos_stability") or {}
-    tc1 = ck.get("v16_disjoint_tcell_i_val") or {}
-    tc1_by = tc1.get("by_family") or {}
-    tc1h = ck.get("v16_disjoint_tcell_i_human_8_15_val") or {}
-    tc2 = ck.get("v16_disjoint_tcell_ii_val") or {}
-    tc2_by = tc2.get("by_family") or {}
-
-    def _fill(key: str, raw: Any) -> None:
-        if out.get(key) is None and raw is not None:
-            out[key] = _pct(raw, DISJOINT_SOTA[key])
-
-    _fill("i_sa", el1.get("ppv_1to99_pres"))
-    _fill("i_ma", ma1.get("ppv_1to99_pres"))
-    _fill("ii_sa", el2.get("ppv_1to99_pres"))
-    _fill("ii_ma", ma2.get("ppv_1to99_pres"))
-    _fill("ii_rad", (ba2_by.get("ic50__competitive__radioactivity") or {}).get("spearman"))
-    _fill(
-        "ii_flu",
-        (ba2_by.get("ic50__competitive__fluorescence_or_luminescence") or {}).get("spearman"),
-    )
-    _fill("i_td50", (st.get("jappe_td50_disjoint") or {}).get("spearman"))
-    _fill(
-        "cd8_cyt",
-        (tc1_by.get("soluble_factor_release") or tc1_by.get("soluble_factor") or {}).get("auroc"),
-    )
-    _fill("cd8_hum", tc1h.get("macro_auroc"))
-    _fill(
-        "cd4_cyt",
-        (tc2_by.get("soluble_factor_release") or tc2_by.get("soluble_factor") or {}).get("auroc"),
-    )
-    _fill(
-        "cd4_act",
-        (tc2_by.get("activation_or_proliferation") or tc2_by.get("activation") or {}).get("auroc"),
-    )
-    _fill("cd4_mul", (tc2_by.get("pmhc_multimer") or tc2_by.get("multimer") or {}).get("auroc"))
-
-    _fill("ii_fam", pf.get("fam_balanced_spearman"))
+    if pf.get("fam_balanced_spearman") is not None:
+        out["ii_fam"] = _pct(pf["fam_balanced_spearman"], DISJOINT_SOTA["ii_fam"])
     if c6.get("pct_sota_within_allele") is not None:
         out["ii_wa"] = float(c6["pct_sota_within_allele"])
-    else:
-        _fill("ii_wa", c6.get("within_allele_spearman"))
+    elif c6.get("within_allele_spearman") is not None:
+        out["ii_wa"] = _pct(c6["within_allele_spearman"], DISJOINT_SOTA["ii_wa"])
 
     vals12: list[float] = [v for k in CORE12_KEYS if (v := out.get(k)) is not None]
     out["mean12"] = sum(vals12) / len(vals12) if len(vals12) == len(CORE12_KEYS) else None
@@ -407,6 +325,36 @@ def _summarize_provenance(provenance: dict[str, list[str]]) -> dict[str, Any]:
     }
 
 
+G2_LABELS = {
+    "G0": "G0 (M F3)",
+    "G1": "G1 (M+B3+C2b)",
+    "G2": "G2 (L F6)",
+    "G3": "G3 (L synth)",
+}
+
+
+def _campaign_arms(exp_root: Path) -> dict[Path, dict[str, str]]:
+    """Read identity only. Scores always come from the original evaluation envelopes."""
+    by_folder = {}
+    fields = {"arm", "release", "wave", "model", "schedule_note", "run_id", "step"}
+    for path in sorted(exp_root.glob("*/results/final.csv")):
+        with path.open(encoding="utf-8", newline="") as src:
+            reader = csv.DictReader(src)
+            if not fields.issubset(reader.fieldnames or []):
+                continue
+            seen = set()
+            for row in reader:
+                arm = row["arm"]
+                if not all(row[k] for k in fields) or arm in (".", "..") or Path(arm).name != arm:
+                    raise ValueError(f"Invalid campaign identity in {path}")
+                folder = path.parent / "arms" / arm
+                if folder in by_folder or row["run_id"] in seen:
+                    raise ValueError(f"Duplicate campaign identity in {path}")
+                seen.add(row["run_id"])
+                by_folder[folder] = row
+    return by_folder
+
+
 def collect_disjoint_rows(
     exp_root: Path,
     *,
@@ -414,6 +362,51 @@ def collect_disjoint_rows(
 ) -> list[DisjointRow]:
     """Collect all strictly 0%-overlap evaluated checkpoints across v16/v17/v19/v20+."""
     rows: list[DisjointRow] = []
+
+    def add_final(
+        folder: Path,
+        arm: str,
+        data: str,
+        wave: str,
+        label: str,
+        step: int,
+        *,
+        run_id: str | None = None,
+        note: str = "post-decay",
+    ) -> None:
+        path = folder / "disjoint_14panel_eval.json"
+        if not path.exists() and run_id is None:
+            return
+        env = _load_disjoint_envelope(path, exp_root=exp_root, provenance=provenance)
+        if env is None:
+            return
+        ck = _as_dict(env.get("checkpoints")).get(arm)
+        meta = _as_dict(_as_dict(ck).get("meta"))
+        if run_id is not None:
+            summary = _load_json(folder / "summary.json")
+            # The original v16 evaluator recorded step and key counts only.
+            legacy = (
+                data == "v16"
+                and "run_id" not in meta
+                and meta.get("missing") == meta.get("unexpected") == 0
+            )
+            if (
+                summary.get("run_id") != run_id
+                or summary.get("steps") != step
+                or summary.get("test_accessed") is True
+                or (not legacy and meta.get("run_id") != run_id)
+                or meta.get("step") != step
+            ):
+                raise ValueError(f"Checkpoint identity mismatch at {path}")
+        elif wave == "G2":
+            step = int(meta.get("step") or step)
+            label = f"{label}@{step}"
+        if isinstance(ck, dict):
+            metrics = extract_disjoint_metrics(ck)
+            metrics["ii_chk"] = _extract_chicken_from_summary(folder / "summary.json")
+            rows.append(
+                DisjointRow(data, wave, label, step, note, metrics, str(path.relative_to(exp_root)))
+            )
 
     # 1. Hitlist v16 historical references (G1@1000, G1@2972, L0@1000)
     v16_dir = exp_root / "2026-12-29_1745_antigravity_pos-enc-core-rel-250step"
@@ -486,15 +479,7 @@ def collect_disjoint_rows(
         "M4b": "M4b (eq ±.5)",
     }
     for arm, lbl in m2_labels.items():
-        df = m2_dir / "results" / "arms" / arm / "result" / "disjoint_14panel_eval.json"
-        if df.exists():
-            env = _load_disjoint_envelope(df, exp_root=exp_root, provenance=provenance)
-            ck = ((env.get("checkpoints") or {}) if env is not None else {}).get(arm)
-            if isinstance(ck, dict):
-                m = extract_disjoint_metrics(ck)
-                m["ii_chk"] = _extract_chicken_from_summary(df.parent / "summary.json")
-                rel_src = str(df.relative_to(exp_root))
-                rows.append(DisjointRow("v17", "M2", lbl, 1000, "post-decay", m, rel_src))
+        add_final(m2_dir / "results" / "arms" / arm / "result", arm, "v17", "M2", lbl, 1000)
 
     # 4. Wave D (Hitlist v17, 12 arms @ 1000)
     d_dir = exp_root / "2026-12-30_1400_antigravity_v9-wave-d-m1a-directions-abcd-gcp"
@@ -513,15 +498,7 @@ def collect_disjoint_rows(
         "D_D2": "D_D2 (+physSf)",
     }
     for arm, lbl in d_labels.items():
-        df = d_dir / "results" / arm / "disjoint_14panel_eval.json"
-        if df.exists():
-            env = _load_disjoint_envelope(df, exp_root=exp_root, provenance=provenance)
-            ck = ((env.get("checkpoints") or {}) if env is not None else {}).get(arm)
-            if isinstance(ck, dict):
-                m = extract_disjoint_metrics(ck)
-                m["ii_chk"] = _extract_chicken_from_summary(df.parent / "summary.json")
-                rel_src = str(df.relative_to(exp_root))
-                rows.append(DisjointRow("v17", "D", lbl, 1000, "post-decay", m, rel_src))
+        add_final(d_dir / "results" / arm, arm, "v17", "D", lbl, 1000)
 
     # 5. Wave F (Hitlist v19, 8 arms @ 1000)
     f_dir = exp_root / "2026-12-30_1800_antigravity_v9-wave-f-v19-frontrunners-gcp"
@@ -536,24 +513,10 @@ def collect_disjoint_rows(
         "F7": "F7 (F6+all+T)",
     }
     for arm, lbl in f_labels.items():
-        df = f_dir / "results" / "arms" / arm / "result" / "disjoint_14panel_eval.json"
-        if df.exists():
-            env = _load_disjoint_envelope(df, exp_root=exp_root, provenance=provenance)
-            ck = ((env.get("checkpoints") or {}) if env is not None else {}).get(arm)
-            if isinstance(ck, dict):
-                m = extract_disjoint_metrics(ck)
-                m["ii_chk"] = _extract_chicken_from_summary(df.parent / "summary.json")
-                rel_src = str(df.relative_to(exp_root))
-                rows.append(DisjointRow("v19", "F", lbl, 1000, "post-decay", m, rel_src))
+        add_final(f_dir / "results" / "arms" / arm / "result", arm, "v19", "F", lbl, 1000)
 
     # 6. Wave G2 (Hitlist v20: mid_eval @1000/@1200/@1500 + auto-discovered final @2400)
     g2_root = exp_root / "2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp" / "results"
-    g2_labels = {
-        "G0": "G0 (M F3)",
-        "G1": "G1 (M+B3+C2b)",
-        "G2": "G2 (L F6)",
-        "G3": "G3 (L synth)",
-    }
     seen_g2: set[tuple[str, int]] = set()
     mid_dir = g2_root / "mid_eval"
     mid_files = sorted(mid_dir.glob("eval_step*.json")) if mid_dir.is_dir() else []
@@ -564,7 +527,7 @@ def collect_disjoint_rows(
             if not isinstance(ck, dict) or "_s" not in ck_name:
                 continue
             arm, step_s = ck_name.rsplit("_s", 1)
-            if arm not in g2_labels or not step_s.isdigit():
+            if arm not in G2_LABELS or not step_s.isdigit():
                 continue
             st = int(step_s)
             if (arm, st) in seen_g2:
@@ -576,24 +539,27 @@ def collect_disjoint_rows(
                 DisjointRow(
                     "v20",
                     "G2",
-                    f"{g2_labels[arm]}@{st}*",
+                    f"{G2_LABELS[arm]}@{st}*",
                     st,
                     note,
                     extract_disjoint_metrics(ck),
                     rel_src,
                 )
             )
-    for arm, lbl in g2_labels.items():
-        fin_df = g2_root / "final" / arm / "disjoint_14panel_eval.json"
-        if fin_df.exists():
-            env = _load_disjoint_envelope(fin_df, exp_root=exp_root, provenance=provenance)
-            ck = ((env.get("checkpoints") or {}) if env is not None else {}).get(arm)
-            if isinstance(ck, dict):
-                m = extract_disjoint_metrics(ck)
-                m["ii_chk"] = _extract_chicken_from_summary(fin_df.parent / "summary.json")
-                st = int((ck.get("meta") or {}).get("step") or 2400)
-                rel_src = str(fin_df.relative_to(exp_root))
-                rows.append(DisjointRow("v20", "G2", f"{lbl}@{st}", st, "post-decay", m, rel_src))
+    for arm, lbl in G2_LABELS.items():
+        add_final(g2_root / "final" / arm, arm, "v20", "G2", lbl, 2400)
+
+    for folder, entry in _campaign_arms(exp_root).items():
+        add_final(
+            folder,
+            entry["arm"],
+            entry["release"],
+            entry["wave"],
+            entry["model"],
+            int(entry["step"]),
+            run_id=entry["run_id"],
+            note=entry["schedule_note"],
+        )
 
     rows.sort(
         key=lambda r: (r.metrics.get("mean12") is not None, r.metrics.get("mean12") or -1.0),
@@ -602,13 +568,20 @@ def collect_disjoint_rows(
     return rows
 
 
+def _trajectory_arm(rel_path: str) -> str:
+    """Keep the full arm and seed for legacy identity before shortening the display name."""
+    parts = Path(rel_path).parts
+    arm = parts[2] if len(parts) > 2 else parts[-1]
+    if arm in ("arms", "runs", "mid_eval", "final") and len(parts) > 3:
+        arm = parts[3]
+    return arm.removesuffix("_val_trajectory.jsonl")
+
+
 def _infer_v9_experiment_meta(rel_path: str) -> tuple[str, str, str]:
     """Map an experiment directory + run folder to (Hitlist Data, Wave, short Model label)."""
     parts = Path(rel_path).parts
     exp = parts[0]
-    run_part = parts[2] if len(parts) > 2 else parts[-1]
-    if run_part in ("arms", "runs", "mid_eval", "final") and len(parts) > 3:
-        run_part = parts[3]
+    run_part = _trajectory_arm(rel_path)
 
     v13_prefixes = ("2026-12-20", "2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24")
     v16_prefixes = ("2026-12-28", "2026-12-29_0", "2026-12-29_17")
@@ -658,7 +631,7 @@ def _infer_v9_experiment_meta(rel_path: str) -> tuple[str, str, str]:
         ("2026-12-31_1015", "G2"),
     ]
     wave = next((w for prefix, w in wave_map if exp.startswith(prefix)), exp[:10])
-    model = run_part.replace("_val_trajectory.jsonl", "")
+    model = run_part
     short_overrides = {
         "B1_a1plus_trackreg_cls2_khard": "B1 (V4 warm-start)",
         "B2_a1plus_trackreg_cls2_khard_alleleswap": "B2 (V4 +swap/diff)",
@@ -731,15 +704,47 @@ def _extract_inloop_record(rec: dict[str, Any]) -> dict[str, float | None]:
     return out
 
 
+def _comparison_priority(row: Step1500Row) -> tuple[int, int, bool]:
+    """Prefer the closest eligible evaluation, then the most complete snapshot."""
+    return -row.eval_step, row.max_step, "final" in Path(row.source).parts
+
+
+def _select_comparison_row(
+    rel: str, recs: list[dict[str, Any]], campaign: dict[str, str] | None = None
+) -> Step1500Row | None:
+    max_st = max(int(r["step"]) for r in recs)
+    if max_st < 1500:
+        return None
+    r_pick = min((r for r in recs if int(r["step"]) >= 1500), key=lambda r: int(r["step"]))
+    eval_st = int(r_pick["step"])
+    if campaign is not None:
+        data_v, wave, model = campaign["release"], campaign["wave"], campaign["model"]
+    else:
+        data_v, wave, model = _infer_v9_experiment_meta(rel)
+    if wave == "G2":
+        model = G2_LABELS.get(model, model)
+    phase = "post-decay" if eval_st == max_st else "peak-LR"
+    mets = _extract_inloop_record(r_pick)
+    if mets.get("m6") is None and mets.get("i_td50") is None:
+        return None
+    return Step1500Row(data_v, wave, model, eval_st, max_st, phase, mets, rel)
+
+
 def collect_step1500_rows(exp_root: Path) -> list[Step1500Row]:
     """Collect every V9 run (2026-12-20+) reaching Step >= 1,500 once per run identity (#337)."""
-    by_run_key: dict[tuple[str, str, int], tuple[tuple[int, int], Step1500Row]] = {}
+    by_run_key: dict[tuple[str, str], Step1500Row] = {}
 
+    campaigns = _campaign_arms(exp_root)
     for vt in sorted(exp_root.rglob("*val_trajectory.jsonl")):
+        if (
+            vt.name == "live-val_trajectory.jsonl"
+            and vt.with_name("val_trajectory.jsonl").is_file()
+        ):
+            continue
         rel = str(vt.relative_to(exp_root))
         if "reproduce" in vt.parts or rel < "2026-12-20":
             continue
-        recs: list[dict[str, Any]] = []
+        runs: dict[str, list[dict[str, Any]]] = {}
         for ln in vt.read_text(encoding="utf-8", errors="ignore").splitlines():
             if not ln.strip():
                 continue
@@ -748,49 +753,30 @@ def collect_step1500_rows(exp_root: Path) -> list[Step1500Row]:
             except Exception:
                 continue
             if isinstance(obj, dict) and obj.get("step") is not None:
-                recs.append(obj)
-        if not recs:
-            continue
-        steps = [int(r["step"]) for r in recs]
-        max_st = max(steps)
-        if max_st < 1500:
-            continue
-        r_pick = next((r for r in recs if int(r["step"]) == 1500), None)
-        if r_pick is None:
-            r_pick = min((r for r in recs if int(r["step"]) >= 1500), key=lambda r: int(r["step"]))
-        eval_st = int(r_pick["step"])
-        data_v, wave, model = _infer_v9_experiment_meta(rel)
-        if wave == "G2":
-            g2_map = {
-                "G0": "G0 (M F3)",
-                "G1": "G1 (M+B3+C2b)",
-                "G2": "G2 (L F6)",
-                "G3": "G3 (L synth)",
-            }
-            model = g2_map.get(model, model)
-        phase = "post-decay" if eval_st == max_st else "peak-LR"
-        mets = _extract_inloop_record(r_pick)
-        if mets.get("m6") is None and mets.get("i_td50") is None:
-            continue
-        row = Step1500Row(data_v, wave, model, eval_st, max_st, phase, mets, rel)
-        exp_dir = Path(rel).parts[0]
-        rec_run_id = next(
-            (
-                str(r["run_id"]).strip()
-                for r in (r_pick, *recs)
-                if str(r.get("run_id") or "").strip()
-            ),
-            "",
-        )
-        run_ident = rec_run_id or model
-        dedup_key = (exp_dir, run_ident, eval_st)
-        # Prefer the most complete trajectory (higher observed max_step, then final/ over mid_eval/)
-        rank_pri = (max_st, 1 if "final" in vt.parts else 0)
-        prev = by_run_key.get(dedup_key)
-        if prev is None or rank_pri > prev[0]:
-            by_run_key[dedup_key] = (rank_pri, row)
+                if obj.get("test_accessed") is True:
+                    continue
+                run_id = str(obj.get("run_id") or "").strip()
+                runs.setdefault(run_id, []).append(obj)
+        for run_id, recs in runs.items():
+            campaign = campaigns.get(vt.parent)
+            if campaign and campaign["run_id"] != run_id:
+                raise ValueError(f"Trajectory identity mismatch at {vt}")
+            row = _select_comparison_row(rel, recs, campaign)
+            if row is None:
+                continue
+            key = (Path(rel).parts[0], run_id or _trajectory_arm(rel))
+            prev = by_run_key.get(key)
+            if prev and row.eval_step == prev.eval_step and row.metrics != prev.metrics:
+                warnings.warn(
+                    f"Conflicting metrics for {key} at step {row.eval_step} in "
+                    f"{prev.source} and {rel}",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            if prev is None or _comparison_priority(row) > _comparison_priority(prev):
+                by_run_key[key] = row
 
-    rows: list[Step1500Row] = [item[1] for item in by_run_key.values()]
+    rows = list(by_run_key.values())
 
     g1_curves = exp_root / "2026-12-28_2035_codex_gcp-g1-ligand-epoch" / "results" / "curves.json"
     if g1_curves.exists():
@@ -856,7 +842,7 @@ def render_markdown(
         ),
         (
             "- **Training corpus (`Data`) is tracked independently of `Wave` and `Model`** "
-            "(`v13`, `v14`, `v14b`, `v16`, `v17`, `v19`, `v20`, `v21`)."
+            "across releases. Each score refers to its recorded validation cohort."
         ),
         (
             "- **Known suite gap:** We do not yet have a 0%-overlap Class I IC50 panel in this "

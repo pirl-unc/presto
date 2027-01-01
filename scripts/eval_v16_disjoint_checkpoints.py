@@ -20,6 +20,7 @@ import math
 from pathlib import Path
 import pickle
 import sys
+from tempfile import TemporaryDirectory
 import time
 from typing import Any
 
@@ -33,7 +34,6 @@ if str(REPO_ROOT.parent) not in sys.path:
 
 from presto.data.hitlist_v2_loader import (  # noqa: E402
     HitlistV2LoadPolicy,
-    extract_nonoverlapping_val_observations,
     load_hitlist_v2_release,
     verify_loaded_overlap_sources,
 )
@@ -49,20 +49,14 @@ from presto.models.ensemble import (  # noqa: E402
     load_checkpoint_strict as load_v8_checkpoint_strict,
 )
 from presto.models.presto import Presto as PrestoV8  # noqa: E402
-from presto.training.isolated_assay_eval import (  # noqa: E402
-    DISJOINT_CLASS1_ELUTION_EXCL,
-    DISJOINT_CLASS1_TCELL_EXCL,
-    DISJOINT_CLASS2_BA_EXCL,
-    DISJOINT_CLASS2_ELUTION_EXCL,
-    DISJOINT_CLASS2_TCELL_EXCL,
-    DISJOINT_ELUTION_SUITE_SPECS,
-    build_v16_largen_elution_suite,
-    build_v16_multiallele_elution_suite,
-    evaluate_largen_elution_suite,
-    evaluate_multiallele_elution_suite,
-    evaluate_native_tcell_panel,
-    evaluate_nonoverlap_binding_panel,
-    require_parquet_columns,
+from presto.scripts.disjoint_panels import panel_summary as _compute_sota_14panel_summary  # noqa: E402
+from presto.training.isolated_assay_eval import require_parquet_columns  # noqa: E402
+from presto.training.validation import score_rows  # noqa: E402
+from presto.training.validation_panels import (  # noqa: E402
+    REQUIRED_OVERLAP_SOURCES,
+    disjoint_assays,
+    disjoint_elution,
+    evaluate_panels,
 )
 from presto.training.on_the_fly_decoys import OnTheFlyElutionDecoySampler  # noqa: E402
 
@@ -119,7 +113,7 @@ def _parse_assay_method_str(raw: str) -> AssayMethod:
 
 
 def _build_pf289_observations(
-    hl_val: Any, *, pf289_path: Path = PF289_PATH
+    *, pf289_path: Path = PF289_PATH
 ) -> tuple[list[Observation], list[dict[str, Any]]]:
     if not pf289_path.is_file():
         return [], []
@@ -204,12 +198,9 @@ def _eval_pf289(
 ) -> dict[str, Any]:
     if not obs_list:
         return {}
-    preds_l: list[np.ndarray] = []
-    with torch.inference_mode():
-        for i0 in range(0, len(obs_list), 256):
-            fb = model.forward_batch(obs_list[i0 : i0 + 256], compute_receptors=False)
-            preds_l.append(fb["primary_values"].detach().float().cpu().numpy())
-    preds = np.concatenate(preds_l, axis=0)
+    if len(obs_list) != len(meta_list):
+        raise ValueError("PF289 observation and target counts differ")
+    preds = score_rows(model, obs_list)
 
     def _summ(idxs: list[int]) -> dict[str, Any]:
         if len(idxs) < 10:
@@ -299,12 +290,12 @@ def _eval_codex_676(
         return {}
     from scipy.stats import spearmanr
 
-    preds: list[np.ndarray] = []
-    with torch.inference_mode():
-        for i0 in range(0, len(codex_obs), 128):
-            out = model.forward_batch(codex_obs[i0 : i0 + 128], compute_receptors=False)
-            preds.append(out["primary_mu"].float().cpu().numpy())
-    pred = np.concatenate(preds, axis=0)
+    if any(
+        len(codex_replay[k]) != len(codex_obs)
+        for k in ("target", "allele", "cluster", "head", "method", "reference")
+    ):
+        raise ValueError("Codex replay columns must match the number of observations")
+    pred = score_rows(model, codex_obs, batch_size=128, output="primary_mu")
     y = np.asarray(codex_replay["target"], dtype=np.float64)
     alleles = np.asarray(codex_replay["allele"])
     clusters = np.asarray(codex_replay["cluster"])
@@ -375,12 +366,7 @@ def _eval_stability_disjoint(
     valid = [r for r in stab_rows if r.qualifier == "=" and r.value is not None and r.mhc]
     if not valid:
         return {}
-    preds_l: list[np.ndarray] = []
-    with torch.inference_mode():
-        for i0 in range(0, len(valid), 256):
-            fb = model.forward_batch(valid[i0 : i0 + 256], compute_receptors=False)
-            preds_l.append(fb["primary_values"].detach().float().cpu().numpy())
-    preds = np.concatenate(preds_l, axis=0)
+    preds = score_rows(model, valid)
     ys = np.asarray([float(observation_target(r)) for r in valid], dtype=np.float64)
 
     def _rho(idxs: list[int]) -> dict[str, Any]:
@@ -406,263 +392,38 @@ def _eval_stability_disjoint(
     }
 
 
-def _filter_human_8_15(rows: list[Observation]) -> list[Observation]:
-    out: list[Observation] = []
-    for r in rows:
-        if not r.mhc:
-            continue
-        sp = str(getattr(r.mhc[0], "species1", "") or "")
-        L = len(str(r.peptide or "").strip())
-        if sp == "Homo sapiens" and 8 <= L <= 15:
-            out.append(r)
-    return out
+def _load_evaluation_output(path: Path) -> dict[str, Any]:
+    """Check provenance before appending to or refreshing a validation report."""
+    if not path.is_file():
+        return {"test_accessed": False, "checkpoints": {}}
+    results = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(results, dict) or not isinstance(results.get("checkpoints", {}), dict):
+        raise ValueError(f"Invalid evaluation output at {path}")
+    if results.get("test_accessed") is True:
+        raise ValueError(f"Refusing to resume {path} with test_accessed=True. Use a clean path.")
+    if results.get("test_accessed") is not False:
+        results["test_accessed"] = "unknown"
+    results.setdefault("checkpoints", {})
+    return results
 
 
-def _compute_sota_14panel_summary(rec: dict[str, Any], sota: dict[str, Any]) -> dict[str, Any]:
-    """Compute exact 14-panel % of External SoTA summary matching pinned disjoint references."""
-    panels_ref = (sota or {}).get("panels") or {}
-    if not panels_ref:
-        return {}
-
-    def _best_ref(
-        panel_key: str, metric_key: str, sub_key: str | None = None
-    ) -> tuple[str, float] | None:
-        pdict = panels_ref.get(panel_key) or {}
-        best_tool = ""
-        best_val = -1e9
-        for tool, stats in pdict.items():
-            if not isinstance(stats, dict):
-                continue
-            node = (stats.get("by_assay") or {}).get(sub_key) if sub_key else stats
-            if not isinstance(node, dict):
-                continue
-            v = node.get(metric_key)
-            if v is not None and float(v) > best_val:
-                best_val = float(v)
-                best_tool = str(tool)
-        return (best_tool, best_val) if best_tool and best_val > 0.0 else None
-
-    def _get(d: dict[str, Any], *keys: str) -> float | None:
-        cur: Any = d
-        for k in keys:
-            if not isinstance(cur, dict):
-                return None
-            cur = cur.get(k)
-        return float(cur) if cur is not None else None
-
-    specs: list[tuple[str, str, float | None, tuple[str, float] | None]] = [
-        (
-            "sa_i",
-            "Class I SA Elution 1:99",
-            _get(rec, "v16_disjoint_elution_i_val", "ppv_1to99_pres"),
-            _best_ref("v16_disjoint_elution_i_val", "ppv_1to99"),
-        ),
-        (
-            "ma_i",
-            "Class I MA Diploid 1:99",
-            _get(rec, "v16_disjoint_multiallele_elution_i_val", "ppv_1to99_pres"),
-            _best_ref("v16_disjoint_multiallele_elution_i_val", "ppv_1to99"),
-        ),
-        (
-            "sa_ii",
-            "Class II SA Elution 1:99",
-            _get(rec, "v16_disjoint_elution_ii_val", "ppv_1to99_pres"),
-            _best_ref("v16_disjoint_elution_ii_val", "ppv_1to99"),
-        ),
-        (
-            "ma_ii",
-            "Class II MA Diploid 1:99",
-            _get(rec, "v16_disjoint_multiallele_elution_ii_val", "ppv_1to99_pres"),
-            _best_ref("v16_disjoint_multiallele_elution_ii_val", "ppv_1to99"),
-        ),
-        (
-            "ba2_radio",
-            "Class II BA: Radio IC50",
-            _get(
-                rec,
-                "v16_nonoverlap_cls2_ba_val",
-                "by_assay",
-                "ic50__competitive__radioactivity",
-                "spearman",
-            ),
-            _best_ref("v16_nonoverlap_cls2_ba_val", "spearman", "ic50__competitive__radioactivity"),
-        ),
-        (
-            "ba2_fluor",
-            "Class II BA: Fluor IC50",
-            _get(
-                rec,
-                "v16_nonoverlap_cls2_ba_val",
-                "by_assay",
-                "ic50__competitive__fluorescence_or_luminescence",
-                "spearman",
-            ),
-            _best_ref(
-                "v16_nonoverlap_cls2_ba_val",
-                "spearman",
-                "ic50__competitive__fluorescence_or_luminescence",
-            ),
-        ),
-        (
-            "pf289_radio",
-            "#289 Fam-Bal: Radio IC50",
-            _get(
-                rec,
-                "v16_peptide_family_289_disjoint_cls2",
-                "by_assay",
-                "ic50__purified_mhc/competitive_binding/radiometric",
-                "fam_balanced_spearman",
-            ),
-            _best_ref(
-                "v16_peptide_family_289_disjoint_cls2",
-                "fam_balanced_spearman",
-                "ic50__purified_mhc/competitive_binding/radiometric",
-            ),
-        ),
-        (
-            "pf289_fluor",
-            "#289 Fam-Bal: Fluor IC50",
-            _get(
-                rec,
-                "v16_peptide_family_289_disjoint_cls2",
-                "by_assay",
-                "ic50__purified_mhc/competitive_binding/fluorescence_or_luminescence",
-                "fam_balanced_spearman",
-            ),
-            _best_ref(
-                "v16_peptide_family_289_disjoint_cls2",
-                "fam_balanced_spearman",
-                "ic50__purified_mhc/competitive_binding/fluorescence_or_luminescence",
-            ),
-        ),
-        (
-            "td50",
-            "Jappe 2020 Class I Td50",
-            _get(rec, "oos_stability", "jappe_td50_disjoint", "spearman"),
-            ("NetMHCstabpan_1_0", 0.3519),
-        ),
-        (
-            "tc1_sf",
-            "CD8+ T-Cell: Soluble Factor",
-            _get(rec, "v16_disjoint_tcell_i_val", "by_family", "soluble_factor_release", "auroc"),
-            (
-                "NetMHCpan_4_2_EL",
-                float(
-                    (
-                        (
-                            (panels_ref.get("v16_disjoint_tcell_i_val") or {}).get(
-                                "NetMHCpan_4_2_EL"
-                            )
-                            or {}
-                        ).get("by_family")
-                        or {}
-                    )
-                    .get("soluble_factor_release", {})
-                    .get("auroc", 0.6324)
-                ),
-            ),
-        ),
-        (
-            "tc1_human",
-            "CD8+ Human 8-15 (Macro)",
-            _get(rec, "v16_disjoint_tcell_i_human_8_15_val", "macro_auroc"),
-            _best_ref("v16_disjoint_tcell_i_human_8_15_val", "macro_auroc"),
-        ),
-        (
-            "tc2_sf",
-            "CD4+ T-Cell: Soluble Factor",
-            _get(rec, "v16_disjoint_tcell_ii_val", "by_family", "soluble_factor_release", "auroc"),
-            (
-                "NetMHCIIpan_4_3_BA",
-                float(
-                    (
-                        (
-                            (panels_ref.get("v16_disjoint_tcell_ii_val") or {}).get(
-                                "NetMHCIIpan_4_3_BA"
-                            )
-                            or {}
-                        ).get("by_family")
-                        or {}
-                    )
-                    .get("soluble_factor_release", {})
-                    .get("auroc", 0.6945)
-                ),
-            ),
-        ),
-        (
-            "tc2_act",
-            "CD4+ T-Cell: Activation",
-            _get(
-                rec,
-                "v16_disjoint_tcell_ii_val",
-                "by_family",
-                "activation_or_proliferation",
-                "auroc",
-            ),
-            (
-                "NetMHCIIpan_4_3_EL",
-                float(
-                    (
-                        (
-                            (panels_ref.get("v16_disjoint_tcell_ii_val") or {}).get(
-                                "NetMHCIIpan_4_3_EL"
-                            )
-                            or {}
-                        ).get("by_family")
-                        or {}
-                    )
-                    .get("activation_or_proliferation", {})
-                    .get("auroc", 0.6263)
-                ),
-            ),
-        ),
-        (
-            "tc2_mult",
-            "CD4+ T-Cell: Multimer",
-            _get(rec, "v16_disjoint_tcell_ii_val", "by_family", "pmhc_multimer", "auroc"),
-            (
-                "NetMHCIIpan_4_3_EL",
-                float(
-                    (
-                        (
-                            (panels_ref.get("v16_disjoint_tcell_ii_val") or {}).get(
-                                "NetMHCIIpan_4_3_EL"
-                            )
-                            or {}
-                        ).get("by_family")
-                        or {}
-                    )
-                    .get("pmhc_multimer", {})
-                    .get("auroc", 0.7691)
-                ),
-            ),
-        ),
-    ]
-    out_panels: dict[str, Any] = {}
-    pcts: list[float] = []
-    for key, label, raw_v, ref_pair in specs:
-        if raw_v is None or ref_pair is None or ref_pair[1] <= 0.0:
-            continue
-        pct = 100.0 * raw_v / ref_pair[1]
-        pcts.append(pct)
-        out_panels[key] = {
-            "label": label,
-            "raw": round(raw_v, 4),
-            "ref_tool": ref_pair[0],
-            "ref_val": round(ref_pair[1], 4),
-            "pct_sota": round(pct, 2),
-        }
-    return {
-        "n_panels": len(pcts),
-        "mean14_pct_sota": round(float(np.mean(pcts)), 2) if pcts else None,
-        "median14_pct_sota": round(float(np.median(pcts)), 2) if pcts else None,
-        "panels": out_panels,
-    }
+def _write_evaluation_output(path: Path, results: dict[str, Any]) -> None:
+    """Commit one successful score without truncating the last complete report."""
+    with TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / path.name
+        staged.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+        staged.replace(path)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", action="append", required=True, help="LABEL=PATH")
+    ap.add_argument(
+        "--ckpt",
+        action="append",
+        required=True,
+        metavar="LABEL=PATH",
+        help="Score this checkpoint afresh and replace only its label in the report.",
+    )
     ap.add_argument("--out", required=True, help="Output JSON path")
     ap.add_argument(
         "--device",
@@ -679,20 +440,33 @@ def main() -> None:
     ap.add_argument("--sota-json", type=Path, default=SOTA_PATH)
     args = ap.parse_args()
 
+    requested: dict[str, str] = {}
+    for spec in args.ckpt:
+        label, _, path_spec = spec.partition("=")
+        label = label.strip()
+        if not label or not all(member.strip() for member in path_spec.split(",")):
+            ap.error("expected --ckpt LABEL=PATH with a nonempty label and path for each member")
+        if label in requested:
+            ap.error(f"duplicate checkpoint label {label!r}")
+        requested[label] = path_spec.strip()
+
+    sota_ref: dict[str, Any] = (
+        json.loads(Path(args.sota_json).read_text(encoding="utf-8"))
+        if args.sota_json is not None and Path(args.sota_json).is_file()
+        else {}
+    )
+    if sota_ref.get("test_accessed") is True:
+        raise ValueError("Refusing to use a reference with test_accessed=True")
+    out_p = Path(args.out)
+    results = _load_evaluation_output(out_p)
+    if sota_ref and sota_ref.get("test_accessed") is not False:
+        results["test_accessed"] = "unknown"
+    out_p.parent.mkdir(parents=True, exist_ok=True)
     dev = torch.device(args.device)
     hl_dir = Path(args.hitlist_dir)
-    verify_loaded_overlap_sources(
-        hl_dir,
-        (
-            *DISJOINT_CLASS1_ELUTION_EXCL,
-            *DISJOINT_CLASS2_ELUTION_EXCL,
-            *DISJOINT_CLASS2_BA_EXCL,
-            *DISJOINT_CLASS1_TCELL_EXCL,
-            *DISJOINT_CLASS2_TCELL_EXCL,
-        ),
-    )
+    verify_loaded_overlap_sources(hl_dir, REQUIRED_OVERLAP_SOURCES)
     print(
-        f"[eval] device={dev}, loading Hitlist val split from {hl_dir} (test_accessed=False)...",
+        f"[eval] device={dev}, loading Hitlist validation split from {hl_dir}...",
         flush=True,
     )
     hl_val = load_hitlist_v2_release(
@@ -711,35 +485,14 @@ def main() -> None:
         unified_lengths=tuple(range(5, 41)),
         apply_to_all_elution_positives=True,
     )
-    no_cls2_ba = extract_nonoverlapping_val_observations(
-        hl_val.streams.get("class2_quantitative_affinity"),
-        excluded_tool_tags=DISJOINT_CLASS2_BA_EXCL,
-        max_rows=4_096,
+    panels = disjoint_assays(hl_val.streams, include_human_subset=True) + disjoint_elution(
+        hl_val.streams.get("class1_elution_ms"),
+        hl_val.streams.get("class2_elution_ms"),
+        otf,
+        single_batch=512,
+        multi_batch=256,
     )
-    disj_tc1 = extract_nonoverlapping_val_observations(
-        hl_val.streams.get("class1_tcell_response"),
-        excluded_tool_tags=DISJOINT_CLASS1_TCELL_EXCL,
-        max_rows=4_096,
-    )
-    disj_tc2 = extract_nonoverlapping_val_observations(
-        hl_val.streams.get("class2_tcell_response"),
-        excluded_tool_tags=DISJOINT_CLASS2_TCELL_EXCL,
-        max_rows=8_192,
-    )
-    sa_i = build_v16_largen_elution_suite(
-        hl_val.streams.get("class1_elution_ms"), otf, **DISJOINT_ELUTION_SUITE_SPECS["sa_i"]
-    )
-    sa_ii = build_v16_largen_elution_suite(
-        hl_val.streams.get("class2_elution_ms"), otf, **DISJOINT_ELUTION_SUITE_SPECS["sa_ii"]
-    )
-    ma_i = build_v16_multiallele_elution_suite(
-        hl_val.streams.get("class1_elution_ms"), otf, **DISJOINT_ELUTION_SUITE_SPECS["ma_i"]
-    )
-    ma_ii = build_v16_multiallele_elution_suite(
-        hl_val.streams.get("class2_elution_ms"), otf, **DISJOINT_ELUTION_SUITE_SPECS["ma_ii"]
-    )
-    pf289_obs, pf289_meta = _build_pf289_observations(hl_val, pf289_path=Path(args.pf289_path))
-    disj_tc1_human_8_15 = _filter_human_8_15(disj_tc1)
+    pf289_obs, pf289_meta = _build_pf289_observations(pf289_path=Path(args.pf289_path))
     stab_p = Path(args.stab_val_path)
     stab_rows = read_observations_parquet(stab_p) if stab_p.is_file() else []
     stabpan_peps = _load_stabpan_train_peptides(peps_json=args.stabpan_peps_json)
@@ -758,76 +511,27 @@ def main() -> None:
                 k: rz[k] for k in ("target", "allele", "cluster", "head", "method", "reference")
             }
     print(
-        f"[eval] Panels ready: no_c2={len(no_cls2_ba)}, pf289={len(pf289_obs)}, "
-        f"SA_I={len(sa_i)}, SA_II={len(sa_ii)}, MA_I={len(ma_i)}, MA_II={len(ma_ii)}, "
-        f"TC_I={len(disj_tc1)} (human_8_15={len(disj_tc1_human_8_15)}), TC_II={len(disj_tc2)}, "
+        f"[eval] Panels ready {[(p.key, len(p.rows)) for p in panels]}, pf289={len(pf289_obs)}, "
         f"stab={len(stab_rows)} (stabpan_peps={len(stabpan_peps)}), codex676={len(codex_obs)}",
         flush=True,
     )
 
-    sota_ref: dict[str, Any] = (
-        json.loads(Path(args.sota_json).read_text(encoding="utf-8"))
-        if args.sota_json is not None and Path(args.sota_json).is_file()
-        else {}
-    )
-    out_p = Path(args.out)
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    results: dict[str, Any]
-    if out_p.is_file():
-        results = json.loads(out_p.read_text(encoding="utf-8"))
-        results.setdefault("checkpoints", {})
-        if results.get("test_accessed") is True:
-            raise ValueError(
-                f"Refusing to resume {out_p}: existing output has test_accessed=True; "
-                "use a clean output path instead of clearing prior test-access provenance (#338)."
-            )
-        if "test_accessed" not in results:
-            results["test_accessed"] = "unknown"
-    else:
-        results = {"test_accessed": False, "checkpoints": {}}
-    ckpts_out: dict[str, Any] = results["checkpoints"]
-    for spec in args.ckpt:
-        label, path_s = spec.split("=", 1)
-        if label in ckpts_out:
-            print(f"\n[eval] Skipping already-completed {label}", flush=True)
-            continue
+    # A label (and even a path such as last.pt) can refer to new weights.
+    for label, path_s in requested.items():
         t0 = time.monotonic()
         print(f"\n[eval] Scoring {label} ({path_s})...", flush=True)
         model, meta = _load_v8_checkpoint(path_s, dev)
         rec: dict[str, Any] = {
             "meta": meta,
-            "v16_nonoverlap_cls2_ba_val": evaluate_nonoverlap_binding_panel(
-                model, no_cls2_ba, batch_size=256
-            ),
+            **evaluate_panels(model, panels, include_empty=True),
             "v16_peptide_family_289_disjoint_cls2": _eval_pf289(model, pf289_obs, pf289_meta),
-            "v16_disjoint_elution_i_val": evaluate_largen_elution_suite(
-                model, sa_i, batch_size=512
-            ),
-            "v16_disjoint_elution_ii_val": evaluate_largen_elution_suite(
-                model, sa_ii, batch_size=512
-            ),
-            "v16_disjoint_multiallele_elution_i_val": evaluate_multiallele_elution_suite(
-                model, ma_i, batch_size=256
-            ),
-            "v16_disjoint_multiallele_elution_ii_val": evaluate_multiallele_elution_suite(
-                model, ma_ii, batch_size=256
-            ),
-            "v16_disjoint_tcell_i_val": evaluate_native_tcell_panel(
-                model, disj_tc1, batch_size=256
-            ),
-            "v16_disjoint_tcell_i_human_8_15_val": evaluate_native_tcell_panel(
-                model, disj_tc1_human_8_15, batch_size=256
-            ),
-            "v16_disjoint_tcell_ii_val": evaluate_native_tcell_panel(
-                model, disj_tc2, batch_size=256
-            ),
             "oos_stability": _eval_stability_disjoint(model, stab_rows, stabpan_peps),
             "codex_676_cls2": _eval_codex_676(model, codex_obs, codex_replay),
             "elapsed_sec": round(time.monotonic() - t0, 1),
         }
         rec["sota_14panel_summary"] = _compute_sota_14panel_summary(rec, sota_ref)
-        ckpts_out[label] = rec
-        out_p.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+        results["checkpoints"][label] = rec
+        _write_evaluation_output(out_p, results)
         td50_s = ((rec["oos_stability"] or {}).get("jappe_td50_disjoint") or {}).get("spearman")
         c676_wa = (rec["codex_676_cls2"] or {}).get("within_allele_spearman")
         s14 = rec.get("sota_14panel_summary") or {}

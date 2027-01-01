@@ -32,6 +32,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from .validation import evaluation_mode
 from ..data.modular import Component, Context, ContextAssertion, Exposure, Observation
 from ..data.modular import QuantitativeDomain
 from ..data.ms_intensity_pairs import (
@@ -41,8 +42,6 @@ from ..data.ms_intensity_pairs import (
     WithinSampleMSItem,
 )
 from .metrics import ndcg_at_k as _ndcg_at_k, safe_pearson, safe_spearman
-
-_SQRT_2 = math.sqrt(2.0)
 
 
 @dataclass(frozen=True)
@@ -1236,76 +1235,68 @@ def evaluate_v8_indirect_ms_suite(
     """Score a ``PrestoV8`` model on a held-out ``IndirectMSValBundle`` (#243 4-metric suite)."""
     if val_bundle.is_empty:
         return evaluate_indirect_ms_intensity_suite(ndcg_k=ndcg_k)
-    saved_modes = {m: m.training for m in model.modules()}
-    model.eval()
-    try:
-        with torch.inference_mode():
-            # Metric 1: Within-sample intensity (primary_mu of elution_quantity:intensity)
-            ws_records: list[tuple[int | str, float, float]] = []
-            if val_bundle.within_sample_items:
-                ws_obs = [
-                    _ms_item_to_observation(it, f"ims_v1:{i}")
-                    for i, it in enumerate(val_bundle.within_sample_items)
-                ]
-                preds_ws: list[float] = []
-                for i0 in range(0, len(ws_obs), int(chunk_size)):
-                    fb = model.forward_batch(
-                        ws_obs[i0 : i0 + int(chunk_size)], compute_receptors=False
-                    )
-                    preds_ws.extend(fb["primary_mu"].detach().float().cpu().tolist())
-                for it, p_v in zip(val_bundle.within_sample_items, preds_ws, strict=True):
-                    if it.log10_intensity is not None:
-                        ws_records.append((it.sample_id, float(it.log10_intensity), float(p_v)))
+    with evaluation_mode(model):
+        # Metric 1: Within-sample intensity (primary_mu of elution_quantity:intensity)
+        ws_records: list[tuple[int | str, float, float]] = []
+        if val_bundle.within_sample_items:
+            ws_obs = [
+                _ms_item_to_observation(it, f"ims_v1:{i}")
+                for i, it in enumerate(val_bundle.within_sample_items)
+            ]
+            preds_ws: list[float] = []
+            for i0 in range(0, len(ws_obs), int(chunk_size)):
+                fb = model.forward_batch(ws_obs[i0 : i0 + int(chunk_size)], compute_receptors=False)
+                preds_ws.extend(fb["primary_mu"].detach().float().cpu().tolist())
+            for it, p_v in zip(val_bundle.within_sample_items, preds_ws, strict=True):
+                if it.log10_intensity is not None:
+                    ws_records.append((it.sample_id, float(it.log10_intensity), float(p_v)))
 
-            # Metric 2: Perturbation delta_log2 (presentation delta; MS flyability cancels)
-            pert_deltas: list[tuple[float, float]] = []
-            if val_bundle.perturbation_pairs:
-                obs_all: list[Observation] = []
-                for pp in val_bundle.perturbation_pairs:
-                    obs_all.append(pp.obs_a)
-                    obs_all.append(pp.obs_b)
-                preds_p: list[float] = []
-                for i0 in range(0, len(obs_all), int(chunk_size)):
-                    fb = model.forward_batch(
-                        obs_all[i0 : i0 + int(chunk_size)], compute_receptors=False
-                    )
-                    preds_p.extend(fb["row_pres_mu"].detach().float().cpu().tolist())
-                for idx, pp in enumerate(val_bundle.perturbation_pairs):
-                    pred_delta = float(preds_p[2 * idx] - preds_p[2 * idx + 1])
-                    pert_deltas.append((float(pp.target_log2_fc), pred_delta))
+        # Metric 2: Perturbation delta_log2 (presentation delta; MS flyability cancels)
+        pert_deltas: list[tuple[float, float]] = []
+        if val_bundle.perturbation_pairs:
+            obs_all: list[Observation] = []
+            for pp in val_bundle.perturbation_pairs:
+                obs_all.append(pp.obs_a)
+                obs_all.append(pp.obs_b)
+            preds_p: list[float] = []
+            for i0 in range(0, len(obs_all), int(chunk_size)):
+                fb = model.forward_batch(
+                    obs_all[i0 : i0 + int(chunk_size)], compute_receptors=False
+                )
+                preds_p.extend(fb["row_pres_mu"].detach().float().cpu().tolist())
+            for idx, pp in enumerate(val_bundle.perturbation_pairs):
+                pred_delta = float(preds_p[2 * idx] - preds_p[2 * idx + 1])
+                pert_deltas.append((float(pp.target_log2_fc), pred_delta))
 
-            # Metric 3: Absolute calibration (copies_per_cell / fmol)
-            abs_records: list[tuple[float, float]] = []
-            if val_bundle.absolute_items:
-                abs_obs = [
-                    _ms_item_to_observation(it, f"ims_v3:{i}")
-                    for i, it in enumerate(val_bundle.absolute_items)
-                ]
-                preds_a: list[float] = []
-                for i0 in range(0, len(abs_obs), int(chunk_size)):
-                    fb = model.forward_batch(
-                        abs_obs[i0 : i0 + int(chunk_size)], compute_receptors=False
-                    )
-                    preds_a.extend(fb["primary_mu"].detach().float().cpu().tolist())
-                for it, p_v in zip(val_bundle.absolute_items, preds_a, strict=True):
-                    if it.log10_intensity is not None:
-                        abs_records.append((float(it.log10_intensity), float(p_v)))
+        # Metric 3: Absolute calibration (copies_per_cell / fmol)
+        abs_records: list[tuple[float, float]] = []
+        if val_bundle.absolute_items:
+            abs_obs = [
+                _ms_item_to_observation(it, f"ims_v3:{i}")
+                for i, it in enumerate(val_bundle.absolute_items)
+            ]
+            preds_a: list[float] = []
+            for i0 in range(0, len(abs_obs), int(chunk_size)):
+                fb = model.forward_batch(
+                    abs_obs[i0 : i0 + int(chunk_size)], compute_receptors=False
+                )
+                preds_a.extend(fb["primary_mu"].detach().float().cpu().tolist())
+            for it, p_v in zip(val_bundle.absolute_items, preds_a, strict=True):
+                if it.log10_intensity is not None:
+                    abs_records.append((float(it.log10_intensity), float(p_v)))
 
-            # Metric 4: Monoallelic presentation AUROC/AUPRC (pure presentation_score)
-            mono_records: list[tuple[int, float]] = []
-            if val_bundle.monoallelic_obs:
-                preds_m: list[float] = []
-                for i0 in range(0, len(val_bundle.monoallelic_obs), int(chunk_size)):
-                    fb = model.forward_batch(
-                        list(val_bundle.monoallelic_obs[i0 : i0 + int(chunk_size)]),
-                        compute_receptors=False,
-                    )
-                    preds_m.extend(fb["row_pres_mu"].detach().float().cpu().tolist())
-                for y_m, p_m in zip(val_bundle.monoallelic_labels, preds_m, strict=True):
-                    mono_records.append((int(y_m), float(p_m)))
-    finally:
-        for mod, was_train in saved_modes.items():
-            mod.train(was_train)
+        # Metric 4: Monoallelic presentation AUROC/AUPRC (pure presentation_score)
+        mono_records: list[tuple[int, float]] = []
+        if val_bundle.monoallelic_obs:
+            preds_m: list[float] = []
+            for i0 in range(0, len(val_bundle.monoallelic_obs), int(chunk_size)):
+                fb = model.forward_batch(
+                    list(val_bundle.monoallelic_obs[i0 : i0 + int(chunk_size)]),
+                    compute_receptors=False,
+                )
+                preds_m.extend(fb["row_pres_mu"].detach().float().cpu().tolist())
+            for y_m, p_m in zip(val_bundle.monoallelic_labels, preds_m, strict=True):
+                mono_records.append((int(y_m), float(p_m)))
 
     return evaluate_indirect_ms_intensity_suite(
         within_sample_records=ws_records,

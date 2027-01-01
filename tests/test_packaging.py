@@ -149,3 +149,16 @@ def test_pytest_uses_importlib_mode(pytestconfig):
 def test_the_previously_missing_packages_import(module):
     """Named explicitly: canonical modern subpackages must import cleanly."""
     __import__(module)
+
+
+def test_hitlist_source_is_pinned_consistently_for_pip_and_uv():
+    cfg = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
+    source = cfg["tool"]["uv"]["sources"]["hitlist"]
+    revision = source["rev"]
+    assert len(revision) == 40 and int(revision, 16)
+    requirements = (REPO_ROOT / "requirements-ci.txt").read_text().splitlines()
+    assert f"hitlist @ git+{source['git']}@{revision}" in requirements
+    lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text())
+    assert lock["requires-python"] == cfg["project"]["requires-python"]
+    hitlist = next(pkg for pkg in lock["package"] if pkg["name"] == "hitlist")
+    assert hitlist["source"]["git"] == f"{source['git']}?rev={revision}#{revision}"

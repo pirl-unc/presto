@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
-from typing import Any, Sequence
+from typing import Any, NamedTuple, Sequence
 
 import torch
 from torch.nn import functional as F
@@ -218,6 +218,17 @@ def heteroscedastic_tobit_loss(
     return out
 
 
+def _pearson_penalty(p: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    y_c = y - y.mean()
+    var_y = y_c.pow(2).sum()
+    # Branchless GPU variance guard (zero per-group .item() CUDA sync stalls!)
+    is_valid = (var_y >= 1e-6).to(dtype=torch.float32)
+    p_c = p - p.mean()
+    denom = torch.sqrt(p_c.pow(2).sum().clamp_min(1e-6) * var_y.clamp_min(1e-6))
+    corr = (p_c * y_c).sum() / denom
+    return (1.0 - corr) * is_valid
+
+
 def _within_study_pearson_terms(
     preds: torch.Tensor,
     targets: torch.Tensor,
@@ -235,14 +246,7 @@ def _within_study_pearson_terms(
         ii = torch.tensor(idxs, dtype=torch.long, device=preds.device)
         p = preds.index_select(0, ii).float()
         y = targets.index_select(0, ii).float()
-        y_c = y - y.mean()
-        var_y = y_c.pow(2).sum()
-        # Branchless GPU variance guard (zero per-group .item() CUDA sync stalls!)
-        is_valid = (var_y >= 1e-6).to(dtype=torch.float32)
-        p_c = p - p.mean()
-        denom = torch.sqrt(p_c.pow(2).sum().clamp_min(1e-6) * var_y.clamp_min(1e-6))
-        corr = (p_c * y_c).sum() / denom
-        terms.append((1.0 - corr) * is_valid)
+        terms.append(_pearson_penalty(p, y))
     if not terms:
         return None, 0
     return torch.stack(terms).sum(), len(terms)
@@ -348,10 +352,7 @@ class _V8BatchPlan:
     qabund_rank_groups: int
     qabund_corr_groups: int
     qabund_lod_groups: int
-    msdet_w: float
-    msdet_corr_groups: int
-    ms_im_w: float
-    ms_rt_groups: int
+    ms: _MSPlan
     nk_rank_groups: int
     nk_xrec_groups: int
     nk_corr_groups: int
@@ -361,7 +362,7 @@ class _V8BatchPlan:
     core_align_n: int
     binder_ent_n: int
     total_cands: int
-    active_core_fams: tuple[str, ...]
+    family_weights: dict[str, float]
     fixed_famo_weights: dict[str, float] | None
     split_affinity_by_class: bool = False
     aff_reg_w_i: float = 0.0
@@ -381,19 +382,16 @@ class _V8BatchPlan:
     has_shared_bank: bool = False
 
 
-def _plan_family_weight(plan: _V8BatchPlan, fam: str) -> float:
-    """Exact scalar family weight matching ``_compute_v8_chunk`` (FAMO or uniform)."""
-    if fam not in plan.active_core_fams:
-        return 0.0
-    if plan.fixed_famo_weights is not None:
-        w_map = plan.fixed_famo_weights
-        f_act = [f for f in plan.active_core_fams if f in w_map]
-        f_ext = [f for f in plan.active_core_fams if f not in w_map]
-        if fam in w_map:
-            w_sum = sum(w_map[f] for f in f_act)
-            return (float(w_map[fam]) / float(w_sum)) if w_sum > 0.0 else 0.0
-        return (0.25 / float(len(f_ext))) if f_ext else 0.0
-    return 1.0 / float(max(1, len(plan.active_core_fams)))
+def _family_weights(active: Sequence[str], fixed: Mapping[str, float] | None) -> dict[str, float]:
+    """One normalization for every chunk and the separate shared-bank pass."""
+    if fixed is None:
+        return {family: 1.0 / len(active) for family in active}
+    known = [family for family in active if family in fixed]
+    other = [family for family in active if family not in fixed]
+    total = sum(fixed[family] for family in known)
+    weights = {family: fixed[family] / total for family in known} if total > 0 else {}
+    weights.update({family: 0.25 / len(other) for family in other})
+    return weights
 
 
 def _is_multi_register_strong_binder(row: Observation) -> bool:
@@ -440,13 +438,14 @@ def _count_corr_groups(
     for y, k in zip(targets, group_keys, strict=True):
         if k is not None:
             by_g.setdefault(k, []).append(float(y))
-    cnt = 0
-    for ys in by_g.values():
-        if len(ys) >= 3:
-            mu = sum(ys) / len(ys)
-            if sum((v - mu) ** 2 for v in ys) >= 1e-6:
-                cnt += 1
-    return cnt
+    return sum(_has_variation(ys) for ys in by_g.values())
+
+
+def _has_variation(values: Sequence[float]) -> bool:
+    if len(values) < 3:
+        return False
+    mean = sum(values) / len(values)
+    return sum((v - mean) ** 2 for v in values) >= 1e-6
 
 
 def _count_lod_groups(
@@ -460,6 +459,280 @@ def _count_lod_groups(
         ho, hl = by_g.get(k, (False, False))
         by_g[k] = (ho or (q == 0), hl or (q < 0))
     return sum(1 for ho, hl in by_g.values() if ho and hl)
+
+
+def _affinity_rank_groups(
+    row: Observation, bounds: tuple[float, float]
+) -> tuple[tuple[Any, ...], tuple[Any, ...]] | None:
+    """One eligibility rule for batch planning, atomic packing and ranking."""
+    if row.endpoint == "affinity_mixed" or row.qualifier != "=" or any(map(math.isfinite, bounds)):
+        return None
+    study = _study_scope_key(row)
+    if not study:
+        return None
+    head = resolve_binding_output_head(row.endpoint, row.assay_method)
+    return (_mhc_bag_identity(row), head, study), (row.peptide, head, study)
+
+
+@dataclass
+class _AffinityColumns:
+    """Indices address the input chunk. Ranking keys align with quantitative targets."""
+
+    indices: list[int] = field(default_factory=list)
+    targets: list[float] = field(default_factory=list)
+    weights: list[float] = field(default_factory=list)
+    qualifiers: list[int] = field(default_factory=list)
+    lower: list[float] = field(default_factory=list)
+    upper: list[float] = field(default_factory=list)
+    within: list[tuple[Any, ...] | None] = field(default_factory=list)
+    across: list[tuple[Any, ...] | None] = field(default_factory=list)
+    binary_indices: list[int] = field(default_factory=list)
+    binary_targets: list[float] = field(default_factory=list)
+    binary_weights: list[float] = field(default_factory=list)
+
+    def append(self, index: int, row: Observation, weight: float) -> None:
+        target = observation_target(row)
+        if row.endpoint == "qualitative_binding":
+            self.binary_indices.append(index)
+            self.binary_targets.append(target)
+            self.binary_weights.append(weight)
+            return
+        bounds = _observation_interval_bounds(row)
+        qualifier = _qualifier_code(row.qualifier)
+        groups = _affinity_rank_groups(row, bounds)
+        self.indices.append(index)
+        self.targets.append(target)
+        self.weights.append(weight)
+        self.qualifiers.append(qualifier)
+        self.lower.append(bounds[0])
+        self.upper.append(bounds[1])
+        self.within.append(groups[0] if groups else None)
+        self.across.append(groups[1] if groups else None)
+
+    def loss(
+        self,
+        mu: torch.Tensor,
+        log_var: torch.Tensor,
+        *,
+        reg_denom: float,
+        qual_denom: float,
+        pair_groups: int,
+        xal_groups: int,
+        pairwise_weight: float,
+        tobit_beta_nll: float,
+    ) -> torch.Tensor | None:
+        """Compute contributions using the full batch's family denominators."""
+        parts: list[torch.Tensor] = []
+        if self.indices and reg_denom > 0.0:
+            idx = torch.tensor(self.indices, dtype=torch.long, device=mu.device)
+            pred = mu.index_select(0, idx)
+            target = mu.new_tensor(self.targets)
+            bounded = any(map(math.isfinite, self.lower)) or any(map(math.isfinite, self.upper))
+            nll = heteroscedastic_tobit_loss(
+                pred,
+                log_var.index_select(0, idx),
+                target,
+                torch.tensor(self.qualifiers, dtype=torch.long, device=mu.device),
+                target_low=mu.new_tensor(self.lower) if bounded else None,
+                target_high=mu.new_tensor(self.upper) if bounded else None,
+                beta_nll=float(tobit_beta_nll),
+            )
+            parts.append(_weighted_sum_over(nll, mu.new_tensor(self.weights), reg_denom))
+            if pairwise_weight > 0.0:
+                for keys, count in ((self.within, pair_groups), (self.across, xal_groups)):
+                    if count:
+                        rank, _ = _pairwise_rank_terms(pred, target, keys)
+                        if rank is not None:
+                            parts.append(float(pairwise_weight) * (rank / float(count)))
+        if self.binary_indices and qual_denom > 0.0:
+            idx = torch.tensor(self.binary_indices, dtype=torch.long, device=mu.device)
+            bce = F.binary_cross_entropy_with_logits(
+                mu.index_select(0, idx), mu.new_tensor(self.binary_targets), reduction="none"
+            )
+            parts.append(_weighted_sum_over(bce, mu.new_tensor(self.binary_weights), qual_denom))
+        return torch.stack(parts).sum() if parts else None
+
+
+def _response_group(row: Observation) -> tuple[Any, ...] | None:
+    if not row.mhc:
+        return None
+    family = row.tcell_track.family if row.tcell_track is not None else row.endpoint
+    key = (_mhc_bag_identity(row), family)
+    study = _study_scope_key(row)
+    return (*key, study) if study else key
+
+
+def _ms_group(row: Observation) -> tuple[str, ...] | None:
+    """Exactly the scope used by both loss paths and the atomic packer."""
+    if row.value is None:
+        return None
+    if row.endpoint.startswith("ms_quantity:"):
+        return (row.source, _row_sample_group_token(row) or row.source, row.endpoint)
+    if row.endpoint in _MS_DETECT_EPS and (row.provenance or {}).get("ms1_intensity_z") is not None:
+        return (row.source,)
+    return None
+
+
+class _Target(NamedTuple):
+    index: int
+    value: float
+    weight: float
+
+
+@dataclass(frozen=True)
+class _MSPlan:
+    detect_weight: float
+    mobility_weight: float
+    correlations: frozenset[tuple[str, ...]]
+    rt_groups: int
+
+    @property
+    def active(self) -> bool:
+        return self.detect_weight > 0 or self.mobility_weight > 0 or bool(self.correlations)
+
+
+@dataclass
+class _MSTargets:
+    """Use full-batch denominators even when evaluating a single chunk."""
+
+    detection: list[_Target] = field(default_factory=list)
+    mobility: list[_Target] = field(default_factory=list)
+    grouped: dict[tuple[str, ...], list[_Target]] = field(default_factory=dict)
+
+    def append(self, index: int, row: Observation, weight: float) -> None:
+        if row.value is None:
+            return
+        group = _ms_group(row)
+        if row.endpoint in _MS_DETECT_EPS:
+            self.detection.append(_Target(index, observation_target(row), weight))
+            if group is None:
+                return
+            target = float((row.provenance or {})["ms1_intensity_z"])
+        else:
+            target = float(row.value)
+        item = _Target(index, target, weight)
+        if row.endpoint == "ms_quantity:ion_mobility":
+            self.mobility.append(item)
+        if group is not None:
+            self.grouped.setdefault(group, []).append(item)
+
+    def plan(self) -> _MSPlan:
+        eligible = frozenset(
+            k for k, group in self.grouped.items() if _has_variation([r.value for r in group])
+        )
+        return _MSPlan(
+            sum(r.weight for r in self.detection),
+            sum(r.weight for r in self.mobility),
+            eligible,
+            sum(_is_rt_group(k) for k in eligible),
+        )
+
+    def loss(self, mu: torch.Tensor, plan: _MSPlan) -> torch.Tensor | None:
+        parts: list[torch.Tensor] = []
+        for items, total, binary in (
+            (self.detection, plan.detect_weight, True),
+            (self.mobility, plan.mobility_weight, False),
+        ):
+            if not items or total <= 0:
+                continue
+            indices, values, weights = zip(*items, strict=True)
+            p = mu[torch.tensor(indices, device=mu.device)]
+            y = mu.new_tensor(values)
+            terms = (
+                F.binary_cross_entropy_with_logits(p, y, reduction="none")
+                if binary
+                else 15.0 * F.smooth_l1_loss(p, y, reduction="none", beta=0.02)
+            )
+            parts.append(_weighted_sum_over(terms, mu.new_tensor(weights), total))
+
+        # Correlation and the RT scale anchor must cover the same eligible runs.
+        correlations: list[torch.Tensor] = []
+        anchors: list[torch.Tensor] = []
+        for key, group in self.grouped.items():
+            if key not in plan.correlations:
+                continue
+            indices, values, _ = zip(*group, strict=True)
+            p = mu.index_select(0, torch.tensor(indices, device=mu.device))
+            correlations.append(_pearson_penalty(p, mu.new_tensor(values)))
+            if _is_rt_group(key):
+                std = p.var(unbiased=False).clamp_min(1e-6).sqrt()
+                anchors.append(p.mean().square() + (std - 1).square())
+        if correlations:
+            parts.append(0.5 * (torch.stack(correlations).sum() / len(plan.correlations)))
+        if anchors:
+            parts.append(0.05 * torch.stack(anchors).sum() / plan.rt_groups)
+        return torch.stack(parts).sum() if parts else None
+
+
+def _is_rt_group(key: tuple[str, ...]) -> bool:
+    return len(key) == 3 and key[-1] == "ms_quantity:retention_time"
+
+
+class _AbundanceTarget(NamedTuple):
+    index: int
+    value: float
+    weight: float
+    qualifier: int
+    group: tuple[Any, ...]
+
+
+@dataclass
+class _AbundanceTargets:
+    """Calibrated, rankable and censored subsets share a single inclusion rule."""
+
+    calibrated: list[_AbundanceTarget] = field(default_factory=list)
+    ranked: list[_AbundanceTarget] = field(default_factory=list)
+    detection: list[_AbundanceTarget] = field(default_factory=list)
+
+    def append(self, index: int, row: Observation, weight: float) -> None:
+        assert row.value is not None
+        item = _AbundanceTarget(
+            index,
+            float(row.value),
+            weight,
+            _qualifier_code(row.qualifier),
+            _quant_abund_group_key(row),
+        )
+        cellular = row.endpoint.startswith("cellular_quantity:")
+        if cellular or (row.provenance or {}).get("calibrated_tobit"):
+            self.calibrated.append(item)
+        if cellular or item.qualifier == 0:
+            self.ranked.append(item)
+        if not cellular:
+            self.detection.append(item)
+
+    def loss(self, mu: torch.Tensor, lv: torch.Tensor, plan: _V8BatchPlan) -> torch.Tensor | None:
+        parts: list[torch.Tensor] = []
+        if self.calibrated and plan.qabund_cal_w > 0:
+            indices, values, weights, quals, _ = zip(*self.calibrated, strict=True)
+            ii = torch.tensor(indices, device=mu.device)
+            terms = heteroscedastic_tobit_loss(
+                mu.index_select(0, ii),
+                lv.index_select(0, ii),
+                mu.new_tensor(values),
+                torch.tensor(quals, device=mu.device, dtype=torch.long),
+            )
+            parts.append(_weighted_sum_over(terms, mu.new_tensor(weights), plan.qabund_cal_w))
+        if self.ranked and (plan.qabund_corr_groups or plan.qabund_rank_groups):
+            ids, y, _, _, keys = zip(*self.ranked, strict=True)
+            p = mu[torch.tensor(ids, device=mu.device)]
+            targets = mu.new_tensor(y)
+            if plan.qabund_corr_groups:
+                corr, _ = _within_study_pearson_terms(p, targets, keys)
+                if corr is not None:
+                    parts.append(corr / plan.qabund_corr_groups)
+            if plan.qabund_rank_groups:
+                rank, _ = _pairwise_rank_terms(p, targets, keys)
+                if rank is not None:
+                    parts.append(0.5 * (rank / plan.qabund_rank_groups))
+        if self.detection and plan.qabund_lod_groups:
+            ids, _, _, quals, keys = zip(*self.detection, strict=True)
+            lod, _ = _implied_lod_margin_terms(
+                mu[torch.tensor(ids, device=mu.device)], quals, keys, margin=0.75
+            )
+            if lod is not None:
+                parts.append(0.5 * (lod / plan.qabund_lod_groups))
+        return torch.stack(parts).sum() if parts else None
 
 
 def _build_v8_plan(
@@ -486,7 +759,7 @@ def _build_v8_plan(
     # tcr_binding strictly via balanced InfoNCE rather than all-positive BCE (prevents +inf drift).
     skip_pos_tcr_bind_bce = bool(has_tcr_infonce and tcr_bind_pos > 0 and tcr_bind_neg == 0)
     aff_reg_w = qual_w = stab_w = proc_w = tap_reg_w = proc_bn_w = proc_bc_w = 0.0
-    elut_w = qabund_cal_w = msdet_w = ms_im_w = tc_w = 0.0
+    elut_w = tc_w = 0.0
     tap_y: list[float] = []
     tap_g: list[tuple[Any, ...] | None] = []
     aff_reg_w_i = aff_reg_w_ii = qual_w_i = qual_w_ii = 0.0
@@ -517,15 +790,8 @@ def _build_v8_plan(
     py_y: list[float] = []
     py_g: list[tuple[Any, ...] | None] = []
 
-    qa_y: list[float] = []
-    qa_g: list[tuple[Any, ...] | None] = []
-    qa_q: list[int] = []
-    qa_lod_g: list[tuple[Any, ...] | None] = []
-
-    ms_y: list[float] = []
-    ms_g: list[tuple[Any, ...] | None] = []
-    ms_rt_y: list[float] = []
-    ms_rt_g: list[tuple[Any, ...] | None] = []
+    abundance = _AbundanceTargets()
+    ms_targets = _MSTargets()
 
     nk_y: list[float] = []
     nk_g: list[tuple[Any, ...] | None] = []
@@ -534,7 +800,7 @@ def _build_v8_plan(
     tc_y: list[float] = []
     tc_g: list[tuple[Any, ...] | None] = []
 
-    for row in rows:
+    for idx, row in enumerate(rows):
         if row.value is None:
             continue
         prov = row.provenance or {}
@@ -543,22 +809,15 @@ def _build_v8_plan(
 
         if ep in _AFFINITY_EPS:
             y_t = observation_target(row)
-            qc = _qualifier_code(row.qualifier)
-            lo_t, hi_t = _observation_interval_bounds(row)
-            has_interval = math.isfinite(lo_t) or math.isfinite(hi_t)
+            groups = _affinity_rank_groups(row, _observation_interval_bounds(row))
             is_c2 = _row_is_class_ii(row)
             aff_reg_w += w
             if is_c2:
                 aff_reg_w_ii += w
             else:
                 aff_reg_w_i += w
-            # Exclude ambiguous affinity_mixed and interval-bounded rows from method-matched
-            # exact pairwise ranking groups!
-            if qc == 0 and ep != "affinity_mixed" and not has_interval:
-                b_head = resolve_binding_output_head(ep, row.assay_method)
-                study = _study_scope_key(row)
-                rg_k = (_mhc_bag_identity(row), b_head, study) if study else None
-                xg_k = (row.peptide, b_head, study) if study else None
+            if groups is not None:
+                rg_k, xg_k = groups
                 aff_y.append(y_t)
                 aff_g.append(rg_k)
                 aff_xal_g.append(xg_k)
@@ -622,49 +881,17 @@ def _build_v8_plan(
                 tap_g.append((row.source, "tap_ic50"))
         elif ep in _ELUTION_EPS:
             elut_w += w
-        elif ep.startswith("cellular_quantity:"):
-            qabund_cal_w += w
-            qa_y.append(float(row.value))
-            qa_g.append(_quant_abund_group_key(row))
-        elif ep.startswith("elution_quantity:"):
-            qc = _qualifier_code(row.qualifier)
-            qgk = _quant_abund_group_key(row)
-            if bool(prov.get("calibrated_tobit")) and row.value is not None:
-                qabund_cal_w += w
-            qa_q.append(qc)
-            qa_lod_g.append(qgk)
-            if qc == 0:
-                qa_y.append(float(row.value))
-                qa_g.append(qgk)
-        elif ep in _MS_DETECT_EPS:
-            msdet_w += w
-            if prov.get("ms1_intensity_z") is not None:
-                ms_y.append(float(prov["ms1_intensity_z"]))
-                ms_g.append((row.source,))
-        elif ep.startswith("ms_quantity:") and row.value is not None:
-            # Strictly MHC-free continuous MS physics (retention_time, ion_mobility, synthetic MS1)
-            gk_ms = (row.source, _row_sample_group_token(row) or row.source, ep)
-            ms_y.append(float(row.value))
-            ms_g.append(gk_ms)
-            if ep == "ms_quantity:ion_mobility":
-                ms_im_w += w
-            elif ep == "ms_quantity:retention_time":
-                ms_rt_y.append(float(row.value))
-                ms_rt_g.append(gk_ms)
+        elif ep.startswith(("cellular_quantity:", "elution_quantity:")):
+            abundance.append(idx, row, w)
+        elif ep in _MS_DETECT_EPS or ep.startswith("ms_quantity:"):
+            ms_targets.append(idx, row, w)
         elif ep in ("tcell_response", "tcr_binding", "tcr_response"):
             if ep == "tcr_binding" and skip_pos_tcr_bind_bce:
                 pass
             else:
                 tc_w += w
-                if row.mhc:
-                    fam = row.tcell_track.family if row.tcell_track is not None else ep
-                    st_k = _study_scope_key(row)
-                    tc_y.append(observation_target(row))
-                    tc_g.append(
-                        (_mhc_bag_identity(row), fam, st_k)
-                        if st_k
-                        else (_mhc_bag_identity(row), fam)
-                    )
+                tc_y.append(observation_target(row))
+                tc_g.append(_response_group(row))
 
         if (
             row.mhc
@@ -684,12 +911,15 @@ def _build_v8_plan(
     yeast_lg = _count_lod_groups(yeast_q, yeast_lod_g)
     stab_pg = _count_eligible_pair_groups(stab_y, stab_g)
     tap_pg = _count_eligible_pair_groups(tap_y, tap_g)
+    qabund_cal_w = sum(r.weight for r in abundance.calibrated)
+    qa_y = [r.value for r in abundance.ranked]
+    qa_g = [r.group for r in abundance.ranked]
     qa_rg = _count_eligible_pair_groups(qa_y, qa_g)
     qa_cg = _count_corr_groups(qa_y, qa_g)
-    qa_lg = _count_lod_groups(qa_q, qa_lod_g)
-    ms_cg = _count_corr_groups(ms_y, ms_g)
-    ms_rg = _count_eligible_pair_groups(ms_y, ms_g)
-    ms_rt_cg = _count_corr_groups(ms_rt_y, ms_rt_g)
+    qa_lg = _count_lod_groups(
+        [r.qualifier for r in abundance.detection], [r.group for r in abundance.detection]
+    )
+    ms = ms_targets.plan()
     nk_rg = _count_eligible_pair_groups(nk_y, nk_g)
     nk_xg = _count_eligible_pair_groups(nk_y, nk_xrec_g)
     nk_cg = _count_corr_groups(nk_y, nk_g)
@@ -712,7 +942,7 @@ def _build_v8_plan(
         active.append("elution")
     if qabund_cal_w > 0.0 or (qa_rg + qa_cg + qa_lg) > 0:
         active.append("quant_abundance")
-    if msdet_w > 0.0 or ms_im_w > 0.0 or (ms_cg + ms_rg) > 0:
+    if ms.active:
         active.append("ms_detect")
     if (nk_rg + nk_xg + nk_cg) > 0:
         active.append("nk_receptor")
@@ -752,10 +982,7 @@ def _build_v8_plan(
         qabund_rank_groups=qa_rg,
         qabund_corr_groups=qa_cg,
         qabund_lod_groups=qa_lg,
-        msdet_w=msdet_w,
-        msdet_corr_groups=ms_cg,
-        ms_im_w=ms_im_w,
-        ms_rt_groups=ms_rt_cg,
+        ms=ms,
         nk_rank_groups=nk_rg,
         nk_xrec_groups=nk_xg,
         nk_corr_groups=nk_cg,
@@ -765,7 +992,7 @@ def _build_v8_plan(
         core_align_n=core_align_n,
         binder_ent_n=binder_ent_n,
         total_cands=total_cands,
-        active_core_fams=tuple(active),
+        family_weights=_family_weights(active, fixed_w),
         fixed_famo_weights=fixed_w,
         split_affinity_by_class=bool(split_affinity_by_class),
         aff_reg_w_i=aff_reg_w_i,
@@ -819,18 +1046,11 @@ def _pack_v8_atomic_microbatches(
                 pid = _parent_bag_key(r)
                 if pid is not None:
                     keys.append(("elut_bag", pid, bm))
-        elif (
-            ep in _AFFINITY_EPS
-            and ep != "affinity_mixed"
-            and r.qualifier == "="
-            and r.value is not None
-            and not any(math.isfinite(x) for x in _observation_interval_bounds(r))
-        ):
-            study = _study_scope_key(r)
-            if study:
-                b_head = resolve_binding_output_head(ep, r.assay_method)
-                keys.append(("aff_r", _mhc_bag_identity(r), b_head, study))
-                keys.append(("aff_x", r.peptide, b_head, study))
+        elif ep in _AFFINITY_EPS and r.value is not None:
+            groups = _affinity_rank_groups(r, _observation_interval_bounds(r))
+            if groups is not None:
+                keys.append(("aff_r", *groups[0]))
+                keys.append(("aff_x", *groups[1]))
         elif ep.startswith("pmhc_quantity:nk_") and r.value is not None:
             rk = ep.split("pmhc_quantity:nk_", 1)[1]
             bm = _mhc_bag_identity(r)
@@ -850,19 +1070,12 @@ def _pack_v8_atomic_microbatches(
             keys.append(("py_s", r.source, str(r.context.enzyme or "none")))
         elif ep in _TAP_QUANT_EPS and r.qualifier == "=" and r.value is not None:
             keys.append(("tap_r", r.source, "tap_ic50"))
-        elif ep in _MS_DETECT_EPS and (r.provenance or {}).get("ms1_intensity_z") is not None:
-            keys.append(("ms_s", r.source))
-        elif ep.startswith("ms_quantity:") and r.value is not None:
-            rg_ms = _row_sample_group_token(r) or r.source
-            keys.append(("msq_s", r.source, rg_ms, ep))
-        elif ep in ("tcell_response", "tcr_binding", "tcr_response") and r.mhc:
-            fam = r.tcell_track.family if r.tcell_track is not None else ep
-            st_k = _study_scope_key(r)
-            keys.append(
-                ("tc_r", _mhc_bag_identity(r), fam, st_k)
-                if st_k
-                else ("tc_r", _mhc_bag_identity(r), fam)
-            )
+        elif ep in _MS_DETECT_EPS or ep.startswith("ms_quantity:"):
+            if (ms_key := _ms_group(r)) is not None:
+                keys.append(("ms", *ms_key))
+        elif ep in ("tcell_response", "tcr_binding", "tcr_response") and r.value is not None:
+            if (tc_key := _response_group(r)) is not None:
+                keys.append(("tc_r", *tc_key))
         for k in keys:
             prev = owner.get(k)
             if prev is None:
@@ -896,25 +1109,25 @@ def _compute_shared_bank_elution_terms(
     elution_listwise_weight: float,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Compute shared-bank negative BCE sum and optional listwise InfoNCE (Phase-A & Phase-B)."""
-    neg_mu = sb_out["neg_obs_logits"].float()
     valid_sb = sb_out["pos_neg_valid"]
-    w_neg_sb = sb_out["pos_neg_weight"].to(dtype=neg_mu.dtype)
+    # Mask before nonlinear operations. Multiplication by zero cannot remove NaNs.
+    neg_mu = sb_out["neg_obs_logits"].float().masked_fill(~valid_sb, 0.0)
+    w_neg_sb = sb_out["pos_neg_weight"].float().masked_fill(~valid_sb, 0.0)
     neg_bce_sb = F.binary_cross_entropy_with_logits(
         neg_mu, torch.zeros_like(neg_mu), reduction="none"
     )
     if neg_focal_gamma > 0.0:
         neg_prob_sb = torch.sigmoid(neg_mu.detach()).clamp_min(1e-4)
         neg_bce_sb = neg_bce_sb * (neg_prob_sb ** float(neg_focal_gamma))
-    valid_f_sb = valid_sb.to(dtype=neg_mu.dtype)
     k_neg_sb = max(1, int(neg_mu.size(1)))
     sb_bce_scale = 8.0 / max(8.0, float(k_neg_sb))
-    neg_bce_sum = (neg_bce_sb * w_neg_sb * valid_f_sb * sb_bce_scale).sum()
+    neg_bce_sum = (neg_bce_sb * w_neg_sb * sb_bce_scale).sum()
     sb_infonce: torch.Tensor | None = None
     if elution_listwise_weight > 0.0:
         has_any_sb = valid_sb.any(dim=1)
         if bool(has_any_sb.any().item()):
             all_logits_sb = torch.cat(
-                [pos_mu.float().unsqueeze(1), neg_mu.masked_fill(~valid_sb, -1e4)],
+                [pos_mu.float().unsqueeze(1), neg_mu.masked_fill(~valid_sb, -torch.inf)],
                 dim=1,
             )
             sel_l = all_logits_sb[has_any_sb].float()
@@ -925,7 +1138,15 @@ def _compute_shared_bank_elution_terms(
     return neg_bce_sum, sb_infonce
 
 
-def _compute_v8_chunk(
+@dataclass(frozen=True)
+class ChunkResult:
+    loss: torch.Tensor
+    metrics: dict[str, float]
+    main_out: dict[str, Any] | None
+    replay_scores: torch.Tensor | None
+
+
+def compute_training_chunk(
     model: PrestoV8,
     rows: Sequence[Observation],
     plan: _V8BatchPlan,
@@ -944,15 +1165,13 @@ def _compute_v8_chunk(
     ms_physics_direct_weight: float = 0.0,
     collated_batch: Any | None = None,
     shared_bank_batch: Any | None = None,
-    sb_scores_out: list[torch.Tensor] | None = None,
     sb_pair_chunk_size: int = 0,
     sb_pres_chunk_size: int = 0,
     sb_cand_budget: int | None = None,
     sb_skip_ckpt_budget: int | None = None,
     execution_plan: TrainingExecutionPlan | None = None,
     return_aux_cache: bool = False,
-    main_out_ref: list[dict[str, Any]] | None = None,
-) -> tuple[torch.Tensor, dict[str, float]]:
+) -> ChunkResult:
     b = model.forward_batch(
         rows,
         receptors=receptors,
@@ -962,27 +1181,14 @@ def _compute_v8_chunk(
         return_aux_cache=return_aux_cache,
         execution_plan=execution_plan,
     )
-    if main_out_ref is not None:
-        main_out_ref.append(b)
+    replay_scores = None
     # Leave dense model activations in AMP, but construct targets and losses in FP32.
     mu: torch.Tensor = b["primary_mu"].float()
     lv: torch.Tensor = b["primary_log_var"].float()
     dev, dt = mu.device, mu.dtype
 
-    aff_i: list[int] = []
-    aff_y: list[float] = []
-    aff_q: list[int] = []
-    aff_lo: list[float] = []
-    aff_hi: list[float] = []
-    aff_pair_elig: list[bool] = []
-    aff_w: list[float] = []
-    aff_c2: list[bool] = []
-    aff_rg: list[tuple[Any, ...] | None] = []
-    aff_xg: list[tuple[Any, ...] | None] = []
-    qual_i: list[int] = []
-    qual_y: list[float] = []
-    qual_w: list[float] = []
-    qual_c2: list[bool] = []
+    affinity = _AffinityColumns()
+    affinity_ii = _AffinityColumns() if plan.split_affinity_by_class else None
 
     y_all_i: list[int] = []
     y_all_q: list[int] = []
@@ -1026,28 +1232,8 @@ def _compute_v8_chunk(
     el_foc: list[bool] = []
     el_obs_i: list[int] = []
 
-    qa_cal_i: list[int] = []
-    qa_cal_y: list[float] = []
-    qa_cal_q: list[int] = []
-    qa_cal_w: list[float] = []
-    qa_rk_i: list[int] = []
-    qa_rk_y: list[float] = []
-    qa_rk_g: list[tuple[Any, ...] | None] = []
-    qa_lod_i: list[int] = []
-    qa_lod_q: list[int] = []
-    qa_lod_g: list[tuple[Any, ...] | None] = []
-
-    ms_i: list[int] = []
-    ms_y: list[float] = []
-    ms_w: list[float] = []
-    msc_i: list[int] = []
-    msc_y: list[float] = []
-    msc_g: list[tuple[Any, ...] | None] = []
-    ms_im_i: list[int] = []
-    ms_im_y: list[float] = []
-    ms_im_w: list[float] = []
-    ms_rt_i: list[int] = []
-    ms_rt_g: list[tuple[Any, ...] | None] = []
+    abundance = _AbundanceTargets()
+    ms_targets = _MSTargets()
 
     nk_i: list[int] = []
     nk_y: list[float] = []
@@ -1076,32 +1262,9 @@ def _compute_v8_chunk(
         w = _row_precision_weight(row)
         ep = row.endpoint
 
-        if ep in _AFFINITY_EPS:
-            y_t = observation_target(row)
-            qc = _qualifier_code(row.qualifier)
-            lo_t, hi_t = _observation_interval_bounds(row)
-            has_interval = math.isfinite(lo_t) or math.isfinite(hi_t)
-            aff_i.append(idx)
-            aff_y.append(y_t)
-            aff_q.append(qc)
-            aff_lo.append(lo_t)
-            aff_hi.append(hi_t)
-            aff_pair_elig.append(qc == 0 and ep != "affinity_mixed" and not has_interval)
-            aff_w.append(w)
-            aff_c2.append(_row_is_class_ii(row))
-            if qc == 0 and ep != "affinity_mixed" and not has_interval:
-                b_head = resolve_binding_output_head(ep, row.assay_method)
-                study = _study_scope_key(row)
-                aff_rg.append((_mhc_bag_identity(row), b_head, study) if study else None)
-                aff_xg.append((row.peptide, b_head, study) if study else None)
-            else:
-                aff_rg.append(None)
-                aff_xg.append(None)
-        elif ep == "qualitative_binding":
-            qual_i.append(idx)
-            qual_y.append(observation_target(row))
-            qual_w.append(w)
-            qual_c2.append(_row_is_class_ii(row))
+        if ep in _AFFINITY_EPS or ep == "qualitative_binding":
+            columns = affinity_ii if affinity_ii is not None and _row_is_class_ii(row) else affinity
+            columns.append(idx, row, w)
         elif ep.startswith("pmhc_quantity:nk_"):
             rk = ep.split("pmhc_quantity:nk_", 1)[1]
             nk_i.append(idx)
@@ -1173,50 +1336,10 @@ def _compute_v8_chunk(
             el_foc.append(ep == "elution_observation")
             if ep == "elution_observation":
                 el_obs_i.append(idx)
-        elif ep.startswith("cellular_quantity:"):
-            qgk = _quant_abund_group_key(row)
-            qa_cal_i.append(idx)
-            qa_cal_y.append(float(row.value))
-            qa_cal_q.append(_qualifier_code(row.qualifier))
-            qa_cal_w.append(w)
-            qa_rk_i.append(idx)
-            qa_rk_y.append(float(row.value))
-            qa_rk_g.append(qgk)
-        elif ep.startswith("elution_quantity:"):
-            qc = _qualifier_code(row.qualifier)
-            qgk = _quant_abund_group_key(row)
-            if bool(prov.get("calibrated_tobit")) and row.value is not None:
-                qa_cal_i.append(idx)
-                qa_cal_y.append(float(row.value))
-                qa_cal_q.append(qc)
-                qa_cal_w.append(w)
-            qa_lod_i.append(idx)
-            qa_lod_q.append(qc)
-            qa_lod_g.append(qgk)
-            if qc == 0:
-                qa_rk_i.append(idx)
-                qa_rk_y.append(float(row.value))
-                qa_rk_g.append(qgk)
-        elif ep in _MS_DETECT_EPS:
-            ms_i.append(idx)
-            ms_y.append(observation_target(row))
-            ms_w.append(w)
-            if prov.get("ms1_intensity_z") is not None:
-                msc_i.append(idx)
-                msc_y.append(float(prov["ms1_intensity_z"]))
-                msc_g.append((row.source,))
-        elif ep.startswith("ms_quantity:") and row.value is not None:
-            gk_ms = (row.source, _row_sample_group_token(row) or row.source, ep)
-            msc_i.append(idx)
-            msc_y.append(float(row.value))
-            msc_g.append(gk_ms)
-            if ep == "ms_quantity:ion_mobility":
-                ms_im_i.append(idx)
-                ms_im_y.append(float(row.value))
-                ms_im_w.append(w)
-            elif ep == "ms_quantity:retention_time":
-                ms_rt_i.append(idx)
-                ms_rt_g.append(gk_ms)
+        elif ep.startswith(("cellular_quantity:", "elution_quantity:")):
+            abundance.append(idx, row, w)
+        elif ep in _MS_DETECT_EPS or ep.startswith("ms_quantity:"):
+            ms_targets.append(idx, row, w)
         elif ep in ("tcell_response", "tcr_binding", "tcr_response"):
             if ep == "tcr_binding" and plan.skip_positive_only_tcr_binding_bce:
                 pass
@@ -1224,16 +1347,7 @@ def _compute_v8_chunk(
                 tc_i.append(idx)
                 tc_y.append(observation_target(row))
                 tc_w.append(w)
-                if row.mhc:
-                    fam = row.tcell_track.family if row.tcell_track is not None else ep
-                    st_k = _study_scope_key(row)
-                    tc_g.append(
-                        (_mhc_bag_identity(row), fam, st_k)
-                        if st_k
-                        else (_mhc_bag_identity(row), fam)
-                    )
-                else:
-                    tc_g.append(None)
+                tc_g.append(_response_group(row))
 
         bc = row_best_q0[idx]
         if (
@@ -1252,90 +1366,26 @@ def _compute_v8_chunk(
     fam_contribs: dict[str, torch.Tensor] = {}
     metric_tensors: dict[str, torch.Tensor] = {}
 
-    # 1. Calibrated Affinity (preserves physical nM units via Heteroscedastic Tobit NLL!)
-    def _build_aff_family(
-        sel_aff: list[int],
-        sel_qual: list[int],
-        reg_denom: float,
-        qual_denom: float,
-        pair_groups: int,
-        xal_groups: int,
-    ) -> torch.Tensor | None:
-        parts: list[torch.Tensor] = []
-        if sel_aff and reg_denom > 0.0:
-            ii = torch.tensor([aff_i[k] for k in sel_aff], dtype=torch.long, device=dev)
-            p, l_v = mu.index_select(0, ii), lv.index_select(0, ii)
-            y = torch.tensor([aff_y[k] for k in sel_aff], device=dev, dtype=dt)
-            q = torch.tensor([aff_q[k] for k in sel_aff], device=dev, dtype=torch.long)
-            w_t = torch.tensor([aff_w[k] for k in sel_aff], device=dev, dtype=dt)
-            has_any_int = any(math.isfinite(aff_lo[k]) or math.isfinite(aff_hi[k]) for k in sel_aff)
-            t_lo = (
-                torch.tensor([aff_lo[k] for k in sel_aff], device=dev, dtype=dt)
-                if has_any_int
-                else None
-            )
-            t_hi = (
-                torch.tensor([aff_hi[k] for k in sel_aff], device=dev, dtype=dt)
-                if has_any_int
-                else None
-            )
-            parts.append(
-                _weighted_sum_over(
-                    heteroscedastic_tobit_loss(
-                        p,
-                        l_v,
-                        y,
-                        q,
-                        target_low=t_lo,
-                        target_high=t_hi,
-                        beta_nll=float(tobit_beta_nll),
-                    ),
-                    w_t,
-                    reg_denom,
-                )
-            )
-            ex_pos = [j for j, k in enumerate(sel_aff) if aff_pair_elig[k]]
-            if quant_pairwise_weight > 0.0 and len(ex_pos) >= 2:
-                ei = torch.tensor(ex_pos, dtype=torch.long, device=dev)
-                pe, ye = p.index_select(0, ei), y.index_select(0, ei)
-                if pair_groups > 0:
-                    rs, rc = _pairwise_rank_terms(pe, ye, [aff_rg[sel_aff[j]] for j in ex_pos])
-                    if rs is not None and rc > 0:
-                        parts.append(float(quant_pairwise_weight) * (rs / float(pair_groups)))
-                if xal_groups > 0:
-                    xs, xc = _pairwise_rank_terms(pe, ye, [aff_xg[sel_aff[j]] for j in ex_pos])
-                    if xs is not None and xc > 0:
-                        parts.append(float(quant_pairwise_weight) * (xs / float(xal_groups)))
-        if sel_qual and qual_denom > 0.0:
-            ii_q = torch.tensor([qual_i[k] for k in sel_qual], dtype=torch.long, device=dev)
-            p_q = mu.index_select(0, ii_q)
-            y_q = torch.tensor([qual_y[k] for k in sel_qual], device=dev, dtype=dt)
-            w_q = torch.tensor([qual_w[k] for k in sel_qual], device=dev, dtype=dt)
-            parts.append(
-                _weighted_sum_over(
-                    F.binary_cross_entropy_with_logits(p_q, y_q, reduction="none"),
-                    w_q,
-                    qual_denom,
-                )
-            )
-        return torch.stack(parts).sum() if parts else None
-
-    if plan.split_affinity_by_class:
-        a1 = _build_aff_family(
-            [k for k, c2 in enumerate(aff_c2) if not c2],
-            [k for k, c2 in enumerate(qual_c2) if not c2],
-            plan.aff_reg_w_i,
-            plan.qual_w_i,
-            plan.aff_pair_groups_i,
-            plan.aff_xal_groups_i,
+    if affinity_ii is not None:
+        a1 = affinity.loss(
+            mu,
+            lv,
+            reg_denom=plan.aff_reg_w_i,
+            qual_denom=plan.qual_w_i,
+            pair_groups=plan.aff_pair_groups_i,
+            xal_groups=plan.aff_xal_groups_i,
+            pairwise_weight=quant_pairwise_weight,
+            tobit_beta_nll=tobit_beta_nll,
         )
-        a2 = _build_aff_family(
-            [k for k, c2 in enumerate(aff_c2) if c2],
-            [k for k, c2 in enumerate(qual_c2) if c2],
-            plan.aff_reg_w_ii,
-            plan.qual_w_ii,
-            plan.aff_pair_groups_ii,
-            plan.aff_xal_groups_ii,
+        a2 = affinity_ii.loss(
+            mu,
+            lv,
+            reg_denom=plan.aff_reg_w_ii,
+            qual_denom=plan.qual_w_ii,
+            pair_groups=plan.aff_pair_groups_ii,
+            xal_groups=plan.aff_xal_groups_ii,
+            pairwise_weight=quant_pairwise_weight,
+            tobit_beta_nll=tobit_beta_nll,
         )
         if a1 is not None:
             fam_contribs["affinity_i"] = a1
@@ -1343,22 +1393,22 @@ def _compute_v8_chunk(
         if a2 is not None:
             fam_contribs["affinity_ii"] = a2
             metric_tensors["loss_affinity_ii"] = a2
-        if a1 is not None or a2 is not None:
-            comb = (
-                0.5 * (a1 + a2)
-                if (a1 is not None and a2 is not None)
-                else (a1 if a1 is not None else a2)
-            )
-            assert comb is not None
-            metric_tensors["loss_affinity"] = comb
+        # Family losses use full-batch denominators. Keep the class average on
+        # that same basis even when a microbatch contains only one class.
+        parts = [a for a in (a1, a2) if a is not None]
+        if parts:
+            n_classes = sum(f in plan.family_weights for f in ("affinity_i", "affinity_ii"))
+            metric_tensors["loss_affinity"] = torch.stack(parts).sum() / n_classes
     else:
-        a_all = _build_aff_family(
-            list(range(len(aff_i))),
-            list(range(len(qual_i))),
-            plan.aff_reg_w,
-            plan.qual_w,
-            plan.aff_pair_groups,
-            plan.aff_xal_groups,
+        a_all = affinity.loss(
+            mu,
+            lv,
+            reg_denom=plan.aff_reg_w,
+            qual_denom=plan.qual_w,
+            pair_groups=plan.aff_pair_groups,
+            xal_groups=plan.aff_xal_groups,
+            pairwise_weight=quant_pairwise_weight,
+            tobit_beta_nll=tobit_beta_nll,
         )
         if a_all is not None:
             fam_contribs["affinity"] = a_all
@@ -1508,8 +1558,7 @@ def _compute_v8_chunk(
                 skip_ckpt_budget=sb_skip_ckpt_budget,
                 execution_plan=execution_plan,
             )
-            if sb_scores_out is not None:
-                sb_scores_out.append(sb_out["pair_max_pres_logit"])
+            replay_scores = sb_out["pair_max_pres_logit"].detach()
             pos_idx_sb = sb_out["pos_row_indices"]
             pos_mu_sb = mu.index_select(0, pos_idx_sb)
             sb_neg_bce_sum, sb_infonce = _compute_shared_bank_elution_terms(
@@ -1540,92 +1589,15 @@ def _compute_v8_chunk(
         fam_contribs["elution"] = e_loss
         metric_tensors["loss_elution"] = e_loss
 
-    # 6. Quantitative Surface Abundance (calibrated copies/cell -> Tobit; peak_area -> scale-free)
-    qa_parts: list[torch.Tensor] = []
-    if qa_cal_i and plan.qabund_cal_w > 0.0:
-        ii = torch.tensor(qa_cal_i, dtype=torch.long, device=dev)
-        qa_parts.append(
-            _weighted_sum_over(
-                heteroscedastic_tobit_loss(
-                    mu.index_select(0, ii),
-                    lv.index_select(0, ii),
-                    torch.tensor(qa_cal_y, device=dev, dtype=dt),
-                    torch.tensor(qa_cal_q, device=dev, dtype=torch.long),
-                ),
-                torch.tensor(qa_cal_w, device=dev, dtype=dt),
-                plan.qabund_cal_w,
-            )
-        )
-    if qa_rk_i:
-        p_q = mu[torch.tensor(qa_rk_i, dtype=torch.long, device=dev)]
-        y_q = torch.tensor(qa_rk_y, device=dev, dtype=dt)
-        if plan.qabund_corr_groups > 0:
-            cs, cc = _within_study_pearson_terms(p_q, y_q, qa_rk_g)
-            if cs is not None and cc > 0:
-                qa_parts.append(cs / float(plan.qabund_corr_groups))
-        if plan.qabund_rank_groups > 0:
-            rs, rc = _pairwise_rank_terms(p_q, y_q, qa_rk_g)
-            if rs is not None and rc > 0:
-                qa_parts.append(0.5 * (rs / float(plan.qabund_rank_groups)))
-    if qa_lod_i and plan.qabund_lod_groups > 0:
-        ls, lc = _implied_lod_margin_terms(
-            mu[torch.tensor(qa_lod_i, dtype=torch.long, device=dev)],
-            qa_lod_q,
-            qa_lod_g,
-            margin=0.75,
-        )
-        if ls is not None and lc > 0:
-            qa_parts.append(0.5 * (ls / float(plan.qabund_lod_groups)))
-    if qa_parts:
-        fam_contribs["quant_abundance"] = torch.stack(qa_parts).sum()
-        metric_tensors["loss_quant_abundance"] = fam_contribs["quant_abundance"]
+    abundance_loss = abundance.loss(mu, lv, plan)
+    if abundance_loss is not None:
+        fam_contribs["quant_abundance"] = abundance_loss
+        metric_tensors["loss_quant_abundance"] = abundance_loss
 
-    # 7. Isolated MHC-Free MS Detectability & Physical MS Properties (MS1, LC-RT, 1/K0 IM)
-    ms_parts: list[torch.Tensor] = []
-    if ms_i and plan.msdet_w > 0.0:
-        p = mu[torch.tensor(ms_i, dtype=torch.long, device=dev)]
-        y = torch.tensor(ms_y, device=dev, dtype=dt)
-        w_t = torch.tensor(ms_w, device=dev, dtype=dt)
-        ms_parts.append(
-            _weighted_sum_over(
-                F.binary_cross_entropy_with_logits(p, y, reduction="none"), w_t, plan.msdet_w
-            )
-        )
-    if msc_i and plan.msdet_corr_groups > 0:
-        p_c = mu[torch.tensor(msc_i, dtype=torch.long, device=dev)]
-        y_c = torch.tensor(msc_y, device=dev, dtype=dt)
-        cs, cc = _within_study_pearson_terms(p_c, y_c, msc_g)
-        if cs is not None and cc > 0:
-            ms_parts.append(0.5 * (cs / float(plan.msdet_corr_groups)))
-    if ms_im_i and plan.ms_im_w > 0.0:
-        # Direct physical 1/K0 supervision (generalizes to unseen runs with recorded OR missing z!)
-        p_im = mu[torch.tensor(ms_im_i, dtype=torch.long, device=dev)].float()
-        y_im = torch.tensor(ms_im_y, device=dev, dtype=torch.float32)
-        w_im = torch.tensor(ms_im_w, device=dev, dtype=torch.float32)
-        im_reg = 15.0 * F.smooth_l1_loss(p_im, y_im, reduction="none", beta=0.02)
-        ms_parts.append(_weighted_sum_over(im_reg, w_im, plan.ms_im_w).to(dtype=dt))
-    if ms_rt_i and plan.ms_rt_groups > 0:
-        # Gentle unit-variance standardized-iRT anchor so RT has a universal run-invariant scale!
-        by_rt_grp: dict[tuple[Any, ...], list[int]] = {}
-        for pos_k, gk in enumerate(ms_rt_g):
-            if gk is not None:
-                by_rt_grp.setdefault(gk, []).append(ms_rt_i[pos_k])
-        rt_anc_terms: list[torch.Tensor] = []
-        for idxs in by_rt_grp.values():
-            if len(idxs) < 3:
-                continue
-            pr = mu[torch.tensor(idxs, dtype=torch.long, device=dev)].float()
-            pr_mean = pr.mean()
-            pr_std = torch.sqrt(pr.var(unbiased=False).clamp_min(1e-6))
-            rt_anc_terms.append(pr_mean.pow(2) + (pr_std - 1.0).pow(2))
-        if rt_anc_terms:
-            ms_parts.append(
-                (0.05 * torch.stack(rt_anc_terms).sum() / float(plan.ms_rt_groups)).to(dtype=dt)
-            )
-    if ms_parts:
-        m_loss = torch.stack(ms_parts).sum()
-        fam_contribs["ms_detect"] = m_loss
-        metric_tensors["loss_ms_detect"] = m_loss
+    ms_loss = ms_targets.loss(mu, plan.ms)
+    if ms_loss is not None:
+        fam_contribs["ms_detect"] = ms_loss
+        metric_tensors["loss_ms_detect"] = ms_loss
 
     # 8. NK Receptor Recognition (scale-free within-receptor + cross-receptor NKG2A vs NKG2C rank!)
     nk_parts: list[torch.Tensor] = []
@@ -1681,25 +1653,9 @@ def _compute_v8_chunk(
 
     # Combine with exact full-batch unified FAMO weights
     total = torch.zeros((), device=dev, dtype=dt)
-    if plan.fixed_famo_weights is not None and plan.active_core_fams:
-        w_map = plan.fixed_famo_weights
-        f_act = [f for f in plan.active_core_fams if f in w_map]
-        f_ext = [f for f in plan.active_core_fams if f not in w_map]
-        w_sum = sum(w_map[f] for f in f_act)
-        if w_sum > 0.0:
-            for f in f_act:
-                if f in fam_contribs:
-                    total = total + (w_map[f] / w_sum) * fam_contribs[f]
-        if f_ext:
-            es = 0.25 / float(len(f_ext))
-            for f in f_ext:
-                if f in fam_contribs:
-                    total = total + es * fam_contribs[f]
-    elif plan.active_core_fams:
-        inv_n = 1.0 / float(len(plan.active_core_fams))
-        for f in plan.active_core_fams:
-            if f in fam_contribs:
-                total = total + inv_n * fam_contribs[f]
+    for family, weight in plan.family_weights.items():
+        if family in fam_contribs:
+            total = total + weight * fam_contribs[family]
 
     if dock_contrib is not None:
         dw = (
@@ -1857,7 +1813,15 @@ def _compute_v8_chunk(
         else []
     )
     metrics: dict[str, float] = {k: float(v) for k, v in zip(m_keys, m_vals, strict=True)}
-    return total, metrics
+    return ChunkResult(total, metrics, b if return_aux_cache else None, replay_scores)
+
+
+def _compute_v8_chunk(
+    model: PrestoV8, rows: Sequence[Observation], plan: _V8BatchPlan, **kwargs: Any
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Keep the two-value interface for standalone loss callers."""
+    result = compute_training_chunk(model, rows, plan, **kwargs)
+    return result.loss, result.metrics
 
 
 def _finalize_aux_metrics(
@@ -1887,88 +1851,13 @@ def compute_v8_fast_peptide_ms_loss(
         return None, {}
     out = model.forward_peptide_ms_batch(rows, collated=collated)
     mu: torch.Tensor = out["primary_mu"].float()
-    dev = mu.device
-    dt = mu.dtype
-
-    ms_i: list[int] = []
-    ms_y: list[float] = []
-    ms_w: list[float] = []
-    msc_i: list[int] = []
-    msc_y: list[float] = []
-    msc_g: list[tuple[Any, ...] | None] = []
-    ms_im_i: list[int] = []
-    ms_im_y: list[float] = []
-    ms_im_w: list[float] = []
-    ms_rt_i: list[int] = []
-    ms_rt_g: list[tuple[Any, ...] | None] = []
-
+    targets = _MSTargets()
     for idx, row in enumerate(rows):
-        if row.value is None:
-            continue
-        ep = row.endpoint
-        w = _row_precision_weight(row)
-        if ep in _MS_DETECT_EPS:
-            ms_i.append(idx)
-            ms_y.append(observation_target(row))
-            ms_w.append(w)
-        elif ep.startswith("ms_quantity:"):
-            gk = (row.source, _row_sample_group_token(row) or row.source, ep)
-            msc_i.append(idx)
-            msc_y.append(float(row.value))
-            msc_g.append(gk)
-            if ep == "ms_quantity:ion_mobility":
-                ms_im_i.append(idx)
-                ms_im_y.append(float(row.value))
-                ms_im_w.append(w)
-            elif ep == "ms_quantity:retention_time":
-                ms_rt_i.append(idx)
-                ms_rt_g.append(gk)
-
-    parts: list[torch.Tensor] = []
-    if ms_i:
-        p = mu[torch.tensor(ms_i, dtype=torch.long, device=dev)]
-        y = torch.tensor(ms_y, device=dev, dtype=dt)
-        w_t = torch.tensor(ms_w, device=dev, dtype=dt)
-        denom = float(sum(ms_w))
-        if denom > 0.0:
-            parts.append(
-                _weighted_sum_over(
-                    F.binary_cross_entropy_with_logits(p, y, reduction="none"), w_t, denom
-                )
-            )
-    if msc_i:
-        p_c = mu[torch.tensor(msc_i, dtype=torch.long, device=dev)]
-        y_c = torch.tensor(msc_y, device=dev, dtype=dt)
-        cs, cc = _within_study_pearson_terms(p_c, y_c, msc_g)
-        if cs is not None and cc > 0:
-            parts.append(0.5 * (cs / float(cc)))
-    if ms_im_i:
-        p_im = mu[torch.tensor(ms_im_i, dtype=torch.long, device=dev)].float()
-        y_im = torch.tensor(ms_im_y, device=dev, dtype=torch.float32)
-        w_im = torch.tensor(ms_im_w, device=dev, dtype=torch.float32)
-        denom_im = float(sum(ms_im_w))
-        if denom_im > 0.0:
-            im_reg = 15.0 * F.smooth_l1_loss(p_im, y_im, reduction="none", beta=0.02)
-            parts.append(_weighted_sum_over(im_reg, w_im, denom_im).to(dtype=dt))
-    if ms_rt_i:
-        by_rt: dict[tuple[Any, ...], list[int]] = {}
-        for pos_k, gk in enumerate(ms_rt_g):
-            if gk is not None:
-                by_rt.setdefault(gk, []).append(ms_rt_i[pos_k])
-        rt_anc: list[torch.Tensor] = []
-        for idxs in by_rt.values():
-            if len(idxs) < 3:
-                continue
-            pr = mu[torch.tensor(idxs, dtype=torch.long, device=dev)].float()
-            pr_mean = pr.mean()
-            pr_std = torch.sqrt(pr.var(unbiased=False).clamp_min(1e-6))
-            rt_anc.append(pr_mean.pow(2) + (pr_std - 1.0).pow(2))
-        if rt_anc:
-            parts.append((0.05 * torch.stack(rt_anc).mean()).to(dtype=dt))
-
-    if not parts:
+        if row.value is not None:
+            targets.append(idx, row, _row_precision_weight(row))
+    loss = targets.loss(mu, targets.plan())
+    if loss is None:
         return None, {}
-    loss = torch.stack(parts).sum()
     return loss, _finalize_aux_metrics(
         {"loss_fast_peptide_ms": loss.detach(), "fast_peptide_ms_n": float(len(rows))},
         defer_metric_sync=defer_metric_sync,

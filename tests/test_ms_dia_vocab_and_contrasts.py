@@ -353,6 +353,9 @@ def test_eval_autocast_no_grad_avoids_inference_tensor_cache_crash() -> None:
         # Poison outer autocast weight cache with inference tensors (same as isolated_assay_eval)
         with torch.inference_mode():
             model.forward_batch([obs], compute_receptors=False)
+        model.train()
+        frozen = next(model.children())
+        frozen.eval()
         rec = evaluate_v6_suites(
             model,
             aff_val=[obs, obs],
@@ -363,6 +366,9 @@ def test_eval_autocast_no_grad_avoids_inference_tensor_cache_crash() -> None:
             step_num=800,
             use_bf16=False,
         )
+    assert model.training and not frozen.training
+    assert rec["ic50_i"] is None  # Constant targets.
+    assert rec["ic50_ii"] is None and rec["hl_rho"] is None  # Absent cohorts.
     assert rec["step"] == 800
     assert "HLA-A*02:01" in rec["groove_geometry"]
     assert rec["q1_enzyme_probe"]

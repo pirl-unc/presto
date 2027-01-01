@@ -22,12 +22,13 @@ import json
 import os
 from pathlib import Path
 import shutil
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Literal, Mapping
 import uuid
 
+from filelock import FileLock
 import numpy as np
 
-CACHE_SCHEMA_VERSION = "hitlist_v2_ipc_cache_v7"
+CACHE_SCHEMA_VERSION = "hitlist_v2_ipc_cache_v8"
 
 
 def resolve_default_pool_cache_dir(volume_root: Path | None = None) -> Path | None:
@@ -202,28 +203,33 @@ def try_load_cached_v2_tables(
         meta = json.loads(complete_p.read_text(encoding="utf-8"))
         if meta.get("schema") != CACHE_SCHEMA_VERSION or meta.get("cache_key") != cache_key:
             return None
-        if bool(meta.get("test_accessed", True)):
+        if meta.get("test_accessed") is not False:
             return None
-        if require_integrity_verified and not bool(meta.get("integrity_verified", False)):
+        if require_integrity_verified and meta.get("integrity_verified") is not True:
             return None
         if expected_manifest_sha256 is not None:
             stored_msha = str(meta.get("manifest_sha256") or "").strip()
             if not stored_msha or stored_msha != str(expected_manifest_sha256).strip():
                 return None
         stream_tables: dict[str, Any] = {}
-        for sname in meta.get("stream_names", ()):
+        for sname in meta["stream_names"]:
             fp = entry_dir / f"stream__{sname}.feather"
             if not fp.is_file():
                 return None
             stream_tables[str(sname)] = feather.read_table(fp, memory_map=True)
         contrasts_table: Any | None = None
-        if bool(meta.get("has_contrasts", False)):
+        if meta["has_contrasts"]:
             cfp = entry_dir / "contrasts.feather"
             if not cfp.is_file():
                 return None
             contrasts_table = feather.read_table(cfp, memory_map=True)
         receipt = dict(meta.get("receipt") or {})
+        counts = receipt.get("stream_row_counts")
+        if counts is not None and counts != {k: v.num_rows for k, v in stream_tables.items()}:
+            return None
         receipt["disk_cache_hit"] = True
+        receipt["disk_cache_written"] = False
+        receipt["disk_cache_status"] = "hit"
         receipt["disk_cache_key"] = cache_key
         return stream_tables, contrasts_table, receipt
     except Exception:
@@ -240,27 +246,56 @@ def save_cached_v2_tables(
     integrity_verified: bool = False,
     manifest_sha256: str | None = None,
 ) -> bool:
-    """Atomically write normalized Arrow stream tables + receipt as LZ4 Feather files."""
-    if cache_dir is None or not cache_key:
-        return False
-    if bool(receipt.get("test_accessed", False)):
-        return False
+    """Return whether a usable entry is available, preserving the public boolean API."""
+    return (
+        publish_cached_v2_tables(
+            cache_dir,
+            cache_key,
+            stream_tables,
+            contrasts_table,
+            receipt,
+            integrity_verified=integrity_verified,
+            manifest_sha256=manifest_sha256,
+        )
+        != "failed"
+    )
+
+
+def publish_cached_v2_tables(
+    cache_dir: Path | None,
+    cache_key: str | None,
+    stream_tables: Mapping[str, Any],
+    contrasts_table: Any | None,
+    receipt: Mapping[str, Any],
+    *,
+    integrity_verified: bool = False,
+    manifest_sha256: str | None = None,
+) -> Literal["written", "reused", "failed"]:
+    """Publish a complete directory, rechecking competitors with the reader's full contract."""
+    if cache_dir is None or not cache_key or receipt.get("test_accessed", False):
+        return "failed"
     root = Path(cache_dir)
     entry_dir = root / cache_key
-    existing_complete = entry_dir / "_COMPLETE.json"
-    if existing_complete.is_file():
-        if not integrity_verified:
-            return True
-        try:
-            old_meta = json.loads(existing_complete.read_text(encoding="utf-8"))
-            if bool(old_meta.get("integrity_verified", False)):
-                return True
-        except Exception:
-            pass
+    digest = manifest_sha256 or receipt.get("manifest_sha256")
+
+    def usable() -> bool:
+        return (
+            try_load_cached_v2_tables(
+                root,
+                cache_key,
+                require_integrity_verified=integrity_verified,
+                expected_manifest_sha256=digest,
+            )
+            is not None
+        )
+
+    stale: Path | None = None
     tmp_dir = root / f".tmp_{cache_key}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
     try:
         import pyarrow.feather as feather
 
+        if usable():
+            return "reused"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         stream_names = sorted(stream_tables.keys())
         for sname in stream_names:
@@ -279,7 +314,7 @@ def save_cached_v2_tables(
         meta = {
             "schema": CACHE_SCHEMA_VERSION,
             "cache_key": cache_key,
-            "manifest_sha256": str(manifest_sha256 or receipt.get("manifest_sha256") or ""),
+            "manifest_sha256": str(digest or ""),
             "test_accessed": False,
             "integrity_verified": bool(integrity_verified),
             "stream_names": stream_names,
@@ -287,18 +322,31 @@ def save_cached_v2_tables(
             "receipt": dict(receipt),
         }
         (tmp_dir / "_COMPLETE.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-        if existing_complete.is_file() and integrity_verified:
-            shutil.rmtree(entry_dir, ignore_errors=True)
-        try:
-            os.replace(tmp_dir, entry_dir)
-        except OSError:
-            # Another concurrent worker won the race and already populated entry_dir
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            return (entry_dir / "_COMPLETE.json").is_file()
-        return True
+        # Serialize just the publication. Never delete the live directory in place:
+        # readers can see a miss during repair, but never a partially written entry.
+        with FileLock(str(root / f".{cache_key}.lock"), timeout=60):
+            if usable():
+                return "reused"
+            if entry_dir.exists():
+                stale = tmp_dir.with_name(f"{tmp_dir.name}.stale")
+                os.replace(entry_dir, stale)
+            try:
+                os.replace(tmp_dir, entry_dir)
+            except OSError:
+                # A writer on another mount may have won. If publication itself failed,
+                # preserve the old entry for readers that require less strict verification.
+                if stale is not None and not entry_dir.exists():
+                    os.replace(stale, entry_dir)
+                    stale = None
+                    return "failed"
+                return "reused" if usable() else "failed"
+        return "written"
     except Exception:
+        return "failed"
+    finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-        return False
+        if stale is not None:
+            shutil.rmtree(stale, ignore_errors=True)
 
 
 def load_or_build_npz_index_cache(
@@ -369,6 +417,7 @@ __all__ = [
     "commit_mounted_cache_dir",
     "compute_hitlist_v2_cache_key",
     "load_or_build_npz_index_cache",
+    "publish_cached_v2_tables",
     "resolve_default_pool_cache_dir",
     "save_cached_v2_tables",
     "try_load_cached_v2_tables",

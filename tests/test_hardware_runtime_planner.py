@@ -668,3 +668,104 @@ def test_h100_pressure_targets_active_workload(bank: bool) -> None:
     else:
         assert cap < 14659
         assert ctrl.sb_skip_ckpt_budget == ctrl.max_safe_sb_skip_ckpt == 0
+
+
+@pytest.mark.parametrize("endpoint", ["retention_time", "ion_mobility"])
+def test_calibration_only_commits_finite_paired_anchors(endpoint: str) -> None:
+    from presto.inference.predictor import Measurement
+
+    model = _small_v8()
+    predictor = PrestoV9Unified(model)
+    calibrate = (
+        predictor.calibrate_run_rt if endpoint == "retention_time" else predictor.calibrate_run_im
+    )
+    peptides = ["SIINFEKL", "GILGFVFTL"]
+    q = Question(endpoint, Measurement(run_id="run"))
+    with patch.object(model, "forward_batch") as forward:
+        forward.return_value = {"primary_mu": torch.tensor([0.0, 2.0])}
+        assert calibrate("run", peptides, [1.0, 7.0]) == pytest.approx((3, 1))
+        for invalid in ("", "  "):
+            with pytest.raises(ValueError, match="run_id"):
+                calibrate(invalid, peptides, [1.0, 7.0])
+        for bad in (math.inf, math.nan, -math.inf):
+            with pytest.raises(ValueError, match="finite observations"):
+                calibrate("run", peptides, [1.0, bad])
+            forward.return_value = {"primary_mu": torch.tensor([0.0, bad])}
+            with pytest.raises(ValueError, match="finite predictions"):
+                calibrate("run", peptides, [1.0, 7.0])
+        forward.return_value = {"primary_mu": torch.tensor([2.0, 2.0])}
+        with pytest.raises(ValueError, match="distinct"):
+            calibrate("run", peptides, [2.0, 10.0])
+        with pytest.raises(ValueError, match="valid raw"):
+            calibrate("run", [peptides[0], ""], [2.0, 10.0])
+        answer = predictor.batch([(Sample("ok", peptides[0]), q)])[0]
+        assert answer.status == "calibrated" and answer.value == pytest.approx(7.0)
+
+
+def test_panel_has_unique_requested_keys_and_batch_preserves_duplicates() -> None:
+    from presto.inference.predictor import Measurement
+
+    predictor = PrestoV9Unified(_small_v8())
+    sample = Sample("one", "SIINFEKL")
+    q1, q2 = [Question("retention_time", Measurement(run_id=k)) for k in ("one", "two")]
+    with patch.object(predictor, "batch") as batch:
+        for second in (q1, q2):
+            with pytest.raises(ValueError, match="batch"):
+                predictor.panel(sample, [q1, second])
+        batch.assert_not_called()
+    results = predictor.panel(sample, [Question("tm"), Question("thermostability")])
+    assert list(results) == ["tm", "thermostability"]
+    assert all(a.status == "missing_context" for a in results.values())
+    with patch.object(
+        predictor.model, "forward_batch", return_value={"primary_mu": torch.tensor([1.0, 2.0])}
+    ):
+        answers = predictor.batch(
+            [(sample, q1), (Sample("missing", ""), q1), (sample, q2)], use_collated=False
+        )
+    assert [a.value for a in answers] == [1.0, None, 2.0]
+
+
+@pytest.mark.parametrize("panel", [False, True])
+@pytest.mark.parametrize(
+    "limit,n,fail_from,expected", [(128, 3, 0, [3, 1, 1, 1]), (6, 9, 6, [6, 3, 1, 1, 1])]
+)
+def test_oom_retry_shrinks_actual_slice_and_preserves_order(panel, limit, n, fail_from, expected):
+    model = _small_v8()
+    predictor = PrestoV9Unified(model)
+    requests = [(Sample(str(i), "SIINFEKL"), Question("retention_time")) for i in range(n)]
+    calls = []
+
+    def evaluate(rows, **kwargs):
+        calls.append(len(rows))
+        ids = [int(r.observation_id) for r in rows]
+        if ids[0] >= fail_from and len(rows) > 1:
+            raise torch.OutOfMemoryError("simulated")
+        if panel:
+            return [{"id": i} for i in ids], {}
+        return {"primary_mu": torch.tensor(ids)}
+
+    def predict(size):
+        if panel:
+            rows = [
+                Observation(
+                    observation_id=str(i),
+                    source="fake",
+                    peptide="SIINFEKL",
+                    endpoint="retention_time",
+                )
+                for i in range(size)
+            ]
+            return [d["id"] for d in model.predict_panel(rows, batch_size=limit)]
+        return [
+            a.value for a in predictor.batch(requests[:size], batch_size=limit, use_collated=False)
+        ]
+
+    method = "_predict_panel_with_batch" if panel else "forward_batch"
+    with patch.object(model, method, side_effect=evaluate):
+        assert predict(n) == list(range(n))
+    assert calls == expected
+    for error, size in [(torch.OutOfMemoryError("single"), 1), (RuntimeError("unrelated"), n)]:
+        with patch.object(model, method, side_effect=error) as broken:
+            with pytest.raises(type(error), match=str(error)):
+                predict(size)
+            broken.assert_called_once()

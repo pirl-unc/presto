@@ -28,14 +28,17 @@ import queue
 import random
 import threading
 import time
-from typing import Any, TypeVar, overload
+from typing import Any, Generic, TypeVar, overload
 
 import numpy as np
+
+from presto.data import sampler_state as snapshot
 
 from ..models.ms_assay import (
     MS_ASSAY_VALUE_ALIASES as _MS_ASSAY_VALUE_ALIASES,
     MS_ASSAY_VOCAB as _MS_ASSAY_VOCAB,
 )
+from .batch_recipe import curriculum_counts
 from .assay_measurement import AXES as _ASSAY_METHOD_AXES
 from .biological_context import split_semicolon_tokens as _split_semicolon_tokens
 from .modular import (
@@ -1703,7 +1706,10 @@ def count_pool_endpoints(pool: ArrowObservationPool) -> Counter[str]:
     return Counter(pool.stats.get("endpoints") or {})
 
 
-class StepPrefetcher:
+_Payload = TypeVar("_Payload")
+
+
+class StepPrefetcher(Generic[_Payload]):
     """Bounded deterministic background CPU prefetcher overlapping sampling with GPU compute.
 
     Executes ``build_fn(step)`` strictly sequentially across ``steps`` on one daemon worker
@@ -1714,14 +1720,14 @@ class StepPrefetcher:
     def __init__(
         self,
         steps: Iterable[int],
-        build_fn: Callable[[int], dict[str, Any]],
+        build_fn: Callable[[int], _Payload],
         *,
         maxsize: int = 2,
         name: str = "presto-cpu-prefetch",
     ) -> None:
         self._steps = list(steps)
         self._build_fn = build_fn
-        self._q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=max(1, int(maxsize)))
+        self._q: queue.Queue[_Payload | None] = queue.Queue(maxsize=max(1, int(maxsize)))
         self._stop = threading.Event()
         self._err: list[BaseException] = []
         self._name = name
@@ -1750,12 +1756,12 @@ class StepPrefetcher:
                     if self._stop.is_set():
                         break
 
-    def __enter__(self) -> StepPrefetcher:
+    def __enter__(self) -> StepPrefetcher[_Payload]:
         self._thread = threading.Thread(target=self._worker, name=self._name, daemon=True)
         self._thread.start()
         return self
 
-    def __iter__(self) -> Iterator[tuple[int, dict[str, Any], float]]:
+    def __iter__(self) -> Iterator[tuple[int, _Payload, float]]:
         for step in self._steps:
             t0 = time.monotonic()
             payload = self._q.get()
@@ -1832,8 +1838,11 @@ class CyclicDeckRegistry:
         entry = self._decks.get(key)
         if entry is None or entry[0] is not seq or len(entry[1]) != n:
             tag = name or f"pool_{len(self._decks)}"
-            restored = self._restored_by_tag.pop(tag, None)
-            if restored is not None and len(restored[0]) == n:
+            restored = self._restored_by_tag.get(tag)
+            if restored is not None:
+                if len(restored[0]) != n:
+                    raise ValueError(f"Deck size mismatch for {tag}")
+                del self._restored_by_tag[tag]
                 perm, pos, total_draws = restored[0].copy(), int(restored[1]), int(restored[2])
             else:
                 perm = np.arange(n, dtype=np.int32)
@@ -1880,8 +1889,9 @@ class CyclicDeckRegistry:
         """Return per-pool draw counts, completed epochs, and exact unique coverage %."""
         out: dict[str, dict[str, float | int]] = {}
         seen_tags: dict[str, int] = {}
-        for _, (seq, _, _, draws, tag) in self._decks.items():
-            n = len(seq)
+        live = ((len(seq), draws, tag) for seq, _, _, draws, tag in self._decks.values())
+        pending = ((len(p), draws, tag) for tag, (p, _, draws) in self._restored_by_tag.items())
+        for n, draws, tag in (*live, *pending):
             if n <= 0:
                 continue
             cnt = seen_tags.get(tag, 0)
@@ -1906,6 +1916,8 @@ class CyclicDeckRegistry:
                 "total_draws": int(total_draws),
             }
         for _, (_, perm, pos, total_draws, tag) in self._decks.items():
+            if tag in decks_by_tag:
+                raise ValueError(f"Duplicate sampler checkpoint key {tag!r}")
             decks_by_tag[tag] = {
                 "n": int(perm.size),
                 "perm": perm.copy(),
@@ -1919,13 +1931,25 @@ class CyclicDeckRegistry:
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         """Restore deck permutations, cursors, and RNG state (#310)."""
-        if "np_rng_state" in state:
-            self._np_rng.bit_generator.state = state["np_rng_state"]
+        rng = snapshot.generator(state)
+        decks = state.get("decks_by_tag")
+        if not isinstance(decks, dict):
+            raise ValueError("Missing sampler decks")
+        restored = {}
+        for tag, d in decks.items():
+            if not isinstance(tag, str) or not tag or not isinstance(d, dict):
+                raise ValueError("Invalid sampler deck")
+            if tag in {"w11_run_obs", "w11_run_lod", "w11_run_all", "elut_ii_curric"}:
+                raise ValueError(
+                    f"Ambiguous legacy deck {tag!r}, cannot recover individual cursors"
+                )
+            n = snapshot.count(d.get("n"))
+            pos = snapshot.count(d.get("pos"))
+            draws = snapshot.count(d.get("total_draws"))
+            restored[tag] = (snapshot.permutation(d.get("perm"), n, pos, draws), pos, draws)
+        self._np_rng = rng
         self._decks.clear()
-        self._restored_by_tag.clear()
-        for tag, d in (state.get("decks_by_tag") or {}).items():
-            perm = np.asarray(d["perm"], dtype=np.int32).copy()
-            self._restored_by_tag[str(tag)] = (perm, int(d["pos"]), int(d.get("total_draws", 0)))
+        self._restored_by_tag = restored
 
 
 class SqrtStratifiedSampler:
@@ -2069,27 +2093,34 @@ class SqrtStratifiedSampler:
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         """Restore stratified bucket decks and coverage masks (#310)."""
-        saved_sizes = [int(x) for x in state.get("bucket_sizes", ())]
-        cur_sizes = [len(b) for b in self._buckets]
-        if saved_sizes != cur_sizes:
-            raise ValueError(
-                f"SqrtStratifiedSampler bucket size mismatch on resume: "
-                f"checkpoint={saved_sizes[:8]} (n={len(saved_sizes)}) vs "
-                f"active={cur_sizes[:8]} (n={len(cur_sizes)})."
-            )
-        if self._decks is not None and state.get("decks") is not None:
-            self._decks.load_state_dict(state["decks"])
-        if "bucket_draws" in state:
-            self._bucket_draws = [int(x) for x in state["bucket_draws"]]
-        if "seen_masks" in state:
-            self._seen_masks = [
-                None if m is None else np.asarray(m, dtype=np.bool_).copy()
-                for m in state["seen_masks"]
-            ]
-        if "seen_unique_counts" in state:
-            self._seen_unique_counts = [int(x) for x in state["seen_unique_counts"]]
-        if self._shared_seen_mask is not None and state.get("shared_seen_mask") is not None:
-            self._shared_seen_mask[:] = np.asarray(state["shared_seen_mask"], dtype=np.bool_)
+        sizes = [len(b) for b in self._buckets]
+        if [snapshot.count(x) for x in snapshot.vector(state, "bucket_sizes", len(sizes))] != sizes:
+            raise ValueError("SqrtStratifiedSampler bucket size mismatch on resume")
+        if state.get("cyclic") is not self._cyclic:
+            raise ValueError("Sampler cyclic mode mismatch")
+        draws, unique, masks = snapshot.coverage(state, sizes, self._cyclic, "bucket_draws")
+        shared = state.get("shared_seen_mask")
+        if self._shared_seen_mask is not None:
+            shared = snapshot.mask(shared, len(self._shared_seen_mask))
+        elif shared is not None:
+            raise ValueError("Unexpected shared sampler mask")
+        decks = state.get("decks")
+        if self._cyclic:
+            if not isinstance(decks, dict):
+                raise ValueError("Missing cyclic bucket decks")
+            registry = CyclicDeckRegistry()
+            registry.load_state_dict(decks)
+            expected = {f"b_{i}": (n, draws[i]) for i, n in enumerate(sizes) if draws[i]}
+            if {
+                k: (v["pool_rows"], v["total_draws"]) for k, v in registry.summary().items()
+            } != expected:
+                raise ValueError("Inconsistent cyclic bucket draws")
+            self._decks = registry
+        elif decks is not None:
+            raise ValueError("Unexpected cyclic bucket decks")
+        self._bucket_draws, self._seen_unique_counts, self._seen_masks = draws, unique, masks
+        if self._shared_seen_mask is not None:
+            self._shared_seen_mask[:] = shared
 
     def sample_blocks(
         self, rng: random.Random, n_req: int, *, block_size: int = 4
@@ -2393,15 +2424,14 @@ def sample_class2_curriculum_stratified(
     start_short_frac: float = 0.65,
 ) -> list[Observation]:
     """Stratified drop-in equivalent of ``sample_class2_curriculum`` matching length ratios."""
-    if len(sampler_short) == 0:
-        return sampler_long.sample(rng, k)
-    if len(sampler_long) == 0:
-        return sampler_short.sample(rng, k)
-    nat_frac = float(len(sampler_short)) / float(len(sampler_short) + len(sampler_long))
-    prog = min(1.0, float(max(0, step)) / float(max(1, warmup_steps)))
-    eff_frac = float(start_short_frac) * (1.0 - prog) + nat_frac * prog
-    n_short = max(0, min(k, int(round(k * eff_frac))))
-    n_long = k - n_short
+    n_short, n_long = curriculum_counts(
+        len(sampler_short),
+        len(sampler_long),
+        k,
+        step=step,
+        warmup_steps=warmup_steps,
+        start_short_frac=start_short_frac,
+    )
     out = sampler_short.sample(rng, n_short)
     out.extend(sampler_long.sample(rng, n_long))
     return out

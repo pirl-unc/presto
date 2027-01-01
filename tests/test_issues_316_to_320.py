@@ -19,6 +19,7 @@ from presto.cli.main import main as cli_main
 from presto.data.hitlist_v2_cache import (
     CACHE_SCHEMA_VERSION,
     compute_hitlist_v2_cache_key,
+    publish_cached_v2_tables,
 )
 from presto.data.hitlist_v2_loader import (
     HitlistV2LoadPolicy,
@@ -230,6 +231,22 @@ def test_issue_316_shared_context_rejects_modified_manifest_and_stale_cache(
     assert fresh.normalization_receipt.get("disk_cache_hit") is False
     assert fresh.total_loaded_rows == 11
 
+    # #339: a rejected marker and a missing stream must each be repaired permanently.
+    for damage in ("marker", "stream"):
+        if damage == "stream":
+            next(bad_entry.glob("stream__*.feather")).unlink()
+            fresh = load_hitlist_v2_release(rel_a, policy=pol, cache_dir=cache_dir)
+        assert fresh.normalization_receipt["disk_cache_written"] is True
+        assert fresh.normalization_receipt["disk_cache_status"] == "written"
+        warm = load_hitlist_v2_release(rel_a, policy=pol, cache_dir=cache_dir)
+        assert warm.normalization_receipt["disk_cache_hit"] is True
+        assert warm.normalization_receipt["disk_cache_written"] is False
+        assert warm.total_loaded_rows == 11
+        assert (
+            warm.normalization_receipt["stream_row_counts"]
+            == fresh.normalization_receipt["stream_row_counts"]
+        )
+
     # Mutating manifest.json on disk after opening shared_ctx must be rejected
     ctx = HitlistV2SharedContext.open(rel_a)
     try:
@@ -392,6 +409,7 @@ def test_issue_318_recover_interrupted_eval_both_windows_and_no_stale_final(
         rng=random.Random(1),
         val_history=[step5_rec],
         pending_eval_step=10,
+        pending_eval_id="attempt-318",
     )
 
     m_res, opt_res = _tiny_model_and_opt()
@@ -405,6 +423,7 @@ def test_issue_318_recover_interrupted_eval_both_windows_and_no_stale_final(
         device=torch.device("cpu"),
         ckpt_meta_out=meta,
     )
+    assert meta["pending_eval_id"] == "attempt-318"
     assert start_step == 10
     pending = determine_pending_eval_step(
         start_step,
@@ -449,6 +468,7 @@ def test_issue_318_recover_interrupted_eval_both_windows_and_no_stale_final(
         save_checkpoint_fn=_save_fn,
         evaluate_fn=_fake_eval,
         already_saved_pending=True,
+        evaluation_id=meta["pending_eval_id"],
     )
     for step_idx in range(start_step + 1, 10 + 1):
         opt_steps.append(step_idx)
@@ -498,6 +518,7 @@ def test_issue_318_recover_interrupted_eval_both_windows_and_no_stale_final(
         rng=random.Random(5),
         val_history=[step5_rec],
         pending_eval_step=10,
+        pending_eval_id="attempt-318",
     )
     val_hist_b = [dict(step5_rec)]
     eval_calls_b: list[int] = []
@@ -509,6 +530,7 @@ def test_issue_318_recover_interrupted_eval_both_windows_and_no_stale_final(
         save_checkpoint_fn=_save_fn,
         evaluate_fn=lambda st: eval_calls_b.append(st) or {"step": st, "score": 0.11},
         already_saved_pending=True,
+        evaluation_id=meta["pending_eval_id"],
     )
     # Recovered persisted step-10 result cleanly without duplicating JSONL or re-evaluating
     assert eval_calls_b == []
@@ -763,3 +785,49 @@ def test_issue_320_checkpoint_readers_reject_unsupported_schema_before_mutation(
     assert st == 10
     loaded_m, _ = load_checkpoint_strict(v1_p, device=torch.device("cpu"))
     assert loaded_m.config.model_version == "9.0"
+
+
+@pytest.mark.parametrize("valid_winner", [True, False])
+def test_cache_publication_verifies_concurrent_winner(tmp_path: Path, valid_winner: bool) -> None:
+    import os
+
+    entry = tmp_path / "key"
+    rename = os.replace
+
+    def concurrent_writer(src: Path, dst: Path) -> None:
+        assert dst == entry
+        rename(src, dst)
+        if not valid_winner:
+            (entry / "stream__s.feather").unlink()
+        raise FileExistsError("lost publication race")
+
+    def publish() -> str:
+        return publish_cached_v2_tables(
+            tmp_path, "key", {"s": pa.table({"a": [1]})}, None, {}, manifest_sha256="digest"
+        )
+
+    with mock.patch("presto.data.hitlist_v2_cache.os.replace", side_effect=concurrent_writer):
+        assert publish() == ("reused" if valid_winner else "failed")
+    assert publish() == ("reused" if valid_winner else "written")
+    assert publish() == "reused"
+    assert not list(tmp_path.glob(".tmp_*"))
+
+
+def test_cache_failed_integrity_upgrade_preserves_original_entry(tmp_path: Path) -> None:
+    import os
+    from presto.data.hitlist_v2_cache import try_load_cached_v2_tables
+
+    data = {"s": pa.table({"row": [1]})}
+    assert publish_cached_v2_tables(tmp_path, "key", data, None, {}) == "written"
+    rename = os.replace
+
+    def fail_publication(src: Path, dst: Path) -> None:
+        if src.name.startswith(".tmp_") and not src.name.endswith(".stale"):
+            raise OSError("publication failed")
+        rename(src, dst)
+
+    with mock.patch("presto.data.hitlist_v2_cache.os.replace", side_effect=fail_publication):
+        status = publish_cached_v2_tables(tmp_path, "key", data, None, {}, integrity_verified=True)
+    assert status == "failed"
+    assert try_load_cached_v2_tables(tmp_path, "key", require_integrity_verified=True) is None
+    assert try_load_cached_v2_tables(tmp_path, "key") is not None

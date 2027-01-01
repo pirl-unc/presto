@@ -129,6 +129,46 @@ def _locate_existing_file(
     return None, None
 
 
+def resolve_embargo_sidecar(
+    explicit_file: str,
+    *,
+    release_dir: Path | None,
+    local_root: Path | None = None,
+    mounted_vol: Path | None = None,
+    fetch_fn: Callable[[str], Path] | None = None,
+    release_export_spec: str = "",
+) -> Path | None:
+    """Resolve explicit files in preflight order. Implicit protection belongs to the release."""
+    explicit = explicit_file.strip()
+    if explicit:
+        path, _ = _locate_existing_file(
+            (explicit,), release_dir=release_dir, local_root=local_root, mounted_vol=mounted_vol
+        )
+        if path is not None:
+            return path
+        remote_name = explicit
+    else:
+        filename = "protected_embargo_peptides.json.gz"
+        if release_dir is not None and (release_dir / filename).is_file():
+            return release_dir / filename
+        if not release_export_spec:
+            return None
+        remote_name = f"{release_export_spec}/{filename}"
+
+    if fetch_fn is not None:
+        try:
+            fetched = fetch_fn(remote_name)
+        except FileNotFoundError:
+            pass
+        else:
+            if fetched.is_file() and fetched.stat().st_size > 0:
+                return fetched
+            raise FileNotFoundError(f"Missing or empty protected embargo sidecar: {remote_name!r}")
+    if explicit:
+        raise FileNotFoundError(f"Explicit --protected-embargo-file not found: {explicit!r}")
+    return None
+
+
 def resolve_release_dir(
     hitlist_export_dir: str,
     *,
@@ -273,19 +313,18 @@ def preflight_hitlist_v2_run(
         "cls2_exact": 0,
     }
     explicit_embargo = str(cfg.run.protected_embargo_file or "").strip()
-    embargo_path: Path | None = None
-    if explicit_embargo:
-        embargo_path, _ = _locate_existing_file(
-            (explicit_embargo,),
+    try:
+        embargo_path = resolve_embargo_sidecar(
+            explicit_embargo,
             release_dir=release_dir,
             local_root=eff_local,
             mounted_vol=mounted_vol,
             fetch_fn=fetch_fn,
+            release_export_spec=release_spec,
         )
-        if embargo_path is None:
-            errors.append(f"Explicit --protected-embargo-file not found: {explicit_embargo!r}")
-    elif release_dir is not None and (release_dir / "protected_embargo_peptides.json.gz").is_file():
-        embargo_path = release_dir / "protected_embargo_peptides.json.gz"
+    except FileNotFoundError as exc:
+        errors.append(str(exc))
+        embargo_path = None
 
     if embargo_path is not None:
         try:
@@ -333,19 +372,21 @@ def format_stream_supervision_status(
     *,
     staged_rows: int,
     drawn_rows: int,
-    supervised_rows: int,
+    supervised_rows: int | None,
     disabled_reason: str | None = None,
 ) -> dict[str, Any]:
     """Derive honest per-stream status from actual loader, sampler, and training counts (#311)."""
     staged = max(0, int(staged_rows))
     drawn = max(0, int(drawn_rows))
-    sup = max(0, int(supervised_rows))
+    sup = None if supervised_rows is None else max(0, int(supervised_rows))
     if disabled_reason:
         status = f"disabled:{disabled_reason}"
     elif staged == 0:
         status = "empty"
     elif drawn == 0:
         status = "staged_not_drawn"
+    elif sup is None:
+        status = "drawn_supervision_unmeasured"
     elif sup == 0:
         status = "drawn_not_supervised"
     else:
@@ -364,6 +405,7 @@ __all__ = [
     "format_stream_supervision_status",
     "parse_comparison_panels_spec",
     "preflight_hitlist_v2_run",
+    "resolve_embargo_sidecar",
     "resolve_external_comparison_panels",
     "resolve_release_dir",
 ]

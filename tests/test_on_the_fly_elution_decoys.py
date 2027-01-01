@@ -391,3 +391,25 @@ def test_shared_bank_hard_mining_exact_logmeanexp_and_cache_handoff(tmp_path: Pa
     assert len(sel_pf) == 32
     # 3 unique alleles * top-6 survivors = exactly 18 full-model probes (vs 3*32=96)!
     assert stats_pf["hnm_probe_pairs"] == 18.0
+
+
+def test_inline_and_fallback_draws_exclude_known_positives_for_any_allele(tmp_path: Path) -> None:
+    sampler = OnTheFlyElutionDecoySampler(
+        proteome_parquet=_make_proteome_parquet(tmp_path / "host.parquet"),
+        k_uniform=1,
+        k_same_protein=2,
+        unified_lengths=(9,),
+    )
+    parent = _make_pos_obs("held", "GILGFVFTL", "I")
+    other = parent.mhc[1]
+    known = {(other.groove1, other.groove2, other.grooves_on_same_chain): frozenset({"L" * 9})}
+    sampler.by_pid["ENSP000000"] = "I" * 30
+    sampler.by_proteome = {sampler.default_proteome: [("other", "I" * 30)]}
+    assert len(sampler.augment_batch([parent], random.Random(10))) == 4
+    rows = sampler.augment_batch([parent], random.Random(10), known_allele_pos_il=known)
+    assert len(rows) == 1
+    sampler.by_proteome = {sampler.default_proteome: [("other", "A" * 30)]}
+    rows = sampler.augment_batch(
+        [parent], random.Random(10), include_uniform_elution=False, known_allele_pos_il=known
+    )
+    assert [row.peptide for row in rows[1:]] == ["A" * 9] * 2

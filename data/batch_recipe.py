@@ -17,7 +17,30 @@ from typing import Any, Generic, TypeVar
 
 import numpy as np
 
+from presto.data import sampler_state as snapshot
+
 _T = TypeVar("_T")
+
+
+def curriculum_counts(
+    n_short: int,
+    n_long: int,
+    requested: int,
+    *,
+    step: int,
+    warmup_steps: int,
+    start_short_frac: float = 0.65,
+) -> tuple[int, int]:
+    """Interpolate from the warmup quota to the actual pool proportions."""
+    if requested <= 0 or n_short + n_long == 0:
+        return 0, 0
+    if n_short == 0 or n_long == 0:
+        return (requested, 0) if n_short else (0, requested)
+    progress = min(1.0, max(0, step) / max(1, warmup_steps))
+    fraction = start_short_frac * (1.0 - progress) + n_short / (n_short + n_long) * progress
+    short = max(0, min(requested, round(requested * fraction)))
+    return short, requested - short
+
 
 # Plain-English canonical stream names (zero cryptic abbreviations).
 CANONICAL_STREAM_NAMES: frozenset[str] = frozenset(
@@ -334,31 +357,30 @@ class StratifiedCyclicPool(Generic[_T]):
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         """Restore exact stratum decks, cursors, and RNG state, failing fast on mismatch (#310)."""
-        saved_sizes = [int(x) for x in state.get("stratum_sizes", ())]
-        if saved_sizes != list(self._stratum_sizes):
+        sizes = self._stratum_sizes
+        if [snapshot.count(x) for x in snapshot.vector(state, "stratum_sizes", len(sizes))] != list(
+            sizes
+        ):
             raise ValueError(
-                f"StratifiedCyclicPool({self.stream_name!r}) stratum size mismatch on resume: "
-                f"checkpoint={saved_sizes[:8]} (n={len(saved_sizes)}) vs "
-                f"active={list(self._stratum_sizes)[:8]} (n={len(self._stratum_sizes)})."
+                f"StratifiedCyclicPool({self.stream_name!r}) stratum size mismatch on resume"
             )
-        if "np_rng_state" in state:
-            self._np_rng.bit_generator.state = state["np_rng_state"]
-        saved_perms = state.get("perms")
-        if saved_perms is not None:
-            self._perms = [
-                None if p is None else np.asarray(p, dtype=np.int32).copy() for p in saved_perms
-            ]
-        if "cursors" in state:
-            self._cursors = [int(x) for x in state["cursors"]]
-        if "stratum_draws" in state:
-            self._stratum_draws = [int(x) for x in state["stratum_draws"]]
-        if "seen_masks" in state:
-            self._seen_masks = [
-                None if m is None else np.asarray(m, dtype=np.bool_).copy()
-                for m in state["seen_masks"]
-            ]
-        if "seen_unique_counts" in state:
-            self._seen_unique_counts = [int(x) for x in state["seen_unique_counts"]]
+        cyclic = self.cyclic_without_replacement
+        if (
+            state.get("stream_name") != self.stream_name
+            or state.get("cyclic_without_replacement") is not cyclic
+        ):
+            raise ValueError("Sampler stream name or cyclic mode mismatch")
+        rng = snapshot.generator(state)
+        draws, unique, masks = snapshot.coverage(state, sizes, cyclic, "stratum_draws")
+        cursors = [snapshot.count(x) for x in snapshot.vector(state, "cursors", len(sizes))]
+        perms = snapshot.vector(state, "perms", len(sizes))
+        for i, n in enumerate(sizes):
+            if cyclic and draws[i]:
+                perms[i] = snapshot.permutation(perms[i], n, cursors[i], draws[i])
+            elif perms[i] is not None or cursors[i]:
+                raise ValueError("Unexpected sampler permutation or cursor")
+        self._np_rng, self._perms, self._cursors = rng, perms, cursors
+        self._stratum_draws, self._seen_unique_counts, self._seen_masks = draws, unique, masks
 
     def coverage_telemetry(self) -> dict[str, float | int | str]:
         """Return exact per-stratum epoch exposure and distinct unique coverage telemetry."""
@@ -456,28 +478,41 @@ class StreamBudgetPlan:
     conflict_reason: str | None = None
     override_applied: bool = False
 
+    def draws_at(self, step: int) -> int:
+        """Resolve this plan at a one-based eligible step."""
+        if self.total_budget is not None and self.eligible_steps:
+            return scheduled_draws_for_step(self.total_budget, self.eligible_steps, step)
+        return self.desired_per_step
+
+
+PRIMARY_STREAMS: tuple[str, ...] = (
+    "class1_elution_ms",
+    "class2_elution_ms",
+    "untyped_elution_ms",
+    "class1_quantitative_affinity",
+    "class1_qualitative_binding",
+    "class2_quantitative_affinity",
+    "class2_qualitative_binding",
+    "peptide_mhc_stability",
+    "class1_tcell_response",
+    "class2_tcell_response",
+    "antigen_processing_cleavage",
+    "bulk_proteomics_digests",
+)
+
 
 @dataclass(frozen=True)
 class BatchRecipe:
     """Declarative multi-stream batch allocation and Step-0 epoch coverage projector."""
 
     streams: tuple[BatchStreamConfig, ...]
-    primary_streams: tuple[str, ...] = (
-        "class1_elution_ms",
-        "class2_elution_ms",
-        "untyped_elution_ms",
-        "class1_quantitative_affinity",
-        "class1_qualitative_binding",
-        "class2_quantitative_affinity",
-        "class2_qualitative_binding",
-        "peptide_mhc_stability",
-        "class1_tcell_response",
-        "class2_tcell_response",
-        "antigen_processing_cleavage",
-        "bulk_proteomics_digests",
-    )
+    primary_streams: tuple[str, ...] = PRIMARY_STREAMS
 
     def __post_init__(self) -> None:
+        if len(set(self.primary_streams)) != len(self.primary_streams) or not set(
+            self.primary_streams
+        ).issubset(PRIMARY_STREAMS):
+            raise ValueError("primary_streams must contain distinct primary stream names")
         names = [s.stream_name for s in self.streams]
         if len(names) != len(set(names)):
             raise ValueError(f"Duplicate stream_name entries in BatchRecipe: {names}")
@@ -783,7 +818,14 @@ class BatchRecipe:
                 elig_steps = default_steps
 
             override_applied = stream_overrides is not None and cfg.stream_name in stream_overrides
-            if (avail is not None and avail <= 0) or (elig_steps is not None and elig_steps <= 0):
+            if (
+                (avail is not None and avail <= 0)
+                or (elig_steps is not None and elig_steps <= 0)
+                or (
+                    cfg.stream_name in PRIMARY_STREAMS
+                    and cfg.stream_name not in self.primary_streams
+                )
+            ):
                 desired_per_step = 0
             elif override_applied:
                 assert stream_overrides is not None
@@ -902,21 +944,7 @@ class BatchRecipe:
             eligible_steps_by_stream=eligible_steps_by_stream,
         )
         eff_step = 1 if step is None else int(step)
-        out: dict[str, int] = {}
-        for name, plan in plans.items():
-            if plan.desired_per_step <= 0:
-                out[name] = 0
-            elif (
-                plan.total_budget is not None
-                and plan.eligible_steps is not None
-                and plan.eligible_steps > 0
-            ):
-                out[name] = scheduled_draws_for_step(
-                    plan.total_budget, plan.eligible_steps, eff_step
-                )
-            else:
-                out[name] = plan.desired_per_step
-        return out
+        return {name: plan.draws_at(eff_step) for name, plan in plans.items()}
 
     def project_epoch_coverage(
         self,

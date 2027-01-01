@@ -3,9 +3,123 @@
 from __future__ import annotations
 
 from collections.abc import Generator
+from dataclasses import dataclass
 from contextlib import contextmanager
+import math
 import random
-from typing import Any, Mapping, Sequence
+import warnings
+from typing import TYPE_CHECKING, Any, Mapping, Sequence, TypeVar
+from ..data.batch_recipe import curriculum_counts
+
+if TYPE_CHECKING:
+    from ..data.arrow_pool import CyclicDeckRegistry, SqrtStratifiedSampler
+    from ..data.modular import Observation
+
+
+def class2_warmup_draws(
+    *, step: int, steps: int, fraction: float, requested: int, available: int
+) -> int:
+    """Use the same capped warmup for stratified and ordinary samplers."""
+    duration = min(300, int(float(fraction) * steps))
+    if requested <= 0 or available < max(32, requested) or step >= duration:
+        return 0
+    share = 0.80 - 0.30 * (step / duration)
+    return min(requested, max(1, round(requested * share)))
+
+
+_Row = TypeVar("_Row")
+
+
+def draw_sequence(
+    rows: Sequence[_Row],
+    count: int,
+    rng: random.Random,
+    *,
+    decks: CyclicDeckRegistry | None,
+    name: str,
+    replacement: bool = False,
+) -> list[_Row]:
+    """Choose the draw policy once. Zero requests never advance the sampler."""
+    if not rows or count <= 0:
+        return []
+    if decks is not None:
+        return decks.draw(rows, count, name=name)
+    if replacement:
+        return [rows[rng.randrange(len(rows))] for _ in range(count)]
+    return rng.sample(rows, min(count, len(rows)))
+
+
+@dataclass(frozen=True)
+class Class2Cohort:
+    """Bind a cohort to stable checkpoint names, independent of sequence identity."""
+
+    name: str
+    rows: Sequence[Observation]
+    short: Sequence[Observation]
+    long: Sequence[Observation]
+    samplers: Mapping[str, SqrtStratifiedSampler] | None
+
+    def draw(
+        self,
+        rng: random.Random,
+        count: int,
+        *,
+        curriculum: bool,
+        step: int,
+        steps: int,
+        decks: CyclicDeckRegistry | None,
+    ) -> list[Observation]:
+        if count <= 0:
+            return []
+
+        def size(part: str, rows: Sequence[Observation]) -> int:
+            if self.samplers is None:
+                return len(rows)
+            return len(self.samplers[f"{self.name}_{part}"])
+
+        def take(part: str, rows: Sequence[Observation], k: int) -> list[Observation]:
+            if not k:
+                return []
+            key = f"{self.name}_{part}"
+            if self.samplers is not None:
+                return self.samplers[key].sample(rng, k)
+            name = "elut_ii_mono" if self.name == "mono" else "elut_ii"
+            return draw_sequence(
+                rows,
+                k,
+                rng,
+                decks=decks,
+                replacement=part != "any",
+                name=name if part == "any" else f"elut_ii_curric/{key}",
+            )
+
+        if curriculum:
+            ns, nl = size("short", self.short), size("long", self.long)
+            if ns and nl:
+                a, b = curriculum_counts(ns, nl, count, step=step, warmup_steps=int(0.4 * steps))
+                return take("short", self.short, a) + take("long", self.long, b)
+        return take("any", self.rows, count)
+
+
+@dataclass(frozen=True)
+class AffinityStream:
+    stream: str
+    deck: str
+    rows: Sequence[Observation]
+    sampler: SqrtStratifiedSampler | None
+    block_size: int | None = None
+
+    def draw(
+        self, rng: random.Random, count: int, decks: CyclicDeckRegistry | None
+    ) -> list[Observation]:
+        if count <= 0:
+            return []
+        if self.sampler is None or not len(self.sampler):
+            return draw_sequence(self.rows, count, rng, decks=decks, name=self.deck)
+        count = min(count, len(self.sampler))
+        if self.block_size is not None:
+            return self.sampler.sample_blocks(rng, count, block_size=self.block_size)
+        return self.sampler.sample(rng, count)
 
 
 def resolve_pool_cap_limits(pool_cap_mode: str, sys_ram_gb: float) -> dict[str, int | None]:
@@ -15,22 +129,13 @@ def resolve_pool_cap_limits(pool_cap_mode: str, sys_ram_gb: float) -> dict[str, 
     Only ``quant_apc`` remains capped on tight-RAM hosts; retired per-shard caps are removed.
     """
     mode = str(pool_cap_mode or "auto").strip().lower()
-    if mode in ("uncapped", "full_uncapped"):
+    if mode in ("uncapped", "full_uncapped", "full", "full_corpus"):
         return {"quant_apc": None}
-    high_ram = (
-        (sys_ram_gb >= 16.0)
-        if mode == "auto"
-        else (mode in ("full", "full_corpus") or sys_ram_gb >= 16.0)
-    )
-    tight_ram = sys_ram_gb < 16.0
-    very_tight_ram = sys_ram_gb < 10.0
-    return {
-        "quant_apc": (
-            None
-            if high_ram
-            else (35_000 if very_tight_ram else (100_000 if tight_ram else 200_000))
-        ),
-    }
+    if not math.isfinite(sys_ram_gb) or sys_ram_gb < 0:
+        raise ValueError("Expected finite nonnegative host RAM in GB")
+    if sys_ram_gb >= 16.0:
+        return {"quant_apc": None}
+    return {"quant_apc": 35_000 if sys_ram_gb < 10.0 else 100_000}
 
 
 def compute_aux_batch_scale(batch_size: int, scale_aux_with_batch_size: bool) -> float:
@@ -38,6 +143,108 @@ def compute_aux_batch_scale(batch_size: int, scale_aux_with_batch_size: bool) ->
     if not scale_aux_with_batch_size:
         return 1.0
     return max(1.0, float(batch_size) / 512.0)
+
+
+def run_subset_counts(observed: int, censored: int, limit: int = 16) -> tuple[int, int]:
+    """Preserve the observed/LOD mix, including underfilled mixed runs."""
+    if min(observed, censored, limit) < 0:
+        raise ValueError("Run subset sizes and limit must be nonnegative")
+    if observed + censored <= limit:
+        return observed, censored
+    if not observed or not censored:
+        return min(observed, limit), min(censored, limit)
+    lod = min(censored, limit, max(2, limit // 4))
+    return min(observed, limit - lod), lod
+
+
+class RunRowSampler:
+    """Sample quantitative MS runs. Track draws in row units, independent of run visits."""
+
+    def __init__(
+        self, runs: Sequence[tuple[Any, Any, Any]], decks: Any, rng: random.Random, *, seed: int
+    ):
+        import numpy as np
+        from presto.data.batch_recipe import StratifiedCyclicPool
+
+        self.runs = runs
+        self.decks = decks
+        self.rng = rng
+        self.order = StratifiedCyclicPool.from_flat(
+            range(len(runs)),
+            stream_name="quantitative_ms_abundance",
+            cyclic_without_replacement=decks is not None,
+            seed=seed,
+        )
+        self.sizes = tuple((len(obs), len(lod)) for _, obs, lod in runs)
+        if any(len(rb) != len(obs) + len(lod) for rb, obs, lod in runs):
+            raise ValueError("Quantitative run subsets must partition each run")
+        self.offsets = np.cumsum([0, *(a + b for a, b in self.sizes)])
+        self.seen = np.zeros(int(self.offsets[-1]), dtype=np.bool_)
+        self.draws = 0
+
+    def __len__(self) -> int:
+        return len(self.runs)
+
+    def __call__(self, n_runs: int = 2, max_per_run: int = 16) -> list[Any]:
+        out = []
+        for i in self.order.sample(self.rng, min(n_runs, len(self))):
+            rb, obs, lod = self.runs[i]
+            start = int(self.offsets[i])
+            if len(rb) <= max_per_run:
+                out.extend(rb)
+                self.seen[start : start + len(rb)] = True
+                continue
+            n_obs, n_lod = run_subset_counts(len(obs), len(lod), max_per_run)
+            parts = (
+                (("obs", obs, n_obs, start), ("lod", lod, n_lod, start + len(obs)))
+                if len(obs) and len(lod)
+                else (("all", rb, max_per_run, start),)
+            )
+            for label, rows, k, offset in parts:
+                if self.decks is None:
+                    idx = self.rng.sample(range(len(rows)), k)
+                else:
+                    idx = self.decks.draw_indices(rows, k, name=f"w11_run_{label}/{i}")
+                self.seen[offset : offset + len(rows)][idx] = True
+                if hasattr(rows, "materialize_indices"):
+                    out.extend(rows.materialize_indices(idx))
+                else:
+                    out.extend(rows[int(j)] for j in idx)
+        self.draws += len(out)
+        return out
+
+    def state_dict(self) -> dict[str, Any]:
+        # The shared deck registry and Python RNG are checkpointed once by the runner.
+        import numpy as np
+
+        return dict(
+            order=self.order.state_dict(),
+            sizes=self.sizes,
+            seen=np.packbits(self.seen),
+            draws=self.draws,
+        )
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        import numpy as np
+        from presto.data.sampler_state import count
+
+        if state.get("sizes") != self.sizes:
+            raise ValueError("Quantitative MS run layout missing or changed on resume")
+        draws = count(state.get("draws"))
+        packed = np.asarray(state.get("seen"))
+        if packed.dtype != np.uint8 or packed.shape != ((len(self.seen) + 7) // 8,):
+            raise ValueError("Invalid quantitative MS coverage mask")
+        seen = np.unpackbits(packed, count=len(self.seen))
+        if int(seen.sum()) > draws:
+            raise ValueError("Inconsistent quantitative MS draws")
+        self.order.load_state_dict(state["order"])
+        self.seen[:] = seen
+        self.draws = draws
+
+    def coverage_telemetry(self) -> dict[str, int]:
+        return dict(
+            total_rows=len(self.seen), total_draws=self.draws, unique_rows_seen=int(self.seen.sum())
+        )
 
 
 class RunnerBatchAllocationConfig:
@@ -77,9 +284,9 @@ class RunnerBatchAllocationConfig:
         "w10_ms1_neg_rows",
         "w10_ms1_pos_rows",
         "w11_phys_all_rows",
-        "w11_phys_bucket_count",
         "w11_run_count",
         "w11_run_row_lengths",
+        "w11_run_subset_sizes",
     )
 
     def __init__(
@@ -108,6 +315,7 @@ class RunnerBatchAllocationConfig:
         qabund_w10_rows: int | None = None,
         w11_run_count: int = 0,
         w11_run_row_lengths: tuple[int, ...] = (),
+        w11_run_subset_sizes: tuple[tuple[int, int], ...] = (),
         w11_phys_all_rows: int | None = None,
         w11_phys_bucket_count: int = 0,
         qad_i_rows: int | None = None,
@@ -145,8 +353,11 @@ class RunnerBatchAllocationConfig:
         self.qabund_w10_rows = qabund_w10_rows
         self.w11_run_count = int(w11_run_count)
         self.w11_run_row_lengths = tuple(w11_run_row_lengths)
+        self.w11_run_subset_sizes = tuple(w11_run_subset_sizes)
         self.w11_phys_all_rows = w11_phys_all_rows
-        self.w11_phys_bucket_count = int(w11_phys_bucket_count)
+        # Constructor compatibility for callers predating the row-based budget.
+        if w11_phys_bucket_count:
+            warnings.warn("w11_phys_bucket_count is obsolete", DeprecationWarning, stacklevel=2)
         self.qad_i_rows = qad_i_rows
         self.qad_ii_rows = qad_ii_rows
         self.suppress_raw_yeast = bool(suppress_raw_yeast)
@@ -160,23 +371,15 @@ class RunnerBatchAllocationConfig:
         self.w10_ms1_neg_rows = max(0, int(w10_ms1_neg_rows))
 
 
+@dataclass(frozen=True, kw_only=True, slots=True)
 class StepStreamAllocation:
-    """Exact per-step stream request counts produced by ``RunnerBatchAllocator``."""
+    """One draw and weighting decision shared by prefetch, training and projections."""
 
-    __slots__ = ("counts", "stage", "step", "sub_counts")
-
-    def __init__(
-        self,
-        *,
-        step: int,
-        stage: dict[str, Any],
-        counts: dict[str, int],
-        sub_counts: dict[str, int],
-    ) -> None:
-        self.step = int(step)
-        self.stage = stage
-        self.counts = counts
-        self.sub_counts = sub_counts
+    step: int
+    stage: dict[str, Any]
+    counts: dict[str, int]
+    sub_counts: dict[str, int]
+    aux_weight_mult: float = 1.0
 
 
 class RunnerBatchAllocator:
@@ -184,7 +387,7 @@ class RunnerBatchAllocator:
 
     Incorporates CLI overrides (``apc_batch_size``, ``tcr_paired_batch_size``,
     ``nested_batch_pairs``, ``quant_allele_diff_*``, ``enzyme_contrast_weight``,
-    ``scale_aux_with_batch_size``), Wave 10/11 flags, progressive curriculum stage gates,
+    ``scale_aux_with_batch_size``), Wave 10/11 flags, auxiliary cadence,
     and run-wide ``max_target_epochs`` Bresenham budgets so projected and actual requests agree.
     """
 
@@ -221,16 +424,26 @@ class RunnerBatchAllocator:
         else:
             self._qabund_w10_rows = 0
         self._w11_run_count = max(0, int(config.w11_run_count))
-        self._w11_run_capped_lens = tuple(
-            min(16, max(0, int(x))) for x in config.w11_run_row_lengths
-        )
+        if config.w11_run_subset_sizes:
+            if len(config.w11_run_subset_sizes) != self._w11_run_count:
+                raise ValueError("Missing quantitative run subsets")
+            self._w11_run_capped_lens = tuple(
+                sum(run_subset_counts(a, b)) for a, b in config.w11_run_subset_sizes
+            )
+        elif len(config.w11_run_row_lengths) == self._w11_run_count and all(
+            0 <= n <= 16 for n in config.w11_run_row_lengths
+        ):
+            self._w11_run_capped_lens = config.w11_run_row_lengths
+        else:
+            self._w11_run_capped_lens = ()
+        self._w11_uniform = len(set(self._w11_run_capped_lens)) == 1
+
         if config.w11_phys_all_rows is not None:
             self._w11_phys_all_rows = max(0, int(config.w11_phys_all_rows))
         else:
             self._w11_phys_all_rows = (
                 self.pool_sizes["ms_retention_time"] + self.pool_sizes["ms_ion_mobility"]
             )
-        self._w11_phys_bucket_count = max(0, int(config.w11_phys_bucket_count))
         if config.qad_i_rows is not None or config.qad_ii_rows is not None:
             self._qad_i_rows = max(0, int(config.qad_i_rows or 0))
             self._qad_ii_rows = max(0, int(config.qad_ii_rows or 0))
@@ -249,16 +462,22 @@ class RunnerBatchAllocator:
             eligible_steps_by_stream=self._eligible_steps_by_stream,
         )
 
+    stage_name = "joint"
+
+    @property
+    def dia_dda_weight(self) -> float:
+        return 0.10 if self.config.use_wave11_shards else 0.0
+
     def stage_for_step(self, step: int) -> dict[str, Any]:
-        """Resolve joint-training stage dictionary for 1-indexed ``step``."""
+        """Return a legacy joint-training stage dictionary for 1-indexed ``step``."""
         if int(step) < 1:
             raise ValueError(f"step must be >= 1, got {step!r}")
         return {
             "stage_id": 0,
-            "stage_name": "joint",
+            "stage_name": self.stage_name,
             "q14_lr_scale": 1.0,
             "ms_dedicated_lr_scale": 1.0,
-            "dia_dda_weight": 0.10 if self.config.use_wave11_shards else 0.0,
+            "dia_dda_weight": self.dia_dda_weight,
             "enable_q0": True,
             "enable_elution": True,
             "enable_wave11_intensity": bool(self.config.use_wave11_shards),
@@ -274,8 +493,7 @@ class RunnerBatchAllocator:
         if cfg.use_wave11_shards and (not cfg.suppress_raw_qms) and self._w11_run_count > 0:
             if not self._w11_run_capped_lens:
                 unproj["quantitative_ms_abundance"] = (
-                    "wave11 run-level sampling draws min(len(run), 16) rows per sampled run; "
-                    "per-run lengths unavailable"
+                    "wave11 observed and censored subset sizes needed; per-run lengths unavailable"
                 )
             elif len(set(self._w11_run_capped_lens)) > 1:
                 unproj["quantitative_ms_abundance"] = (
@@ -294,14 +512,6 @@ class RunnerBatchAllocator:
                 unproj["ms_retention_time"] = reason
                 unproj["ms_ion_mobility"] = reason
         return unproj
-
-    def _recipe_draw_for_elig_step(self, stream_name: str, elig_step: int) -> int:
-        plan = self._recipe_plans.get(stream_name)
-        if plan is None or plan.desired_per_step <= 0:
-            return 0
-        if plan.total_budget is not None and plan.eligible_steps and plan.eligible_steps > 0:
-            return self._scheduled_draws_for_step(plan.total_budget, plan.eligible_steps, elig_step)
-        return plan.desired_per_step
 
     def _cap_aux_draw(
         self,
@@ -323,6 +533,56 @@ class RunnerBatchAllocator:
             return self._scheduled_draws_for_step(eff_budget, max(1, n_elig), s_idx)
         return req
 
+    def _primary_requests(self, step: int) -> dict[str, int]:
+        if not self.config.use_multipass_recipe:
+            return self._legacy_primary_requests()
+        requests = {
+            name: self._recipe_plans[name].draws_at(step)
+            for name in self.recipe.primary_streams
+            if name in self._recipe_plans
+            and (name != "untyped_elution_ms" or self.config.use_untyped_elution_ms)
+        }
+        surplus = max(0, self.batch_size - sum(requests.values()))
+        # Use remaining capacity only for enabled, uncapped ligand streams.
+        refill = [
+            name
+            for name in ("class1_elution_ms", "class2_elution_ms")
+            if requests.get(name, 0) > 0 and self._recipe_plans[name].max_total_draws is None
+        ]
+        for i, name in enumerate(refill):
+            extra = surplus // (len(refill) - i)
+            requests[name] += extra
+            surplus -= extra
+        return requests
+
+    def _legacy_primary_requests(self) -> dict[str, int]:
+        """Preserve the original fractional allocation for non-recipe launches."""
+        cfg = self.config
+        protected = cfg.protected_core_famo
+        e1 = (0.23 if cfg.boost_cls2_ba else 0.25) if protected else 0.22
+        e2 = e1 if protected else (0.22 if cfg.is_v8 else 0.20)
+        q2 = (0.20 if cfg.boost_cls2_ba else 0.16) if protected else (0.14 if cfg.is_v8 else 0.11)
+        fractions = {
+            "class1_elution_ms": e1,
+            "class2_elution_ms": e2,
+            "class1_quantitative_affinity": 0.14 if protected else 0.12,
+            "class1_qualitative_binding": 0.02 if protected else 0.03,
+            "class2_quantitative_affinity": q2,
+            "class2_qualitative_binding": 0.02 if protected else 0.03,
+            "peptide_mhc_stability": 0.08 if protected or not cfg.is_v8 else 0.10,
+            "class1_tcell_response": 0.04 if protected else 0.07,
+            "class2_tcell_response": 0.03 if protected else 0.07,
+        }
+        if cfg.use_untyped_elution_ms and self.pool_sizes["untyped_elution_ms"]:
+            fractions["untyped_elution_ms"] = 0.04
+        if self.pool_sizes["antigen_processing_cleavage"]:
+            fractions["antigen_processing_cleavage"] = (
+                0.03 if protected else (0.06 if cfg.q1_num_buckets >= 5 else 0.04)
+            )
+        draws = {k: max(1, round(self.batch_size * fraction)) for k, fraction in fractions.items()}
+        draws["bulk_proteomics_digests"] = max(1, self.batch_size - sum(draws.values()))
+        return draws
+
     def step_allocation(self, step: int) -> StepStreamAllocation:
         """Compute exact per-stream sampler request counts for 1-indexed ``step``."""
         step_i = int(step)
@@ -340,8 +600,6 @@ class RunnerBatchAllocator:
             "w10_ms1_half": 0,
             "qad_i": 0,
             "qad_ii": 0,
-            "w11_phys_s1_buckets": 0,
-            "w11_phys_s1_per_bucket": 0,
             "mapp_draw": 0,
             "fast_ms_bulk_pos": 0,
             "fast_ms_rt": 0,
@@ -349,134 +607,11 @@ class RunnerBatchAllocator:
             "fast_ms_ms1_half": 0,
         }
 
-        if cfg.use_multipass_recipe:
-            n_elut_i = self._recipe_draw_for_elig_step("class1_elution_ms", step_i)
-            n_elut_ii = self._recipe_draw_for_elig_step("class2_elution_ms", step_i)
-            n_elut_untyped = (
-                self._recipe_draw_for_elig_step("untyped_elution_ms", step_i)
-                if cfg.use_untyped_elution_ms
-                else 0
-            )
-            n_aff_qi = self._recipe_draw_for_elig_step("class1_quantitative_affinity", step_i)
-            n_aff_li = self._recipe_draw_for_elig_step("class1_qualitative_binding", step_i)
-            n_aff_qii = self._recipe_draw_for_elig_step("class2_quantitative_affinity", step_i)
-            n_aff_lii = self._recipe_draw_for_elig_step("class2_qualitative_binding", step_i)
-            n_stab = self._recipe_draw_for_elig_step("peptide_mhc_stability", step_i)
-            n_tc_i = self._recipe_draw_for_elig_step("class1_tcell_response", step_i)
-            n_tc_ii = self._recipe_draw_for_elig_step("class2_tcell_response", step_i)
-            n_proc = self._recipe_draw_for_elig_step("antigen_processing_cleavage", step_i)
-            n_bulk_recipe = self._recipe_draw_for_elig_step("bulk_proteomics_digests", step_i)
-        elif cfg.protected_core_famo:
-            n_elut_i = max(1, int(round(bs * (0.23 if cfg.boost_cls2_ba else 0.25))))
-            n_elut_ii = max(1, int(round(bs * (0.23 if cfg.boost_cls2_ba else 0.25))))
-            n_elut_untyped = (
-                max(1, int(round(bs * 0.04)))
-                if (cfg.use_untyped_elution_ms and avail["untyped_elution_ms"] > 0)
-                else 0
-            )
-            n_aff_qi = max(1, int(round(bs * 0.14)))
-            n_aff_li = max(1, int(round(bs * 0.02)))
-            n_aff_qii = max(1, int(round(bs * (0.20 if cfg.boost_cls2_ba else 0.16))))
-            n_aff_lii = max(1, int(round(bs * 0.02)))
-            n_stab = max(1, int(round(bs * 0.08)))
-            n_tc_i = max(1, int(round(bs * 0.04)))
-            n_tc_ii = max(1, int(round(bs * 0.03)))
-            n_proc = (
-                max(1, int(round(bs * 0.03))) if avail["antigen_processing_cleavage"] > 0 else 0
-            )
-            n_bulk_recipe = (
-                max(16, int(round(bs * 0.02))) if avail["bulk_proteomics_digests"] > 0 else 0
-            )
-        else:
-            n_elut_i = max(1, int(round(bs * 0.22)))
-            n_elut_ii = max(1, int(round(bs * (0.22 if cfg.is_v8 else 0.20))))
-            n_elut_untyped = (
-                max(1, int(round(bs * 0.04)))
-                if (cfg.use_untyped_elution_ms and avail["untyped_elution_ms"] > 0)
-                else 0
-            )
-            n_aff_qi = max(1, int(round(bs * 0.12)))
-            n_aff_li = max(1, int(round(bs * 0.03)))
-            n_aff_qii = max(1, int(round(bs * (0.14 if cfg.is_v8 else 0.11))))
-            n_aff_lii = max(1, int(round(bs * 0.03)))
-            n_stab = max(1, int(round(bs * (0.10 if cfg.is_v8 else 0.08))))
-            n_tc_i = max(1, int(round(bs * 0.07)))
-            n_tc_ii = max(1, int(round(bs * 0.07)))
-            proc_frac = 0.06 if int(cfg.q1_num_buckets) >= 5 else 0.04
-            n_proc = (
-                max(1, int(round(bs * proc_frac)))
-                if avail["antigen_processing_cleavage"] > 0
-                else 0
-            )
-            n_bulk_recipe = 1
-
-        if cfg.use_multipass_recipe:
-            n_bulk = int(n_bulk_recipe)
-            used_prim = (
-                n_elut_i
-                + n_elut_ii
-                + n_elut_untyped
-                + n_aff_qi
-                + n_aff_li
-                + n_aff_qii
-                + n_aff_lii
-                + n_stab
-                + n_tc_i
-                + n_tc_ii
-                + n_proc
-                + n_bulk
-            )
-            surplus = max(0, bs - used_prim)
-            if surplus > 0:
-                e1_plan = self._recipe_plans.get("class1_elution_ms")
-                e2_plan = self._recipe_plans.get("class2_elution_ms")
-                e1_uncapped = e1_plan is None or e1_plan.max_total_draws is None
-                e2_uncapped = e2_plan is None or e2_plan.max_total_draws is None
-                if e1_uncapped and e2_uncapped:
-                    n_elut_i += surplus // 2
-                    n_elut_ii += surplus - (surplus // 2)
-                elif e1_uncapped:
-                    n_elut_i += surplus
-                elif e2_uncapped:
-                    n_elut_ii += surplus
-        else:
-            n_bulk = max(
-                1,
-                bs
-                - n_elut_i
-                - n_elut_ii
-                - n_elut_untyped
-                - n_aff_qi
-                - n_aff_li
-                - n_aff_qii
-                - n_aff_lii
-                - n_stab
-                - n_tc_i
-                - n_tc_ii
-                - n_proc,
-            )
-
-        if float(cfg.enzyme_contrast_weight) > 0.0 and avail["bulk_proteomics_digests"] > 0:
-            n_bulk = max(16, n_bulk)
-
-        counts["class1_elution_ms"] = min(avail["class1_elution_ms"], n_elut_i)
-        counts["class2_elution_ms"] = min(avail["class2_elution_ms"], n_elut_ii)
-        counts["untyped_elution_ms"] = (
-            min(avail["untyped_elution_ms"], n_elut_untyped) if cfg.use_untyped_elution_ms else 0
-        )
-        counts["class1_quantitative_affinity"] = min(
-            avail["class1_quantitative_affinity"], n_aff_qi
-        )
-        counts["class1_qualitative_binding"] = min(avail["class1_qualitative_binding"], n_aff_li)
-        counts["class2_quantitative_affinity"] = min(
-            avail["class2_quantitative_affinity"], n_aff_qii
-        )
-        counts["class2_qualitative_binding"] = min(avail["class2_qualitative_binding"], n_aff_lii)
-        counts["peptide_mhc_stability"] = min(avail["peptide_mhc_stability"], n_stab)
-        counts["class1_tcell_response"] = min(avail["class1_tcell_response"], n_tc_i)
-        counts["class2_tcell_response"] = min(avail["class2_tcell_response"], n_tc_ii)
-        counts["antigen_processing_cleavage"] = min(avail["antigen_processing_cleavage"], n_proc)
-        counts["bulk_proteomics_digests"] = min(avail["bulk_proteomics_digests"], n_bulk)
+        primary = self._primary_requests(step_i)
+        if float(cfg.enzyme_contrast_weight) > 0.0 and "bulk_proteomics_digests" in primary:
+            primary["bulk_proteomics_digests"] = max(16, primary["bulk_proteomics_digests"])
+        for name, requested in primary.items():
+            counts[name] = min(avail[name], requested)
 
         # MAPP proteasome degradomics is owned by the allocator and works even when
         # independent antigen_processing_cleavage is empty (#309).
@@ -501,7 +636,7 @@ class RunnerBatchAllocator:
 
         # Auxiliary streams gated by configured CLI overrides + multipass epoch caps
         if run_aux_step and avail["paired_tcr_recognition"] > 0:
-            n_tp = max(1, int(round(int(cfg.tcr_paired_batch_size) * aux_scale)))
+            n_tp = max(0, int(round(int(cfg.tcr_paired_batch_size) * aux_scale)))
             n_tp = self._cap_aux_draw(
                 "paired_tcr_recognition",
                 min(avail["paired_tcr_recognition"], n_tp),
@@ -531,7 +666,7 @@ class RunnerBatchAllocator:
             sub_counts["w11_runs"] = min(self._w11_run_count, max(2, int(round(2 * aux_scale))))
         w11_rows_exact = 0
         if sub_counts["w11_runs"] > 0 and self._w11_run_capped_lens:
-            if len(set(self._w11_run_capped_lens)) == 1:
+            if self._w11_uniform:
                 w11_rows_exact = sub_counts["w11_runs"] * self._w11_run_capped_lens[0]
         counts["quantitative_ms_abundance"] = sub_counts["qabund_w10"] + w11_rows_exact
 
@@ -553,16 +688,11 @@ class RunnerBatchAllocator:
             )
             counts["pdb_crystal_registers"] = min(avail["pdb_crystal_registers"], n_pdb)
         if run_aux_step and avail["apc_perturbation_contrasts"] > 0:
-            n_apc = max(1, int(round(int(cfg.apc_batch_size) * aux_scale)))
+            n_apc = max(0, int(round(int(cfg.apc_batch_size) * aux_scale)))
             counts["apc_perturbation_contrasts"] = min(avail["apc_perturbation_contrasts"], n_apc)
 
         # Pair / contrast streams
-        if (
-            run_aux_step
-            and cfg.use_wave11_shards
-            and avail["paired_dia_vs_dda_ms"] > 0
-            and float(stg["dia_dda_weight"]) > 0.0
-        ):
+        if run_aux_step and self.dia_dda_weight > 0.0 and avail["paired_dia_vs_dda_ms"] > 0:
             n_diadda = max(1, int(round(64 * aux_scale)))
             counts["paired_dia_vs_dda_ms"] = min(avail["paired_dia_vs_dda_ms"], n_diadda)
         if (
@@ -570,7 +700,7 @@ class RunnerBatchAllocator:
             and float(cfg.nested_consistency_weight) > 0.0
             and avail["class2_nested_set_pairs"] > 0
         ):
-            n_nested = max(1, int(round(int(cfg.nested_batch_pairs) * aux_scale)))
+            n_nested = max(0, int(round(int(cfg.nested_batch_pairs) * aux_scale)))
             counts["class2_nested_set_pairs"] = min(avail["class2_nested_set_pairs"], n_nested)
         if run_aux_step and float(cfg.quant_allele_diff_weight) > 0.0:
             if self._qad_i_rows > 0 and int(cfg.quant_allele_diff_pairs_i) > 0:
@@ -624,6 +754,7 @@ class RunnerBatchAllocator:
             stage=stg,
             counts=counts,
             sub_counts=sub_counts,
+            aux_weight_mult=float(min(aux_k, 4)) if run_aux_step else 0.0,
         )
 
     def project_epoch_coverage(
@@ -874,7 +1005,7 @@ def sample_auxiliary_streams_for_step(
 ) -> dict[str, list[Any]]:
     """Execute all auxiliary & pair stream draws strictly from a ``StepStreamAllocation`` (#256).
 
-    Never calls ``.sample()`` on streams allocated 0 draws (including stage-gated auxiliaries),
+    Never calls ``.sample()`` on streams allocated 0 draws (including skipped auxiliary steps),
     guaranteeing exact equality between projected and realized sampler requests.
     """
     c = alloc.counts
@@ -905,12 +1036,13 @@ def sample_auxiliary_streams_for_step(
     if w11_run_sampler is not None and sc.get("w11_runs", 0) > 0:
         raw_aux.extend(w11_run_sampler(n_runs=int(sc["w11_runs"]), max_per_run=16))
 
-    if sc.get("w11_phys_s1_buckets", 0) > 0 and w11_phys_buckets:
-        n_b = min(int(sc["w11_phys_s1_buckets"]), len(w11_phys_buckets))
-        per_b = max(1, int(sc.get("w11_phys_s1_per_bucket", 16)))
-        for pb in rng.sample(w11_phys_buckets, n_b):
-            raw_aux.extend(rng.sample(pb, min(per_b, len(pb))))
-    elif sc.get("w11_phys_all", 0) > 0 and w11_phys_all_pool is not None:
+    if w11_phys_buckets:
+        warnings.warn(
+            "w11_phys_buckets is obsolete. Pass the combined or balanced pools.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+    if sc.get("w11_phys_all", 0) > 0 and w11_phys_all_pool is not None:
         raw_aux.extend(w11_phys_all_pool.sample(rng, int(sc["w11_phys_all"])))
     else:
         if w11_rt_pool is not None and c.get("ms_retention_time", 0) > 0:

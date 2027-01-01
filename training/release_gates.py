@@ -28,6 +28,7 @@ import numpy as np
 from sklearn.metrics import roc_auc_score
 import torch
 
+from .validation import evaluation_mode, score_rows
 from ..data.modular import Component, Context, Exposure, MHCInput, Observation
 
 
@@ -78,9 +79,7 @@ def run_mechanistic_audit(
     chunk_size: int = 256,
 ) -> dict[str, Any]:
     """Run fast GPU/CPU Gate 3 & Gate 4 mechanistic audits on a ``PrestoV6`` model."""
-    was_training = model.training
-    model.eval()
-    try:
+    with evaluation_mode(model):
         # 1. Pure sequence-only class-label invariance across Q0, Q3, Q4, AND Q5 (Codex 4D / #215)
         # Run each mhc_class label in an isolated forward_batch so sequence-pair deduplication
         # can never mask accidental class-label branching inside any module.
@@ -422,8 +421,6 @@ def run_mechanistic_audit(
             "tcell_functional_separation": tcell_rank_corrs,
             "flank_missingness_shortcut": flank_canary,
         }
-    finally:
-        model.train(was_training)
 
 
 def _safe_auroc(y: np.ndarray, s: np.ndarray) -> float | None:
@@ -449,17 +446,7 @@ def evaluate_q1_direct_cleavage(
     valid = [r for r in rows if r.value is not None and len(r.peptide) >= 5]
     if not valid:
         return {}
-    was_training = model.training
-    model.eval()
-    try:
-        preds: list[np.ndarray] = []
-        for i in range(0, len(valid), chunk_size):
-            sub = valid[i : i + chunk_size]
-            b = model.forward_batch(sub, compute_receptors=False)
-            preds.append(b["primary_values"].float().cpu().numpy())
-        scores = np.concatenate(preds)
-    finally:
-        model.train(was_training)
+    scores = score_rows(model, valid, batch_size=chunk_size)
 
     by_bin: dict[str, list[tuple[int, float]]] = {}
     by_quant: dict[str, list[tuple[float, float]]] = {}
@@ -546,9 +533,7 @@ def evaluate_cross_species_suite(
     if not valid:
         return {}
     valid_zf = [_strip_observation_flanks(r) for r in valid]
-    was_training = model.training
-    model.eval()
-    try:
+    with evaluation_mode(model):
 
         def _score_rows(
             batch_rows: Sequence[Observation],
@@ -569,8 +554,6 @@ def evaluate_cross_species_suite(
 
         s_pres_raw, s_phys_raw, s_ms_raw = _score_rows(valid)
         s_pres_zf, s_phys_zf, s_ms_zf = _score_rows(valid_zf)
-    finally:
-        model.train(was_training)
 
     by_cohort: dict[str, list[int]] = {}
     for idx, row in enumerate(valid):

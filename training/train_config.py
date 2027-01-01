@@ -11,12 +11,14 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields, replace
+import math
 from typing import Any
 
 from ..models.config import (
     MODEL_SIZE_PRESETS,
     PrestoConfig,
     _SIZE_PRESET_ALIASES,
+    _STAGE_TYPES,
 )
 
 
@@ -192,49 +194,33 @@ RETIRED_TRAIN_FLAGS: dict[str, str] = {
     ),
 }
 
-# Model-knob flat runner key -> PrestoConfig.with_updates(...) key
-_RUNNER_MODEL_FIELD_MAP: dict[str, str] = {
-    "d_model": "d_model",
-    "n_layers": "n_layers",
-    "n_heads": "n_heads",
-    "d_ff": "d_ff",
-    "d_ctx": "d_ctx",
-    "max_length": "max_length",
-    "dropout": "dropout",
-    "sequence_pos_encoding": "sequence_pos_encoding",
-    "conformer_kernel_size": "conformer_kernel_size",
-    "use_qk_norm": "use_qk_norm",
-    "use_rmsnorm": "use_rmsnorm",
-    "groove_grid_mode": "groove_grid_mode",
-    "pfr_pos_mode": "pfr_pos_mode",
-    "groove_3d_contact_bias": "groove_3d_contact_bias",
-    "direct_bilinear_rank": "direct_bilinear_rank",
-    "boltzmann_kd_residual_bound": "boltzmann_kd_residual_bound",
-    "half_life_kinetic_residual_bound": "half_life_kinetic_residual_bound",
-    "thermodynamic_thermal_anchor": "thermodynamic_thermal_anchor",
-    "thermal_residual_bound": "thermal_residual_bound",
-    "groove_topology_dropout_p": "groove_topology_dropout_p",
-    "aff_fluor_open_bound": "aff_fluor_open_bound",
-    "mod_bound": "mod_bound",
-    "use_mechanistic_erap_module": "use_mechanistic_erap_module",
-    "erap_max_precursor_ext": "erap_max_precursor_ext",
-    "flank_window": "flank_window",
-    "bag_agg_mode": "bag_agg_mode",
-    "register_preserving_presentation": "register_preserving_presentation",
-    "pres_wt_delta_bound": "pres_wt_delta_bound",
-    "loading_half_max_kd_nm_init": "loading_half_max_kd_nm_init",
-    "ms_encoder_mode": "ms_encoder_mode",
-    "charge_dropout_p": "charge_dropout_p",
-    "core_relative_recognition": "core_relative_recognition",
-    "tcr_pep_surface_mode": "tcr_pep_surface_mode",
-    "n_tcr_slots": "n_tcr_slots",
-}
-
 
 def _reject_retired_or_unknown(key: str) -> None:
     if key in RETIRED_TRAIN_FLAGS:
         raise ValueError(f"Retired training parameter {key!r}: {RETIRED_TRAIN_FLAGS[key]}")
     raise ValueError(f"Unknown TrainConfig parameter {key!r}")
+
+
+def _checked_scalars(section: str, value: Any, section_type: type[Any]) -> Any:
+    """Match the CLI's scalar schema. Accept JSON integers for floats and store them as floats."""
+    if not isinstance(value, section_type):
+        raise TypeError(
+            f"Expected {section_type.__name__} for {section}, got {type(value).__name__}"
+        )
+    updates: dict[str, float] = {}
+    for f in fields(value):
+        expected = type(f.default)
+        raw = getattr(value, f.name)
+        if expected is float and type(raw) is int:
+            raw = updates[f.name] = float(raw)
+        if type(raw) is not expected:
+            raise TypeError(
+                f"Invalid TrainConfig field {section}.{f.name}: expected {expected.__name__}, "
+                f"got {type(raw).__name__}"
+            )
+        if expected is float and not math.isfinite(raw):
+            raise ValueError(f"Invalid TrainConfig field {section}.{f.name}: expected finite float")
+    return replace(value, **updates) if updates else value
 
 
 @dataclass(frozen=True)
@@ -246,6 +232,20 @@ class TrainConfig:
     optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
     sampling: SamplingConfig = field(default_factory=SamplingConfig)
     losses: LossWeightsConfig = field(default_factory=LossWeightsConfig)
+
+    def __post_init__(self) -> None:
+        for name, cls in _TRAIN_SECTION_TYPES.items():
+            object.__setattr__(self, name, _checked_scalars(name, getattr(self, name), cls))
+        if not isinstance(self.model, PrestoConfig):
+            raise TypeError("Expected PrestoConfig for model")
+        stages = {}
+        for name, cls in _STAGE_TYPES.items():
+            stage = getattr(self.model, name)
+            checked = _checked_scalars(f"model.{name}", stage, cls)
+            if checked is not stage:
+                stages[name] = checked
+        if stages:
+            object.__setattr__(self, "model", replace(self.model, **stages))
 
     @classmethod
     def preset(cls, size: str = "M", **overrides: Any) -> TrainConfig:
@@ -385,11 +385,11 @@ class TrainConfig:
                 "Pass at most one of --resume-from (full continuation) or "
                 "--warm-start-from (weights-only)."
             )
-        if int(self.run.steps) < 1:
+        if self.run.steps < 1:
             raise ValueError(f"--steps must be >= 1, got {self.run.steps!r}")
-        if int(self.run.batch_size) < 1:
+        if self.run.batch_size < 1:
             raise ValueError(f"--batch-size must be >= 1, got {self.run.batch_size!r}")
-        if int(self.run.eval_every_steps) < 1:
+        if self.run.eval_every_steps < 1:
             raise ValueError(
                 f"--eval-every-steps must be >= 1 (positive evaluation interval required), "
                 f"got {self.run.eval_every_steps!r}"
@@ -401,7 +401,7 @@ class TrainConfig:
                     "primary_stratify_mode must be 'exogenous' or 'legacy', "
                     f"got {self.sampling.primary_stratify_mode!r}"
                 )
-        if int(self.sampling.exact_ligand_batch_size) < 0:
+        if self.sampling.exact_ligand_batch_size < 0:
             raise ValueError(
                 f"--exact-ligand-batch-size must be >= 0, "
                 f"got {self.sampling.exact_ligand_batch_size!r}"
@@ -410,7 +410,7 @@ class TrainConfig:
             if (
                 self.sampling.use_shared_bank_negatives
                 or self.sampling.pool_cap_mode != "uncapped"
-                or int(self.sampling.k_hard_cls2_max) >= 0
+                or self.sampling.k_hard_cls2_max >= 0
                 or (
                     self.sampling.k_uniform_decoys,
                     self.sampling.k_uniform_final_decoys,
@@ -427,14 +427,16 @@ class TrainConfig:
     @classmethod
     def from_runner_kwargs(cls, kwargs: Mapping[str, Any]) -> TrainConfig:
         """Construct a validated ``TrainConfig`` from flat runner kwargs (strict)."""
-        size = str(kwargs.get("size_preset") or "M")
+        size = kwargs.get("size_preset", "M")
+        if not isinstance(size, str):
+            raise TypeError(f"Invalid run.size_preset: expected str, got {type(size).__name__}")
         base = cls.preset(size)
         updates: dict[str, Any] = {}
         dim_keys = {"d_model", "n_layers", "n_heads", "d_ff", "d_ctx"}
         for k, v in kwargs.items():
             if k == "size_preset":
                 continue
-            if k in dim_keys and isinstance(v, int) and v <= 0:
+            if k in dim_keys and type(v) is int and v <= 0:
                 continue  # 0 means inherit from size_preset
             if k == "bilinear_lr_mult" and v is None:
                 updates[k] = 0.0

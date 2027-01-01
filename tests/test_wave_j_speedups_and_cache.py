@@ -742,6 +742,7 @@ def test_aux_every_k_steps_skips_off_cadence_contrast_draws() -> None:
     rng = random.Random(11)
     for s in range(1, 13):
         a_s = alloc.step_allocation(s)
+        assert a_s.aux_weight_mult == (4.0 if s in (1, 5, 9) else 0.0)
         run_aux = ((s - 1) % 4) == 0
         out = sample_auxiliary_streams_for_step(
             a_s,

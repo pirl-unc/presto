@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
   "torch>=2.1.0",
+  "filelock>=3",
   "numpy>=1.24.0",
   "pyarrow>=14.0.0",
   "orjson>=3.9.0",
@@ -96,6 +97,10 @@ version = {attr = "presto.__version__"}
 # worked, because `ruff check` kept reporting clean. Removed rather than
 # reconciled: two configs where one is silently dead is worse than a narrow
 # config that is honest about its scope.
+
+# Keep uv's optional Hitlist dependency on the source used by pip in requirements-ci.txt.
+[tool.uv.sources]
+hitlist = { git = "https://github.com/pirl-unc/hitlist.git", rev = "e365a9df7ce0becf0c15b076d437bd022f5f9b2a" }
 
 [tool.ty.environment]
 python-version = "3.11"

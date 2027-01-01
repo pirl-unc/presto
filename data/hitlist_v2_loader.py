@@ -41,7 +41,6 @@ import warnings
 import numpy as np
 
 from .arrow_pool import (
-    ArrowObservationPool,
     _is_canonical_aa_seq,
     audit_unmapped_hitlist_ms_assay_tokens,
     convert_measurement_to_canonical,
@@ -60,7 +59,7 @@ from .corpus_loader import (
     _normalize_split_request,
 )
 from .ectodomain import ensure_4domain_mhc
-from .hitlist_normalizer import HitlistMSProtocolNormalizer, PeptideFlankHydrator
+from .hitlist_normalizer import HitlistMSProtocolNormalizer
 from .modular import MHCInput
 from .source_expression_enrichment import SourceExpressionIndex
 
@@ -1170,6 +1169,7 @@ def _join_samples_columns(
 
 _CONTRAST_ARM_B_JOIN_COLS: tuple[str, ...] = (
     "mhc_ids",
+    "species_mhc",
     "active_machinery",
     "absent_machinery",
     "cytokines",
@@ -1734,6 +1734,48 @@ def _classify_mhc_class_array(
     return has_mhc, is_cls2
 
 
+def _assemble_v2_export(
+    ctx: HitlistV2SharedContext,
+    tables: Mapping[str, Any],
+    contrasts: Any | None,
+    receipt: dict[str, Any],
+    *,
+    stream_postprocess: Mapping[str, Any] | None,
+    test_accessed: bool,
+) -> HitlistUnifiedExport:
+    """Wrap normalized tables identically on cache hits and cold loads."""
+    postprocess = stream_postprocess or {}
+    counts = {name: int(table.num_rows) for name, table in tables.items()}
+    receipt["stream_row_counts"] = counts
+    pools = {
+        name: _build_columnar_arrow_pool(
+            table,
+            mhc_objs=ctx.mhc_tuple,
+            mhc_id_to_slot=ctx.id_to_slot,
+            total_in_shard=counts[name],
+            stream_name=name,
+            postprocess=postprocess.get(name),
+        )
+        for name, table in tables.items()
+    }
+    directory = Path(receipt["release_dir"])
+    proteins = directory / "proteins.parquet"
+    return HitlistUnifiedExport(
+        export_dir=directory,
+        manifest=ctx.manifest,
+        mhc_catalog=ctx.mhc_by_id,
+        mhc_tuple=ctx.mhc_tuple,
+        mhc_id_to_slot=ctx.id_to_slot,
+        streams=pools,
+        contrasts_table=contrasts,
+        proteomes_path=proteins if proteins.is_file() else None,
+        total_loaded_rows=sum(counts.values()),
+        # Flanks are joined in Arrow before publication.
+        normalization_receipt=receipt,
+        test_accessed=test_accessed,
+    )
+
+
 def load_hitlist_v2_release(
     release_dir: str | Path,
     *,
@@ -1763,38 +1805,26 @@ def load_hitlist_v2_release(
     is_val_req = bool(canon_splits == {"validation"})
     is_test_accessed = bool("test" in canon_splits or (pol.allow_test_split and not canon_splits))
 
-    # Verify declared files, row counts, and SHA-256 checksums BEFORE accepting cache hits (#304)
-    if shared_ctx is not None:
-        ctx_ir = dict(getattr(shared_ctx, "integrity_receipt", None) or {})
-        if pol.verify_manifest_checksums and not bool(ctx_ir.get("checksums_verified", False)):
-            integrity_receipt = verify_hitlist_v2_release_integrity(d, verify_checksums=True)
-            shared_ctx.integrity_receipt = integrity_receipt
-        elif not ctx_ir:
-            integrity_receipt = verify_hitlist_v2_release_integrity(
-                d, verify_checksums=bool(pol.verify_manifest_checksums)
-            )
-            shared_ctx.integrity_receipt = integrity_receipt
-        else:
-            integrity_receipt = ctx_ir
-        rel = shared_ctx.rel
-        manifest = shared_ctx.manifest
-        mhc_by_id = shared_ctx.mhc_by_id
-        mhc_tuple = shared_ctx.mhc_tuple
-        id_to_slot = shared_ctx.id_to_slot
-        samples_raw = shared_ctx.samples_table
-        pmap_idx = shared_ctx.pmap_idx
-    else:
-        integrity_receipt = verify_hitlist_v2_release_integrity(
-            d, verify_checksums=bool(pol.verify_manifest_checksums)
+    # Verify release identity and manifest before accepting a cache hit.
+    ctx = shared_ctx or HitlistV2SharedContext.open(
+        d, verify_checksums=pol.verify_manifest_checksums
+    )
+    if not ctx.integrity_receipt or (
+        pol.verify_manifest_checksums and not ctx.integrity_receipt.get("checksums_verified")
+    ):
+        ctx.integrity_receipt = verify_hitlist_v2_release_integrity(
+            d, verify_checksums=pol.verify_manifest_checksums
         )
-        rel = _open_v2_release(d, verify_checksums=False)
-        manifest = dict(getattr(rel, "manifest", {}) or {})
-        mhc_by_id, mhc_tuple, id_to_slot = _load_v2_mhc_catalog(rel.mhc)
-        samples_raw = rel.samples
-        pmap_idx = _PrimaryMappingIndex(
-            _read_v2_optional_peptide_mappings(rel),
-            proteins_loc_table=_load_protein_localization_columns(d),
-        )
+    identity = {
+        "release_dir": str(d),
+        "manifest_sha256": manifest_sha256,
+        "manifest_verification": dict(ctx.integrity_receipt),
+    }
+    rel = ctx.rel
+    manifest = ctx.manifest
+    mhc_by_id = ctx.mhc_by_id
+    samples_raw = ctx.samples_table
+    pmap_idx = ctx.pmap_idx
 
     eff_cache_dir = Path(cache_dir) if cache_dir is not None else None
     cache_key: str | None = None
@@ -1812,35 +1842,12 @@ def load_hitlist_v2_release(
         )
         if cached is not None:
             c_tables, c_contrasts, c_receipt = cached
-            c_receipt["release_dir"] = str(d)
-            c_receipt["manifest_sha256"] = manifest_sha256
-            c_receipt["manifest_verification"] = integrity_receipt
-            pp_map_c = dict(stream_postprocess or {})
-            pools_c: dict[str, ArrowObservationPool] = {}
-            total_c = 0
-            for sname, tbl in c_tables.items():
-                pools_c[sname] = _build_columnar_arrow_pool(
-                    tbl,
-                    mhc_objs=mhc_tuple,
-                    mhc_id_to_slot=id_to_slot,
-                    total_in_shard=int(tbl.num_rows),
-                    stream_name=sname,
-                    postprocess=pp_map_c.get(sname),
-                )
-                total_c += int(tbl.num_rows)
-            proteins_path_c = d / "proteins.parquet"
-            return HitlistUnifiedExport(
-                export_dir=d,
-                manifest=manifest,
-                mhc_catalog=mhc_by_id,
-                mhc_tuple=mhc_tuple,
-                mhc_id_to_slot=id_to_slot,
-                streams=pools_c,
-                contrasts_table=c_contrasts,
-                proteomes_path=proteins_path_c if proteins_path_c.is_file() else None,
-                total_loaded_rows=total_c,
-                flank_hydrator=None,
-                normalization_receipt=c_receipt,
+            return _assemble_v2_export(
+                ctx,
+                c_tables,
+                c_contrasts,
+                {**c_receipt, **identity},
+                stream_postprocess=stream_postprocess,
                 test_accessed=False,
             )
 
@@ -1894,10 +1901,6 @@ def load_hitlist_v2_release(
     )
     sample_ids_il_val_arr = samples_il_val["sample_id"].combine_chunks()
 
-    # Every v2 table already receives flanks via C++ pmap_idx.attach_to_table(); pass None for
-    # eager Python dict hydrator to avoid inflating a redundant 2.47M-entry Python dict at load!
-    flank_hydrator: PeptideFlankHydrator | None = None
-
     quarantine_counts: dict[str, int] = {
         "unsupported_endpoint": 0,
         "deferred_cell_free_capture_or_ordinal": 0,
@@ -1940,7 +1943,6 @@ def load_hitlist_v2_release(
         "contaminants_dropped": 0,
         "ms_eligibility_audit": {},
         "flanks_joined_rows": {},
-        "stream_row_counts": {},
         "quarantined_rows": {},
     }
 
@@ -3318,44 +3320,31 @@ def load_hitlist_v2_release(
             contrasts_table, n_cflk = pmap_idx.attach_to_table(contrasts_table)
             receipt["flanks_joined_rows"]["contrasts"] = n_cflk
 
-    # Wrap all streams into zero-JSON ArrowObservationPool objects
-    pools: dict[str, ArrowObservationPool] = {}
-    merged_tables: dict[str, Any] = {}
-    pp_map = dict(stream_postprocess or {})
-    total_loaded = 0
-    for sname, tbl_list in stream_tables.items():
-        merged = (
-            tbl_list[0]
-            if len(tbl_list) == 1
-            else pa.concat_tables(tbl_list, promote_options="default")
-        )
-        merged_tables[sname] = merged
-        pools[sname] = _build_columnar_arrow_pool(
-            merged,
-            mhc_objs=mhc_tuple,
-            mhc_id_to_slot=id_to_slot,
-            total_in_shard=int(merged.num_rows),
-            stream_name=sname,
-            postprocess=pp_map.get(sname),
-        )
-        receipt["stream_row_counts"][sname] = int(merged.num_rows)
-        total_loaded += int(merged.num_rows)
-
-    receipt["release_dir"] = str(d)
-    receipt["manifest_sha256"] = manifest_sha256
-    receipt["manifest_verification"] = integrity_receipt
+    merged_tables = {
+        name: group[0] if len(group) == 1 else pa.concat_tables(group, promote_options="default")
+        for name, group in stream_tables.items()
+    }
+    receipt.update(identity)
+    export = _assemble_v2_export(
+        ctx,
+        merged_tables,
+        contrasts_table,
+        receipt,
+        stream_postprocess=stream_postprocess,
+        test_accessed=is_test_accessed,
+    )
     receipt["quarantined_rows"] = {k: v for k, v in quarantine_counts.items() if v > 0}
     if pol.verify_integrity:
         from .integrity_gates import audit_pool_label_parity, audit_within_sample_groups
 
         receipt["integrity_audit"] = {
-            "label_parity": audit_pool_label_parity(pools),
-            "within_sample_groups": audit_within_sample_groups(pools),
+            "label_parity": audit_pool_label_parity(export.streams),
+            "within_sample_groups": audit_within_sample_groups(export.streams),
         }
     if eff_cache_dir is not None and cache_key and not is_test_accessed:
-        from .hitlist_v2_cache import save_cached_v2_tables
+        from .hitlist_v2_cache import publish_cached_v2_tables
 
-        saved_c = save_cached_v2_tables(
+        cache_status = publish_cached_v2_tables(
             eff_cache_dir,
             cache_key,
             merged_tables,
@@ -3365,23 +3354,10 @@ def load_hitlist_v2_release(
             manifest_sha256=manifest_sha256,
         )
         receipt["disk_cache_hit"] = False
-        receipt["disk_cache_written"] = bool(saved_c)
+        receipt["disk_cache_written"] = cache_status == "written"
+        receipt["disk_cache_status"] = cache_status
         receipt["disk_cache_key"] = cache_key
-    proteins_path = d / "proteins.parquet"
-    return HitlistUnifiedExport(
-        export_dir=d,
-        manifest=manifest,
-        mhc_catalog=mhc_by_id,
-        mhc_tuple=mhc_tuple,
-        mhc_id_to_slot=id_to_slot,
-        streams=pools,
-        contrasts_table=contrasts_table,
-        proteomes_path=proteins_path if proteins_path.is_file() else None,
-        total_loaded_rows=total_loaded,
-        flank_hydrator=flank_hydrator,
-        normalization_receipt=receipt,
-        test_accessed=is_test_accessed,
-    )
+    return export
 
 
 def load_hitlist_v2_proteome_dict(

@@ -16,6 +16,8 @@ from __future__ import annotations
 import math
 from typing import Any, Mapping, Sequence
 
+DIA_DDA_METRIC = "paired_dia_vs_dda_val_spearman"
+
 #: Held-out VAL only. See experiments/2026-12-18_0710_codex_presto-recovery-controls
 #: for the external score replay. Macro AUROC averages four CD8+ or three CD4+
 #: assay families. Pooled AUROC includes all rows and has a different reference.
@@ -149,7 +151,7 @@ INTERFERENCE_TRACKED_KEYS: tuple[tuple[str, str], ...] = (
     ("wave10_probes.ms1_val_intensity_spearman", "ms1_val"),
     ("wave11_probes.rt_val_within_run_spearman", "rt_val"),
     ("wave11_probes.im_val_within_run_spearman", "im_val"),
-    ("wave11_probes.paired_dia_vs_dda_val_spearman", "dia_dda_val"),
+    (f"wave11_probes.{DIA_DDA_METRIC}", "dia_dda_val"),
     ("ic50_i", "ic50_i"),
     ("ic50_ii", "ic50_ii"),
     ("hl_clean74_rho", "hl74"),

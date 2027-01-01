@@ -12,7 +12,7 @@ from torch.nn import functional as F
 from ..data.biology_sequences import resolve_enzyme_sequences
 from ..data.ectodomain import STANDARD_RECEPTOR_BUNDLE, ReceptorInput
 from ..data.modular import Observation
-from .execution_policy import HardwareRuntimePlanner
+from .execution_policy import HardwareRuntimePlanner, iter_inference_chunks
 from .lab_digestion import is_mapp_proteasome_observation
 from .binding import _extract_reg_info_cpu, decode_binding_register
 from .config import (
@@ -84,32 +84,16 @@ def predict_panel(
         if (batch_size is not None and int(batch_size) > 0)
         else max(1, int(inf_plan.panel_batch_size))
     )
+
+    def evaluate(start: int, end: int) -> list[dict[str, Any]]:
+        if use_autocast:
+            with torch.inference_mode(), inf_plan.autocast_context(enabled=True):
+                return model._predict_panel_with_batch(rows[start:end], receptors=receptors)[0]
+        return model._predict_panel_with_batch(rows[start:end], receptors=receptors)[0]
+
     out_panels: list[dict[str, Any]] = []
-    pos = 0
-    n_total = len(rows)
-    while pos < n_total:
-        end = min(n_total, pos + cur_bs)
-        try:
-            if use_autocast:
-                with torch.inference_mode(), inf_plan.autocast_context(enabled=True):
-                    chunk_panels, _ = model._predict_panel_with_batch(
-                        rows[pos:end], receptors=receptors
-                    )
-            else:
-                chunk_panels, _ = model._predict_panel_with_batch(
-                    rows[pos:end], receptors=receptors
-                )
-            out_panels.extend(chunk_panels)
-            pos = end
-        except (torch.OutOfMemoryError, RuntimeError) as exc:
-            if (
-                not isinstance(exc, torch.OutOfMemoryError)
-                and "out of memory" not in str(exc).lower()
-            ) or cur_bs <= 1:
-                raise
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            cur_bs = max(1, cur_bs // 2)
+    for _, _, panels in iter_inference_chunks(len(rows), cur_bs, evaluate):
+        out_panels.extend(panels)
     return out_panels
 
 

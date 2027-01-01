@@ -86,6 +86,9 @@ def test_extreme_censored_losses_and_segmented_softmax_under_autocast():
 
 @pytest.mark.parametrize("bad", ["loss", "gradient"])
 def test_nonfinite_unscaled_step_cannot_change_parameters_or_adam_state(monkeypatch, bad):
+    from presto.training import step
+    from presto.training.losses import ChunkResult
+
     model = _make_model()
     optimizer = torch.optim.AdamW(model.parameters())
     parameter = next(model.parameters())
@@ -97,13 +100,51 @@ def test_nonfinite_unscaled_step_cannot_change_parameters_or_adam_state(monkeypa
             loss = scalar + float("nan")
         else:
             loss = (scalar - scalar.detach()).sqrt()
-        return loss, {"loss_total": float(loss.detach())}
+        return ChunkResult(loss, {"loss_total": float(loss.detach())}, None, None)
 
-    from presto.training import v8_step
-
-    monkeypatch.setattr(v8_step, "_compute_v8_chunk", fake_chunk)
+    monkeypatch.setattr(step, "compute_training_chunk", fake_chunk)
     with pytest.raises(FloatingPointError, match="before optimizer update"):
         train_v8.train_step_v8(model, optimizer, _make_sample_rows())
     assert not optimizer.state
     assert parameter.grad is None
     torch.testing.assert_close(parameter, before, rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_model_and_ensemble_preserve_primary_alias_and_order():
+    from dataclasses import replace
+
+    from presto.models.ensemble import PrestoEnsemble
+
+    model = _make_model().eval()
+    first, second, third = _make_sample_rows()[:3]
+    rows = [first, replace(second, endpoint="ic50", unit="nM", value=100.0), third]
+    for predictor in (model, PrestoEnsemble([model]).eval()):
+        for subset in ([], rows[:1], rows):
+            out = predictor.forward_batch(subset, compute_receptors=False)
+            assert out["n"] == len(subset)
+            assert out["primary_values"] is out["primary_mu"]
+            assert out["primary_mu"].shape == out["primary_log_var"].shape == (len(subset),)
+            assert out["primary_mu"].dtype == next(model.parameters()).dtype
+            assert out["primary_mu"].device == next(model.parameters()).device
+        mixed = predictor.forward_batch(rows, compute_receptors=False)
+        permuted = predictor.forward_batch(rows[::-1], compute_receptors=False)
+        for key in ("primary_mu", "primary_log_var"):
+            torch.testing.assert_close(mixed[key], permuted[key].flip(0), atol=1e-5, rtol=1e-5)
+    assert model.forward_peptide_ms_batch([])["primary_values"].shape == (0,)
+    for subset in ([], rows):
+        surface = model.forward_batch(subset, surface_only=True)
+        assert "primary_mu" not in surface and "primary_values" not in surface
+        assert surface["row_log_n_surface"] is surface["row_pres_mu"]
+    cached = model.forward_batch(rows, return_shared_bank_cache=True, return_aux_cache=True)
+    assert "_sb_cache" in cached and "_aux_cache" in cached
+    assert cached["primary_values"] is cached["primary_mu"]
+
+
+def test_grouped_readouts_reject_invalid_row_maps():
+    from presto.models.batch_outputs import grouped_primary_fields
+
+    for groups, message in (([[0, 0]], "repeated"), ([[-1, 0]], "Invalid"), ([[0]], "cover")):
+        values = [torch.zeros(len(g)) for g in groups]
+        with pytest.raises(ValueError, match=message):
+            grouped_primary_fields(2, groups, values, values, dtype=torch.float32)

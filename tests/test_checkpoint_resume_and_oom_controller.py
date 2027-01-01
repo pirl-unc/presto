@@ -359,3 +359,101 @@ def test_deversioned_canonical_modules_model_version_and_compat_aliases(tmp_path
         assert cli_main(["train", "--help"]) == 0
         assert cli_main(["train", "--steps", "7", "--hitlist-export-dir", "release"]) == 0
     assert [(c["steps"], c["hitlist_export_dir"]) for c in calls] == [(7, "release")]
+
+
+def test_prefetched_snapshots_survive_update_retries():
+    from threading import Event
+    from presto.data.arrow_pool import StepPrefetcher
+    from presto.training.runner_step import PreparedStep, StepSnapshot, run_with_backoff
+
+    ready = Event()
+    rng = random.Random(17)
+    rows = _sample_obs() * 64
+
+    def build(step: int):
+        rng.random()
+        aux = step % 2 == 1
+        prepared = PreparedStep(
+            step=step,
+            rows=rows.copy(),
+            snapshot=StepSnapshot(rng={"py": rng.getstate()}, samplers={"next": step + 1}),
+            collated_batch=None,
+            shared_bank_batch=None,
+            allele_swap_groups=[],
+            hard_groups=[],
+            hard_mine_parents=[],
+            hard_cache_parents=[],
+            eff_k_hard=0,
+            apc_contrast_rows=rows[:1] if aux else [],
+            apc_cswap_collated=None,
+            neg_focal_gamma=0.0,
+            dia_dda_pairs=[],
+            nested_sister_pairs=[],
+            quant_allele_diff_pairs=[],
+            indirect_ms_batch=None,
+            indirect_assay_batch=None,
+            fast_peptide_ms_rows=[],
+            fast_peptide_ms_collated=None,
+            aux_weight_mult=2.0 if aux else 0.0,
+            fast_ms_raw_n=0,
+            fast_ms_aug_added=0,
+        )
+        if step == 3:
+            ready.set()
+        return prepared
+
+    parameter = torch.nn.Parameter(torch.ones(()))
+    optimizer = torch.optim.SGD([parameter], lr=0.25)
+    plan = HardwareRuntimePlanner.plan_training(PrestoV8(_tiny_cfg()), device="cpu")
+    reference = random.Random(17)
+    with StepPrefetcher(range(1, 4), build, maxsize=2) as prefetcher:
+        for step, prepared, _ in prefetcher:
+            assert ready.wait(timeout=5)
+            reference.random()
+            calls = []
+
+            def update(cap, execution, *, calls=calls, prepared=prepared):
+                calls.append((cap, prepared.snapshot, prepared.rows))
+                parameter.backward()
+                if len(calls) == 1:
+                    raise torch.OutOfMemoryError("out of memory")
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+                return {"aux": prepared.aux_weight_mult}
+
+            result = run_with_backoff(
+                update,
+                step=step,
+                batch_rows=len(rows),
+                plan=plan,
+                controller=AdaptiveMicrobatchController(initial_cap=128),
+                optimizer=optimizer,
+            )
+            assert [c[0] for c in calls] == [128, 64]
+            assert calls[0][1] is calls[1][1] and calls[0][2] is calls[1][2]
+            assert calls[1][1].rng["py"] == reference.getstate()
+            assert calls[1][1].samplers["next"] == step + 1
+            assert result["aux"] == 2.0 * len(prepared.apc_contrast_rows)
+            assert parameter.item() == 1 - step * 0.25
+
+
+@pytest.mark.parametrize("error_type", ["commit", "floor"])
+def test_no_retry_after_state_mutation_or_exhausting_memory_backoff(error_type):
+    from unittest.mock import Mock
+    from presto.training.runner_step import run_with_backoff
+    from presto.training.step import IncompleteUpdate
+
+    error = IncompleteUpdate if error_type == "commit" else torch.OutOfMemoryError
+    update = Mock(side_effect=error("out of memory"))
+    with pytest.raises(error, match="out of memory"):
+        run_with_backoff(
+            update,
+            step=5,
+            batch_rows=128,
+            controller=AdaptiveMicrobatchController(
+                initial_cap=128 if error_type == "commit" else 64
+            ),
+            plan=HardwareRuntimePlanner.plan_training(PrestoV8(_tiny_cfg()), device="cpu"),
+            optimizer=Mock(),
+        )
+    update.assert_called_once()

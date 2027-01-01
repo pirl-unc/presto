@@ -159,6 +159,152 @@ def _make_model(*, use_erap: bool = False) -> PrestoV8:
     return model
 
 
+@pytest.mark.parametrize("fused", [True, False])
+def test_replay_commits_once_after_successful_update(monkeypatch, fused: bool) -> None:
+    from unittest.mock import Mock
+    from presto.training import step
+
+    model = _make_model()
+    rows = _make_sample_rows()
+    sampler = OnTheFlyElutionDecoySampler(
+        proteins_by_id=_tiny_proteome(),
+        k_uniform=4,
+        k_same_protein=0,
+        k_hard=0,
+        apply_to_all_elution_positives=True,
+    )
+    engine = SharedBankNegativeEngine(sampler, k_neg=16, k_hard=4, bank_size_per_class=24)
+    bank = engine.build_collated_bank(
+        rows, model, random.Random(303), step=1, total_steps=100, training=False
+    )
+    assert bank is not None
+    optimizer = torch.optim.SGD(model.parameters(), lr=1e-3)
+    publish = Mock(return_value=3)
+    monkeypatch.setattr(engine, "update_hard_cache_from_scores", publish)
+
+    def attempt():
+        return train_step_v8(
+            model,
+            optimizer,
+            rows,
+            shared_bank_batch=bank,
+            shared_bank_engine=engine,
+            fuse_shared_bank_phase_a=fused,
+        )
+
+    oom = Mock(side_effect=torch.OutOfMemoryError("out of memory"))
+    with monkeypatch.context() as m:
+        m.setattr(step, "stage_grad_norms", oom)
+        with pytest.raises(torch.OutOfMemoryError):
+            attempt()
+    publish.assert_not_called()
+    with monkeypatch.context() as m:
+        m.setattr(optimizer, "step", oom)
+        with pytest.raises(RuntimeError, match="unsafe to retry") as failure:
+            attempt()
+        assert isinstance(failure.value.__cause__, torch.OutOfMemoryError)
+    publish.assert_not_called()
+    assert attempt()["sb_hard_pushed"] == 3
+    publish.assert_called_once()
+    assert publish.call_args.args[0] is bank
+    assert not publish.call_args.args[1].requires_grad
+
+
+def test_scaled_overflow_backs_off_without_committing_an_update() -> None:
+    from presto.training.step import GradientOverflow, _apply_optimizer_step
+
+    parameter = torch.nn.Parameter(torch.ones(()))
+    optimizer = torch.optim.SGD([parameter], lr=0.25, momentum=0.9)
+    scaler = torch.amp.GradScaler("cpu", init_scale=4.0)
+    scaler.scale(parameter).backward()
+    assert parameter.grad is not None
+    parameter.grad.fill_(torch.inf)
+    scaler.unscale_(optimizer)
+    with pytest.raises(GradientOverflow):
+        _apply_optimizer_step(optimizer, scaler, {"loss_total": 1.0, "gnorm": torch.inf})
+    assert not optimizer.state and parameter.grad is None and parameter.item() == 1.0
+    assert scaler.get_scale() == 2.0
+    scaler.scale(parameter).backward()
+    scaler.unscale_(optimizer)
+    _apply_optimizer_step(optimizer, scaler, {"loss_total": 1.0, "gnorm": 1.0})
+    assert parameter.item() == 0.75
+
+
+def test_split_affinity_metric_is_invariant_to_class_isolated_chunks() -> None:
+    from dataclasses import replace
+    from presto.training.losses import _build_v8_plan, _compute_v8_chunk
+
+    model = _make_model()
+    rows = [
+        Observation(
+            observation_id=f"aff{i}",
+            endpoint="ic50",
+            source="unit_test",
+            peptide="ACDEFGHIK" if i == 0 else "ACDEFGHIKLMNP",
+            mhc=(mhc,),
+            value=50.0,
+            unit="nM",
+            qualifier="=",
+        )
+        for i, mhc in enumerate(_make_mhc_catalog()[::2])
+    ]
+    first, second = rows
+    first = replace(first, provenance={"study_id": "paired"})
+    rows = [
+        first,
+        second,
+        replace(first, observation_id="missing", value=None),
+        replace(first, observation_id="censored", value=2000.0, qualifier=">"),
+        replace(
+            second,
+            observation_id="binary",
+            endpoint="qualitative_binding",
+            unit="binary",
+            value=1.0,
+        ),
+        replace(first, observation_id="paired", peptide="ALKEFGHIK", value=800.0),
+    ]
+    plan = _build_v8_plan(rows, split_affinity_by_class=True)
+    assert plan.aff_pair_groups_i == 1
+    total, full = _compute_v8_chunk(model, rows, plan)
+    total.backward()
+    expected = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+    assert expected
+    model.zero_grad(set_to_none=True)
+    parts = []
+    for indices in ((0, 2, 3, 5), (1, 4)):
+        loss, metrics = _compute_v8_chunk(model, [rows[i] for i in indices], plan)
+        loss.backward()
+        parts.append(metrics)
+    for name, p in model.named_parameters():
+        if name in expected:
+            torch.testing.assert_close(p.grad, expected[name], rtol=2e-4, atol=2e-5)
+    for key in ("loss_total", "loss_affinity_i", "loss_affinity_ii", "loss_affinity"):
+        assert sum(part.get(key, 0.0) for part in parts) == pytest.approx(
+            full[key], rel=1e-4, abs=1e-5
+        )
+
+
+def test_invalid_shared_bank_slots_never_contribute_to_loss_or_gradients() -> None:
+    from presto.training.losses import _compute_shared_bank_elution_terms
+
+    neg = torch.tensor([[0.0, float("nan")], [float("inf"), 0.0]], requires_grad=True)
+    values = {
+        "neg_obs_logits": neg,
+        "pos_neg_valid": torch.tensor([[True, False], [False, False]]),
+        "pos_neg_weight": torch.tensor([[1.0, 1.0], [float("nan"), 1.0]]),
+    }
+    bce, ranking = _compute_shared_bank_elution_terms(
+        torch.zeros(2), values, neg_focal_gamma=1.5, elution_listwise_weight=0.25
+    )
+    assert ranking is not None
+    torch.testing.assert_close(bce, torch.log(torch.tensor(2.0)) * 0.5**1.5)
+    torch.testing.assert_close(ranking, torch.log(torch.tensor(2.0)))
+    (bce + ranking).backward()
+    assert neg.grad is not None and torch.isfinite(neg.grad).all()
+    assert not neg.grad[~values["pos_neg_valid"]].any()
+
+
 def test_shared_bank_exact_parity_with_independent_forward_batch() -> None:
     """Every [N_pos, K_neg] shared-bank score must match independent forward_batch (<1e-5)."""
     for use_erap in (False, True):
@@ -721,9 +867,7 @@ def test_residue_buckets_survive_intervening_encode_and_match_plain_mapping() ->
     )
 
 
-def test_fused_aux_and_phase_a_shared_bank_exact_loss_and_gradient_parity(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_fused_aux_and_phase_a_shared_bank_exact_loss_and_gradient_parity() -> None:
     """Fused Phase-A Shared-Bank + TCR + enzyme + fast-MS + collated Phase 1/2 matches legacy."""
     import copy
 
@@ -1053,10 +1197,6 @@ def test_fused_aux_and_phase_a_shared_bank_exact_loss_and_gradient_parity(
         bwd_counts[0] += 1
         orig_bwd(loss_t, grad_scaler=grad_scaler)
 
-    from presto.training import v8_step
-
-    monkeypatch.setattr(v8_step, "backward_v8_loss", _counting_bwd)
-
     def _run_step(
         m: PrestoV8,
         coll: object,
@@ -1070,6 +1210,7 @@ def test_fused_aux_and_phase_a_shared_bank_exact_loss_and_gradient_parity(
             m,
             _NoStepOpt(m.parameters()),
             rows,
+            backward_fn=_counting_bwd,
             neg_focal_gamma=1.5,
             elution_listwise_weight=0.25,
             core_align_weight=0.10,
@@ -1149,6 +1290,7 @@ def test_fused_aux_and_phase_a_shared_bank_exact_loss_and_gradient_parity(
         model_fused,
         _NoStepOpt(model_fused.parameters()),
         rows,
+        backward_fn=_counting_bwd,
         collated_batch=coll_f,
         shared_bank_batch=sb_f,
         shared_bank_engine=eng_f,

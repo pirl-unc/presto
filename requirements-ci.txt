@@ -1,0 +1,2 @@
+# The required release API is ahead of PyPI. Match the verified 2.256.0 source.
+hitlist @ git+https://github.com/pirl-unc/hitlist.git@e365a9df7ce0becf0c15b076d437bd022f5f9b2a

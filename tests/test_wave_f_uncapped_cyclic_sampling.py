@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import random
 
+import pytest
+
 from presto.data.arrow_pool import CyclicDeckRegistry, SqrtStratifiedSampler
 from presto.data.modular import Observation
 from presto.scripts.runplz_presto_v6 import (
@@ -121,6 +123,12 @@ def test_sample_class2_curriculum_supports_cyclic_draw_fn() -> None:
 
 
 def test_pool_cap_limits_and_aux_batch_scale() -> None:
+    for mode in ("full", "full_corpus", "uncapped", "full_uncapped"):
+        assert resolve_pool_cap_limits(mode, 8.0) == {"quant_apc": None}
+    assert resolve_pool_cap_limits("auto", 10.0) == {"quant_apc": 100_000}
+    assert resolve_pool_cap_limits("auto", 16.0) == {"quant_apc": None}
+    with pytest.raises(ValueError, match="host RAM"):
+        resolve_pool_cap_limits("auto", float("nan"))
     uncapped = resolve_pool_cap_limits("uncapped", sys_ram_gb=64.0)
     assert uncapped == {"quant_apc": None}
 

@@ -10,6 +10,7 @@ from typing import Any, Sequence
 import torch
 from torch.nn import functional as F
 
+from .validation import evaluation_mode
 from ..data.ectodomain import ReceptorInput, resolve_receptor
 from ..data.modular import Observation
 from ..models.config import resolve_row_immune_species
@@ -231,45 +232,40 @@ def evaluate_v8_apc_contrast_suite(
     if not valid_pert:
         return {"n_pairs": 0}
 
-    prev_mode = model.training
-    model.eval()
     preds_all: list[float] = []
     tgts_all: list[float] = []
     censors_all: list[str] = []
     ds_all: list[str] = []
     p2_all: list[str] = []
-    try:
-        with torch.no_grad():
-            bs = max(1, int(batch_size))
-            for i0 in range(0, len(valid_pert), bs):
-                p_ch = valid_pert[i0 : i0 + bs]
-                c_ch = valid_ctrl[i0 : i0 + bs]
-                m_ch = metas[i0 : i0 + bs]
-                m = len(p_ch)
-                fb = model.forward_batch(list(p_ch) + list(c_ch), compute_receptors=False)
-                surf_mu = fb["row_pres_mu"].float()
-                q1_mu = fb["q1_mu"].float()
-                use_q1 = torch.tensor(
-                    [
-                        (not r.mhc)
-                        or str(cm.get("calibration_mode") or "") == "mapp_proteasome_relative"
-                        for r, cm in zip(p_ch, m_ch, strict=True)
-                    ],
-                    device=surf_mu.device,
-                    dtype=torch.bool,
-                )
-                sc_p = torch.where(use_q1, q1_mu[:m], surf_mu[:m])
-                sc_c = torch.where(use_q1, q1_mu[m : 2 * m], surf_mu[m : 2 * m])
-                p_fc = ((sc_p - sc_c) / math.log(2.0)).detach().cpu().tolist()
-                for j, pf in enumerate(p_fc):
-                    preds_all.append(float(pf))
-                    tgts_all.append(float(m_ch[j]["target_log2_fc"]))
-                    censors_all.append(str(m_ch[j].get("fc_censor_status") or "exact"))
-                    ds_all.append(str(m_ch[j].get("dataset_id") or p_ch[j].source or "unknown"))
-                    pep_j = p_ch[j].peptide
-                    p2_all.append(pep_j[1].upper() if len(pep_j) >= 2 else "")
-    finally:
-        model.train(prev_mode)
+    with evaluation_mode(model):
+        bs = max(1, int(batch_size))
+        for i0 in range(0, len(valid_pert), bs):
+            p_ch = valid_pert[i0 : i0 + bs]
+            c_ch = valid_ctrl[i0 : i0 + bs]
+            m_ch = metas[i0 : i0 + bs]
+            m = len(p_ch)
+            fb = model.forward_batch(list(p_ch) + list(c_ch), compute_receptors=False)
+            surf_mu = fb["row_pres_mu"].float()
+            q1_mu = fb["q1_mu"].float()
+            use_q1 = torch.tensor(
+                [
+                    (not r.mhc)
+                    or str(cm.get("calibration_mode") or "") == "mapp_proteasome_relative"
+                    for r, cm in zip(p_ch, m_ch, strict=True)
+                ],
+                device=surf_mu.device,
+                dtype=torch.bool,
+            )
+            sc_p = torch.where(use_q1, q1_mu[:m], surf_mu[:m])
+            sc_c = torch.where(use_q1, q1_mu[m : 2 * m], surf_mu[m : 2 * m])
+            p_fc = ((sc_p - sc_c) / math.log(2.0)).detach().cpu().tolist()
+            for j, pf in enumerate(p_fc):
+                preds_all.append(float(pf))
+                tgts_all.append(float(m_ch[j]["target_log2_fc"]))
+                censors_all.append(str(m_ch[j].get("fc_censor_status") or "exact"))
+                ds_all.append(str(m_ch[j].get("dataset_id") or p_ch[j].source or "unknown"))
+                pep_j = p_ch[j].peptide
+                p2_all.append(pep_j[1].upper() if len(pep_j) >= 2 else "")
 
     import numpy as np
     from scipy.stats import pearsonr, rankdata, spearmanr
@@ -907,7 +903,6 @@ def compute_v8_coreceptor_swap_loss(
 
 
 def _select_tcr_infonce_inputs_with_indices(
-    model: PrestoV8,
     rows: Sequence[Observation],
     *,
     max_pairs: int = 32,
@@ -977,13 +972,12 @@ def _select_tcr_infonce_inputs_with_indices(
 
 
 def _select_tcr_infonce_inputs(
-    model: PrestoV8,
     rows: Sequence[Observation],
     *,
     max_pairs: int = 32,
 ) -> tuple[list[Observation], list[str], list[str], dict[str, ReceptorInput]]:
     selected, _indices, seq_bag, aux_bag, resolved_recs = _select_tcr_infonce_inputs_with_indices(
-        model, rows, max_pairs=max_pairs
+        rows, max_pairs=max_pairs
     )
     return selected, seq_bag, aux_bag, resolved_recs
 
@@ -1006,7 +1000,7 @@ def compute_v8_tcr_infonce_loss(
     negative (preventing VDJdb frequency-shortcutting).
     """
     selected, selected_indices, seq_bag, aux_bag, resolved_recs = (
-        _select_tcr_infonce_inputs_with_indices(model, rows, max_pairs=max_pairs)
+        _select_tcr_infonce_inputs_with_indices(rows, max_pairs=max_pairs)
     )
     if not selected:
         return None, {}
@@ -1415,6 +1409,60 @@ def compute_v8_enzyme_contrast_loss(
     )
 
 
+def group_dia_dda_assays(
+    n: int,
+    *,
+    dia_assays: Sequence[Mapping[str, str] | None] | None = None,
+    dda_assays: Sequence[Mapping[str, str] | None] | None = None,
+    dia_assay: Mapping[str, str] | None = None,
+    dda_assay: Mapping[str, str] | None = None,
+) -> list[tuple[dict[str, str], dict[str, str], list[int]]]:
+    """Use the same defaults and exact assay pair identities for loss and validation."""
+    default_dia_m: dict[str, str] = dict(
+        dia_assay
+        or {
+            "acquisition_scheme": "dia",
+            "analyzer_family": "orbitrap_high_res",
+            "ion_mobility": "none",
+            "fragmentation_mode": "hcd",
+            "search_mode": "spectral_library_dia",
+        }
+    )
+    default_dda_m: dict[str, str] = dict(
+        dda_assay
+        or {
+            "acquisition_scheme": "dda",
+            "analyzer_family": "orbitrap_high_res",
+            "ion_mobility": "none",
+            "fragmentation_mode": "hcd",
+            "search_mode": "hybrid",
+        }
+    )
+
+    if dia_assays is None and dda_assays is None:
+        return [(default_dia_m, default_dda_m, list(range(n)))]
+    if (dia_assays is not None and len(dia_assays) != n) or (
+        dda_assays is not None and len(dda_assays) != n
+    ):
+        raise ValueError(
+            "dia_assays/dda_assays length must match peptides length "
+            f"(got n={n}, dia={None if dia_assays is None else len(dia_assays)}, "
+            f"dda={None if dda_assays is None else len(dda_assays)})"
+        )
+    # Group indices by exact (dia_key, dda_key) modality pair so each instrument/DIA
+    # modality gets batched inference and independent within-modality mean-centering!
+    groups: dict[tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]], list[int]] = {}
+    for idx in range(n):
+        dm_raw = dia_assays[idx] if dia_assays is not None else None
+        am_raw = dda_assays[idx] if dda_assays is not None else None
+        dm = dict(dm_raw) if dm_raw else default_dia_m
+        am = dict(am_raw) if am_raw else default_dda_m
+        k = (tuple(sorted(dm.items())), tuple(sorted(am.items())))
+        groups.setdefault(k, []).append(idx)
+
+    return [(dict(dia), dict(dda), indices) for (dia, dda), indices in groups.items()]
+
+
 def compute_v8_dia_dda_contrast_loss(
     model: PrestoV8,
     peptides: Sequence[str],
@@ -1439,74 +1487,31 @@ def compute_v8_dia_dda_contrast_loss(
         return None, {}
     dev = next(model.parameters()).device
     dt = next(model.parameters()).dtype
-    default_dia_m: dict[str, str] = dict(
-        dia_assay
-        or {
-            "acquisition_scheme": "dia",
-            "analyzer_family": "orbitrap_high_res",
-            "ion_mobility": "none",
-            "fragmentation_mode": "hcd",
-            "search_mode": "spectral_library_dia",
-        }
-    )
-    default_dda_m: dict[str, str] = dict(
-        dda_assay
-        or {
-            "acquisition_scheme": "dda",
-            "analyzer_family": "orbitrap_high_res",
-            "ion_mobility": "none",
-            "fragmentation_mode": "hcd",
-            "search_mode": "hybrid",
-        }
-    )
-
     tgt_d = torch.tensor(target_deltas, device=dev, dtype=torch.float32)
 
-    if dia_assays is None and dda_assays is None:
-        mu_dia, _ = model.predict_ms_intensity_component(
-            peptides, paradigm="dia", ms_assay=default_dia_m
-        )
-        mu_dda, _ = model.predict_ms_intensity_component(
-            peptides, paradigm="dda", ms_assay=default_dda_m
-        )
+    groups = group_dia_dda_assays(
+        n, dia_assays=dia_assays, dda_assays=dda_assays, dia_assay=dia_assay, dda_assay=dda_assay
+    )
+    if len(groups) == 1:
+        dia, dda, _ = groups[0]
+        mu_dia, _ = model.predict_ms_intensity_component(peptides, paradigm="dia", ms_assay=dia)
+        mu_dda, _ = model.predict_ms_intensity_component(peptides, paradigm="dda", ms_assay=dda)
         pred_d = (mu_dia - mu_dda).float()
         pred_c = pred_d - pred_d.mean()
         tgt_c = tgt_d - tgt_d.mean()
     else:
-        if (dia_assays is not None and len(dia_assays) != n) or (
-            dda_assays is not None and len(dda_assays) != n
-        ):
-            raise ValueError(
-                "dia_assays/dda_assays length must match peptides length "
-                f"(got n={n}, dia={None if dia_assays is None else len(dia_assays)}, "
-                f"dda={None if dda_assays is None else len(dda_assays)})"
-            )
-        # Group indices by exact (dia_key, dda_key) modality pair so each instrument/DIA
-        # modality gets batched inference and independent within-modality mean-centering!
-        groups: dict[
-            tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]], list[int]
-        ] = {}
-        for idx in range(n):
-            dm_raw = dia_assays[idx] if dia_assays is not None else None
-            am_raw = dda_assays[idx] if dda_assays is not None else None
-            dm = dict(dm_raw) if dm_raw else default_dia_m
-            am = dict(am_raw) if am_raw else default_dda_m
-            k = (tuple(sorted(dm.items())), tuple(sorted(am.items())))
-            groups.setdefault(k, []).append(idx)
-
         pred_c_parts: list[torch.Tensor] = []
         tgt_c_parts: list[torch.Tensor] = []
-        multi_groups = [idxs for idxs in groups.values() if len(idxs) >= 2]
-        use_per_group_center = bool(multi_groups)
-        for (ka, kb), idxs in groups.items():
+        use_per_group_center = any(len(indices) >= 2 for _, _, indices in groups)
+        for dia, dda, idxs in groups:
             if use_per_group_center and len(idxs) < 2:
                 continue
             sub_peps = [peptides[i] for i in idxs]
             mu_dia_g, _ = model.predict_ms_intensity_component(
-                sub_peps, paradigm="dia", ms_assay=dict(ka)
+                sub_peps, paradigm="dia", ms_assay=dia
             )
             mu_dda_g, _ = model.predict_ms_intensity_component(
-                sub_peps, paradigm="dda", ms_assay=dict(kb)
+                sub_peps, paradigm="dda", ms_assay=dda
             )
             pd_g = (mu_dia_g - mu_dda_g).float()
             idx_t = torch.tensor(idxs, device=dev, dtype=torch.long)
@@ -1555,8 +1560,6 @@ def evaluate_v8_structural_registers(
 
     if not records:
         return {"n_total": 0}
-    was_training = model.training
-    model.eval()
     obs_all = [
         Observation(
             observation_id=f"sreg:{r.register_id}:{r.pdb_id}",
@@ -1582,7 +1585,7 @@ def evaluate_v8_structural_registers(
     occ_masses: list[float] = []
 
     bs = max(1, int(batch_size))
-    with torch.inference_mode():
+    with evaluation_mode(model):
         for s0 in range(0, len(obs_all), bs):
             chunk_obs = obs_all[s0 : s0 + bs]
             chunk_rec = records[s0 : s0 + bs]
@@ -1633,8 +1636,6 @@ def evaluate_v8_structural_registers(
                         if hit_c1:
                             c1_bulge_exact += 1
 
-    if was_training:
-        model.train()
     n_tot = c1_n + c2_n
     return {
         "n_total": n_tot,
@@ -1708,14 +1709,12 @@ def evaluate_v8_cysteine_debiasing_gate(
         },
     }
 
-    was_training = model.training
-    model.eval()
     bs = max(1, int(batch_size))
 
     def _score_proto(ms_dict: dict[str, str]) -> tuple[np.ndarray, np.ndarray]:
         pres_l: list[np.ndarray] = []
         obs_l: list[np.ndarray] = []
-        with torch.inference_mode():
+        with evaluation_mode(model):
             for s0 in range(0, len(valid_rows), bs):
                 chunk = [
                     Observation(
@@ -1769,9 +1768,6 @@ def evaluate_v8_cysteine_debiasing_gate(
         p_arr, o_arr = _score_proto(ms_d)
         pres_by_p[pname] = p_arr
         obs_stats[pname] = _cys_stats(o_arr)
-
-    if was_training:
-        model.train()
 
     ref_pres = pres_by_p["unalkylated"]
     max_pres_diff = max(float(np.max(np.abs(ref_pres - arr))) for arr in pres_by_p.values())

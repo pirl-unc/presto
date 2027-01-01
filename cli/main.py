@@ -62,27 +62,7 @@ def cmd_train(args: argparse.Namespace) -> int:
 
     from ..scripts import train_presto as runner
 
-    canonical_run = getattr(runner, "_CANONICAL_RUN_PRESTO", None)
-    legacy_run = getattr(runner, "run_presto_v6", None)
-    if canonical_run is not None and legacy_run is not None and legacy_run is not canonical_run:
-        target = legacy_run
-    else:
-        target = runner.run_presto
-    remote_fn = getattr(target, "remote", None)
-    if backend == "remote":
-        if not callable(remote_fn):
-            raise RuntimeError(
-                "Remote backend requested (--backend remote) but runplz/Modal is not installed "
-                "(no `.remote` handle on run_presto). Install runplz (`pip install runplz`) "
-                "or pass `--backend local` to train in-process."
-            )
-        res = remote_fn(**kwargs)
-    elif backend == "local":
-        local_fn = getattr(target, "local", None)
-        res = local_fn(**kwargs) if callable(local_fn) else target(**kwargs)
-    else:
-        res = remote_fn(**kwargs) if callable(remote_fn) else target(**kwargs)
-
+    res = runner.dispatch_training(kwargs, backend=backend)
     if res is not None:
         print(json.dumps(res, indent=2, default=str))
     return 0

@@ -35,6 +35,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from .validation import evaluation_mode
 from ..data.indirect_assay_pairs import (
     IndirectAssayBatch,
     IndirectAssayDoubleDiffQuad,
@@ -737,57 +738,51 @@ def evaluate_v8_indirect_assay_suite(
             out.append((float(q.target_dd), float(pred_dd), q.unit))
         return out
 
-    saved_modes = {m: m.training for m in model.modules()}
-    model.eval()
-    try:
-        with torch.inference_mode():
-            # 1. Processing
-            p_ws_preds = _score_items(
-                val_bundle.processing_items,
+    with evaluation_mode(model):
+        # 1. Processing
+        p_ws_preds = _score_items(
+            val_bundle.processing_items,
+            add_flyability=bool(processing_include_flyability_in_within_sample),
+        )
+        proc_ws = [
+            (it.sample_id, float(it.transformed_value), float(pv))
+            for it, pv in zip(val_bundle.processing_items, p_ws_preds, strict=True)
+        ]
+        proc_sub: list[tuple[float, float, str]] = []
+        if val_bundle.processing_same_substrate_pairs:
+            sub_items: list[IndirectAssayItem] = []
+            for pr in val_bundle.processing_same_substrate_pairs:
+                sub_items.append(pr.item_i)
+                sub_items.append(pr.item_j)
+            sub_preds = _score_items(
+                sub_items,
                 add_flyability=bool(processing_include_flyability_in_within_sample),
             )
-            proc_ws = [
-                (it.sample_id, float(it.transformed_value), float(pv))
-                for it, pv in zip(val_bundle.processing_items, p_ws_preds, strict=True)
-            ]
-            proc_sub: list[tuple[float, float, str]] = []
-            if val_bundle.processing_same_substrate_pairs:
-                sub_items: list[IndirectAssayItem] = []
-                for pr in val_bundle.processing_same_substrate_pairs:
-                    sub_items.append(pr.item_i)
-                    sub_items.append(pr.item_j)
-                sub_preds = _score_items(
-                    sub_items,
-                    add_flyability=bool(processing_include_flyability_in_within_sample),
-                )
-                for idx, pr in enumerate(val_bundle.processing_same_substrate_pairs):
-                    proc_sub.append(
-                        (
-                            float(pr.delta),
-                            float(sub_preds[2 * idx] - sub_preds[2 * idx + 1]),
-                            pr.unit,
-                        )
+            for idx, pr in enumerate(val_bundle.processing_same_substrate_pairs):
+                proc_sub.append(
+                    (
+                        float(pr.delta),
+                        float(sub_preds[2 * idx] - sub_preds[2 * idx + 1]),
+                        pr.unit,
                     )
-            proc_dd = _score_quad_list(val_bundle.processing_double_diff_quads)
+                )
+        proc_dd = _score_quad_list(val_bundle.processing_double_diff_quads)
 
-            # 2. Yeast Display
-            y_preds = _score_items(val_bundle.yeast_items, add_flyability=False)
-            yeast_ws = [
-                (it.sample_id, float(it.transformed_value), float(pv), it.unit)
-                for it, pv in zip(val_bundle.yeast_items, y_preds, strict=True)
-            ]
-            yeast_dd = _score_quad_list(val_bundle.yeast_double_diff_quads)
+        # 2. Yeast Display
+        y_preds = _score_items(val_bundle.yeast_items, add_flyability=False)
+        yeast_ws = [
+            (it.sample_id, float(it.transformed_value), float(pv), it.unit)
+            for it, pv in zip(val_bundle.yeast_items, y_preds, strict=True)
+        ]
+        yeast_dd = _score_quad_list(val_bundle.yeast_double_diff_quads)
 
-            # 3. NK Libraries
-            nk_preds = _score_items(val_bundle.nk_items, add_flyability=False)
-            nk_ws = [
-                (it.sample_id, float(it.transformed_value), float(pv), it.receptor_family)
-                for it, pv in zip(val_bundle.nk_items, nk_preds, strict=True)
-            ]
-            nk_dd = _score_quad_list(val_bundle.nk_double_diff_quads)
-    finally:
-        for mod, was_train in saved_modes.items():
-            mod.train(was_train)
+        # 3. NK Libraries
+        nk_preds = _score_items(val_bundle.nk_items, add_flyability=False)
+        nk_ws = [
+            (it.sample_id, float(it.transformed_value), float(pv), it.receptor_family)
+            for it, pv in zip(val_bundle.nk_items, nk_preds, strict=True)
+        ]
+        nk_dd = _score_quad_list(val_bundle.nk_double_diff_quads)
 
     return evaluate_indirect_assay_suite(
         processing_within_sample=proc_ws,

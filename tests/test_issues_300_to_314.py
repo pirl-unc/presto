@@ -51,9 +51,11 @@ from presto.data.indirect_assay_pairs import (
 from presto.data.ms_intensity_pairs import IndirectMSIntensitySampler
 from presto.models.presto_v8 import PrestoConfig, PrestoV8
 from presto.scripts import runplz_presto_v6 as runner
+from presto.scripts.wheel_smoke import guard_worker_dispatch
 from presto.training.preflight import (
     format_stream_supervision_status,
     preflight_hitlist_v2_run,
+    resolve_embargo_sidecar,
 )
 from presto.training.runner_allocation import (
     RunnerBatchAllocationConfig,
@@ -174,10 +176,9 @@ def _base_mhc_table() -> pa.Table:
 
 
 def test_issue_300_cli_help_validation_and_dispatch(capsys: pytest.CaptureFixture[str]) -> None:
-    with mock.patch("presto.scripts.runplz_presto_v6.run_presto_v6") as mock_worker:
+    with guard_worker_dispatch():
         rc = cli_main_fn(["train", "--help"])
         assert rc == 0
-        mock_worker.assert_not_called()
         out = capsys.readouterr().out
         assert "--hitlist-export-dir" in out
         assert "--preflight" in out
@@ -192,7 +193,6 @@ def test_issue_300_cli_help_validation_and_dispatch(capsys: pytest.CaptureFixtur
             with pytest.raises(SystemExit) as exc_info:
                 cli_main_fn(bad_argv)
             assert exc_info.value.code != 0
-            mock_worker.assert_not_called()
 
     captured: dict[str, Any] = {}
 
@@ -222,6 +222,51 @@ def test_issue_300_cli_help_validation_and_dispatch(capsys: pytest.CaptureFixtur
 # =============================================================================
 # Issue #301: Full cache key invalidation, case parity, and integrity gate
 # =============================================================================
+
+
+def test_cached_exports_rebuild_catalog_pools_and_per_load_postprocessing(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from unittest.mock import Mock
+    from presto.data.corpus_loader import load_hitlist_unified_export
+
+    release = _write_policy_fixture(tmp_path / "release")
+    cache = tmp_path / "tables"
+    name = "class1_elution_ms"
+    legacy_callback = Mock(side_effect=AssertionError("v2 must preserve the release catalog"))
+
+    def load(tag: str):
+        with pytest.warns(DeprecationWarning, match="stream_postprocess"):
+            return load_hitlist_unified_export(
+                release,
+                cache_dir=cache,
+                enrich_mhc_fn=legacy_callback,
+                stream_postprocess={name: lambda row: replace(row, source=tag)},
+            )
+
+    cold, warm = load("cold"), load("warm")
+    legacy_callback.assert_not_called()
+    assert cold.normalization_receipt["disk_cache_hit"] is False
+    assert warm.normalization_receipt["disk_cache_hit"] is True
+    assert cold.mhc_catalog == warm.mhc_catalog and cold.mhc_tuple == warm.mhc_tuple
+    assert cold.mhc_id_to_slot == warm.mhc_id_to_slot
+    assert cold.proteomes_path == warm.proteomes_path
+    assert cold.export_dir == warm.export_dir == release.resolve()
+    assert cold.contrasts == warm.contrasts
+    assert cold.total_loaded_rows == warm.total_loaded_rows == sum(map(len, warm.streams.values()))
+    assert set(cold.streams) == set(warm.streams)
+    for stream in warm.streams:
+        assert [r.observation_id for r in warm.streams[stream]] == [
+            r.observation_id for r in cold.streams[stream]
+        ]
+    assert {r.source for r in cold.streams[name]} == {"cold"}
+    assert {r.source for r in warm.streams[name]} == {"warm"}
+
+    def receipt(export):
+        return {
+            k: v for k, v in export.normalization_receipt.items() if not k.startswith("disk_cache")
+        }
+
+    assert receipt(warm) == receipt(cold)
 
 
 @pytest.mark.parametrize(
@@ -309,7 +354,7 @@ def test_issue_301_case_sensitivity_embargo_and_integrity_receipt(tmp_path: Path
         rel, policy=HitlistV2LoadPolicy(verify_integrity=True), cache_dir=cache_ig
     )
     assert verified_hit.normalization_receipt.get("disk_cache_hit") is True
-    assert CACHE_SCHEMA_VERSION == "hitlist_v2_ipc_cache_v7"
+    assert CACHE_SCHEMA_VERSION == "hitlist_v2_ipc_cache_v8"
 
 
 # =============================================================================
@@ -1095,6 +1140,34 @@ def test_issue_311_v20_offline_preflight_missing_deps_and_honest_status(tmp_path
     assert rep["embargo"]["cls1_exact"] == 1 and rep["embargo"]["cls2_exact"] == 1
     assert rep["embargo"]["sha256"] != "none"
 
+    # #341: preflight and worker must select the same bytes without touching a backend.
+    explicit = rel / "explicit.json.gz"
+    explicit.write_bytes(emb_p.read_bytes())
+    cfg = cfg_none.with_updates(
+        local_data_dir=str(tmp_path),
+        hitlist_export_dir=rel.name,
+        protected_embargo_file=explicit.name,
+    )
+    fetch = mock.Mock(side_effect=AssertionError("unexpected volume access"))
+    for conflict in (False, True):
+        if conflict:
+            (tmp_path / explicit.name).write_bytes(b"different file")
+        info = preflight_hitlist_v2_run(cfg)["embargo"]
+        selected = resolve_embargo_sidecar(
+            explicit.name, release_dir=rel, local_root=tmp_path, fetch_fn=fetch
+        )
+        assert selected == explicit == Path(info["path"])
+        assert hashlib.sha256(selected.read_bytes()).hexdigest() == info["file_sha256"]
+    direct = tmp_path / "external.json.gz"
+    direct.write_bytes(emb_p.read_bytes())
+    assert resolve_embargo_sidecar(str(direct), release_dir=rel, fetch_fn=fetch) == direct
+    fetch.assert_not_called()
+    with pytest.raises(FileNotFoundError, match="--protected-embargo-file.*missing.gz"):
+        resolve_embargo_sidecar("missing.gz", release_dir=rel, local_root=tmp_path)
+    remote = mock.Mock(return_value=direct)
+    assert resolve_embargo_sidecar("remote.gz", release_dir=rel, fetch_fn=remote) == direct
+    remote.assert_called_once_with("remote.gz")
+
     # 2. Missing requested panels + missing explicit embargo reported TOGETHER in one error
     cfg_bad = TrainConfig.preset(
         "XS",
@@ -1192,7 +1265,7 @@ def test_issue_312_and_313_helpers_and_docs(tmp_path: Path) -> None:
             ),
         },
     )
-    with mock.patch("presto.scripts.runplz_presto_v6.run_presto_v6") as mock_worker:
+    with guard_worker_dispatch():
         rc = cli_main_fn(
             [
                 "train",
@@ -1208,7 +1281,6 @@ def test_issue_312_and_313_helpers_and_docs(tmp_path: Path) -> None:
             ]
         )
         assert rc == 0
-        mock_worker.assert_not_called()
 
     # Keep ArrowNestedSetSampler / ArrowQuantAlleleDiffSampler imports exercised
     assert hasattr(ArrowNestedSetSampler, "state_dict")

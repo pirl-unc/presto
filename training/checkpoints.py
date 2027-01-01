@@ -15,6 +15,7 @@ from ..models.config import (
     PRESTO_MODEL_VERSION,
     _SIZE_PRESET_ALIASES,
 )
+from .runner_hooks import notify_checkpoint_saved
 
 CHECKPOINT_SCHEMA_VERSION: int = 2
 SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS: frozenset[int] = frozenset({1, 2})
@@ -389,6 +390,55 @@ def _restore_optimizer_state_by_name(
     )
 
 
+def build_continuation_fingerprint(
+    *,
+    run_id: str,
+    manifest_sha256: str,
+    embargo_sha256: str,
+    model_config: Mapping[str, Any],
+    train_config: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Full resume continues the original schedule, including its total step budget."""
+    run = dict(train_config["run"])
+    for key in (
+        "resume_from",
+        "auto_resume",
+        "warm_start_from",
+        "local_data_dir",
+        "eval_every_steps",
+        "sync_volume",
+    ):
+        run.pop(key, None)
+    return {
+        "run_id": run_id,
+        "manifest_sha256": manifest_sha256,
+        "embargo_sha256": embargo_sha256,
+        "model_config": dict(model_config),
+        "train_config": {**train_config, "run": run},
+    }
+
+
+def _check_step_budget(saved: Mapping[str, Any], expected: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Older fingerprints encoded steps only in run_id. Preserve same-ID resumes."""
+    active_cfg = expected.get("train_config")
+    old_cfg = saved.get("train_config")
+    if not isinstance(active_cfg, Mapping) or not isinstance(old_cfg, Mapping):
+        return saved
+    active = active_cfg.get("run")
+    old = old_cfg.get("run")
+    if not isinstance(active, Mapping) or "steps" not in active or not isinstance(old, Mapping):
+        return saved
+    if "steps" not in old and expected.get("run_id") and saved.get("run_id") == expected["run_id"]:
+        return {**saved, "train_config": {**old_cfg, "run": {**old, "steps": active["steps"]}}}
+    if old.get("steps") != active["steps"]:
+        raise ValueError(
+            f"Full resume requires the original run ID and --steps budget "
+            f"(checkpoint={old.get('steps', 'legacy run ID')}, requested={active['steps']}). "
+            "Use --warm-start-from to load weights and start a new schedule."
+        )
+    return saved
+
+
 def save_checkpoint(
     path: Path,
     *,
@@ -408,6 +458,7 @@ def save_checkpoint(
     continuation_fingerprint: Mapping[str, Any] | None = None,
     committed_rng_state: Mapping[str, Any] | None = None,
     pending_eval_step: int | None = None,
+    pending_eval_id: str | None = None,
 ) -> None:
     """Save complete continuation checkpoint (weights, EMA, opt, RNG, samplers) (#211, #310)."""
     import numpy as np
@@ -456,11 +507,13 @@ def save_checkpoint(
         "sampler_state": dict(sampler_state) if sampler_state is not None else None,
         "rng_state": rng_state,
         "val_history": list(val_history),
+        "pending_eval_id": pending_eval_id if pending_eval_step is not None else None,
         "pending_eval_step": int(pending_eval_step) if pending_eval_step is not None else None,
     }
     tmp = path.with_suffix(path.suffix + ".tmp")
     torch.save(payload, tmp)
     tmp.replace(path)
+    notify_checkpoint_saved(path, step)
 
 
 def _normalize_legacy_fp_value(key: str, val: Any) -> Any:
@@ -506,6 +559,7 @@ def restore_checkpoint(
                 f"Checkpoint {path} is missing continuation_fingerprint required to verify "
                 "data/embargo/recipe parity on full resume (use warm_start_from for weights-only)."
             )
+        saved_fp = _check_step_budget(saved_fp, expected_fingerprint)
         mismatches: list[str] = []
         for k, exp_v in sorted(expected_fingerprint.items()):
             got_v = _normalize_legacy_fp_value(k, saved_fp.get(k))
@@ -593,6 +647,7 @@ def restore_checkpoint(
         ckpt_meta_out["checkpoint_schema_version"] = schema_ver
         ckpt_meta_out["model_version"] = ckpt.get("model_version")
         ckpt_meta_out["has_pending_eval_marker"] = "pending_eval_step" in ckpt
+        ckpt_meta_out["pending_eval_id"] = ckpt.get("pending_eval_id")
         raw_pending = ckpt.get("pending_eval_step")
         ckpt_meta_out["pending_eval_step"] = int(raw_pending) if raw_pending is not None else None
     return int(ckpt.get("step", 0)), list(ckpt.get("val_history") or []), ckpt.get("run_id")
@@ -688,19 +743,31 @@ def upsert_val_history_record(
     val_history: list[dict[str, Any]],
     record: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
-    """Idempotently upsert ``record`` into ``val_history`` keyed by ``step`` (#318)."""
-    rec_d = dict(record)
-    target_step = int(rec_d["step"])
-    for idx, prev in enumerate(val_history):
-        if isinstance(prev, Mapping) and prev.get("step") is not None:
-            try:
-                if int(prev["step"]) == target_step:
-                    val_history[idx] = rec_d
-                    return val_history
-            except (TypeError, ValueError):
-                continue
-    val_history.append(rec_d)
+    """Apply the JSONL identity and duplicate policy to checkpoint history in place."""
+    val_history[:] = _upsert_evaluation_records(
+        val_history, dict(record), allow_missing_run_id=record.get("run_id") is None
+    )
     return val_history
+
+
+def _upsert_evaluation_records(
+    records: list[dict[str, Any]], record: dict[str, Any], *, allow_missing_run_id: bool
+) -> list[dict[str, Any]]:
+    run_id = str(record.get("run_id"))
+    step = int(record["step"])
+    out = []
+    replaced = False
+    for prev in records:
+        if not _trajectory_row_matches(
+            prev, run_id=run_id, target_step=step, allow_missing_run_id=allow_missing_run_id
+        ):
+            out.append(prev)
+        elif not replaced:
+            out.append(record)
+            replaced = True
+    if not replaced:
+        out.append(record)
+    return out
 
 
 def upsert_val_trajectory_record(
@@ -717,7 +784,6 @@ def upsert_val_trajectory_record(
     """
     rec_d = dict(record)
     rec_d["run_id"] = str(run_id)
-    target_step = int(rec_d["step"])
     records: list[dict[str, Any]] = []
     if val_path.is_file():
         for raw_ln in val_path.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -730,20 +796,9 @@ def upsert_val_trajectory_record(
                 continue
             if isinstance(obj, dict):
                 records.append(obj)
-    out_records: list[dict[str, Any]] = []
-    replaced = False
-    for prev in records:
-        if _trajectory_row_matches(
-            prev, run_id=run_id, target_step=target_step, allow_missing_run_id=allow_missing_run_id
-        ):
-            if not replaced:
-                out_records.append(rec_d)
-                replaced = True
-            # Drop any extra duplicate rows for the same (run_id, step)
-            continue
-        out_records.append(prev)
-    if not replaced:
-        out_records.append(rec_d)
+    out_records = _upsert_evaluation_records(
+        records, rec_d, allow_missing_run_id=allow_missing_run_id
+    )
     val_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = val_path.with_suffix(val_path.suffix + ".tmp")
     tmp.write_text(
@@ -762,6 +817,7 @@ def run_durable_evaluation_step(
     save_checkpoint_fn: Callable[[int, int | None, bool], None],
     evaluate_fn: Callable[[int], dict[str, Any]],
     already_saved_pending: bool = False,
+    evaluation_id: str | None = None,
     on_result_fn: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run or recover one evaluation step durably without stale replay or split state (#318/#335).
@@ -771,8 +827,8 @@ def run_durable_evaluation_step(
          ``pending_eval_step=step`` and ALWAYS invoke ``evaluate_fn(step)`` — never silently reuse
          a stale ``val_trajectory.jsonl`` row from an earlier run.
       2. On interrupted-evaluation recovery (``already_saved_pending=True``), replay an exact
-         ``(run_id, step)`` trajectory row if already written between evaluation and post-eval save;
-         otherwise invoke ``evaluate_fn(step)`` once.
+         ``(run_id, step, evaluation_id)`` row only. The caller saves the same unique ID in the
+         pending checkpoint. Legacy checkpoints without an ID must evaluate again.
       3. Run ``on_result_fn(v_rec)`` after inserting ``v_rec`` into ``val_history``, then re-upsert
          the finalized record into ``val_history`` and ``val_path`` so history, JSONL, and the
          final checkpoint store the exact same finalized record.
@@ -780,14 +836,18 @@ def run_durable_evaluation_step(
     """
     step_i = int(step)
     existing: dict[str, Any] | None = None
-    if already_saved_pending:
-        existing = read_val_trajectory_record(val_path, run_id=run_id, step=step_i)
-    else:
+    if not already_saved_pending:
         save_checkpoint_fn(step_i, step_i, False)
+    elif evaluation_id:
+        candidate = read_val_trajectory_record(val_path, run_id=run_id, step=step_i)
+        if candidate is not None and candidate.get("evaluation_id") == evaluation_id:
+            existing = candidate
     if existing is not None:
         v_rec = dict(existing)
     else:
         v_rec = dict(evaluate_fn(step_i))
+    if evaluation_id:
+        v_rec["evaluation_id"] = evaluation_id
     v_rec["step"] = step_i
     v_rec["run_id"] = str(run_id)
     upsert_val_history_record(val_history, v_rec)

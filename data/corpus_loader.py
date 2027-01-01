@@ -17,6 +17,7 @@ import json
 import math
 from pathlib import Path
 from typing import Any, Literal, overload
+import warnings
 
 import numpy as np
 
@@ -30,7 +31,8 @@ from .arrow_pool import (
     normalize_hitlist_endpoint_name,
     normalize_qualifier_strict,
 )
-from .hitlist_normalizer import ContrastCurationPolicy, PeptideFlankHydrator
+from .contrast_plans import ContrastPair, ContrastPlan, PlanResult, resolve_contrast_plan
+from .hitlist_normalizer import ContrastCurationPolicy, CuratedContrast, PeptideFlankHydrator
 from .modular import MHCInput
 
 
@@ -862,14 +864,18 @@ def _holdout_species_keep_mask(
     if not exclude_prefixes or n == 0:
         return keep
     names = set(tbl.schema.names)
-    if "species_mhc" in names:
+    for column in ("species_mhc", "arm_b_species_mhc"):
+        if column not in names:
+            continue
         sp_low = pc.utf8_lower(
-            pc.utf8_trim_whitespace(pc.fill_null(tbl["species_mhc"].cast(pa.string()), ""))
+            pc.utf8_trim_whitespace(pc.fill_null(tbl[column].cast(pa.string()), ""))
         )
         for pref in exclude_prefixes:
             keep = pc.and_(keep, pc.invert(pc.starts_with(sp_low, pref)))
-    if "mhc_ids" in names and excluded_mhc_ids:
-        mids_arr = tbl["mhc_ids"].combine_chunks()
+    for column in ("mhc_ids", "arm_b_mhc_ids"):
+        if column not in names or not excluded_mhc_ids:
+            continue
+        mids_arr = tbl[column].combine_chunks()
         flat_vals = mids_arr.values
         if len(flat_vals) > 0:
             excl_pa = pa.array(sorted(int(x) for x in excluded_mhc_ids), type=pa.int32())
@@ -1120,39 +1126,21 @@ def extract_dia_vs_dda_pairs_from_contrasts(
     ]
 
 
-def build_apc_contrast_pool_from_contrasts(
-    contrasts_table: Any | None,
+def _filter_apc_contrasts(
+    contrasts_table: Any,
     *,
+    canonical_split: str,
+    split_policy: str,
+    protected: Any,
+    exclude_mhc_species: Iterable[str],
     mhc_by_id: Mapping[int, MHCInput],
-    mhc_tuple: tuple[MHCInput, ...],
-    id_to_slot: Mapping[int, int],
-    split: str = "train",
-    protected: Any | None = None,
-    max_rows: int | None = None,
-    split_policy: str = "hitlist_native",
-    exclude_mhc_species: Iterable[str] = (),
-    flank_hydrator: PeptideFlankHydrator | None = None,
-    curation_policy: ContrastCurationPolicy | None = None,
-    allow_test_split: bool = True,
-) -> ArrowObservationPool | None:
-    """Convert Hitlist ``contrasts.parquet`` perturbation pairs into ``QUANT_CONTRAST_KEY`` rows."""
-    # Validate and canonicalize split ONCE before scanning (#244, #257)
-    canonical_split = _normalize_split_request(split, allow_test_split=allow_test_split)
-    if split_policy not in ("hitlist_native", "presto_canonical_embargo"):
-        raise ValueError(
-            f"Unsupported split_policy={split_policy!r}; expected 'hitlist_native' or "
-            "'presto_canonical_embargo'"
-        )
-    if contrasts_table is None or int(contrasts_table.num_rows) == 0:
-        return None
+    max_rows: int | None,
+) -> tuple[Any, str] | None:
+    """Select eligible pairs before decoding. Preserve source order and cap deterministically."""
     import pyarrow as pa
     import pyarrow.compute as _pc_mod
 
-    from .biological_context import map_perturbation_to_context as _map_perturbation_to_context
-    from ..training.helpers import QUANT_CONTRAST_KEY
-
     pc: Any = _pc_mod
-    policy = curation_policy if curation_policy is not None else ContrastCurationPolicy()
     names = set(contrasts_table.schema.names)
     ct_col = (
         "contrast_type"
@@ -1265,11 +1253,228 @@ def build_apc_contrast_pool_from_contrasts(
         step = max(1, n_sub // int(max_rows))
         sub = sub.take(pa.array(np.arange(0, n_sub, step, dtype=np.int32)[: int(max_rows)]))
 
-    # Materialize compact ZSTD-compressed Observation dicts for train_v8 apc_contrast_loss
-    from .arrow_pool import _ZstdRowStore
-    from .biology_sequences import offline_context_signature
-    from .modular import SCHEMA
+    return sub, ct_col
 
+
+def _prep_units_for(prep: Mapping[str, float] | None) -> dict[str, str]:
+    if not prep:
+        return {}
+    unit_map = {
+        "temperature_c": "C",
+        "ph": "pH",
+        "incubation_time_min": "min",
+    }
+    return {k: unit_map[k] for k in prep if k in unit_map}
+
+
+def _curate_apc_contrast(
+    row: Mapping[str, Any],
+    pair: ContrastPair,
+    plan: ContrastPlan,
+    *,
+    dataset_id: str,
+    policy: ContrastCurationPolicy,
+) -> CuratedContrast | None:
+    """Apply label and censoring policy per observation, including on a cached plan."""
+    delta = row.get("delta_value")
+    va, vb = row.get("value_a"), row.get("value_b")
+    return policy.curate(
+        perturbation_target=pair.target,
+        perturbation_mode=plan.mode,
+        delta_value=float(delta) if delta is not None and math.isfinite(float(delta)) else None,
+        delta_unit=str(row.get("delta_unit") or "").strip().lower(),
+        dataset_id=dataset_id,
+        contrast_type=pair.kind,
+        has_mhc=bool(pair.a.mhc_ids),
+        value_a=float(va) if va is not None else None,
+        value_b=float(vb) if vb is not None else None,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _SerializedContrast:
+    data: bytes
+    endpoint: str
+    hydrated: bool
+
+
+def _serialize_apc_contrast(
+    row: Mapping[str, Any],
+    pair: ContrastPair,
+    plan: ContrastPlan,
+    curated: CuratedContrast,
+    *,
+    dataset_id: str,
+    peptide: str,
+    slot_ids: list[int],
+    canonical_split: str,
+    row_number: int,
+    flank_hydrator: PeptideFlankHydrator | None,
+) -> _SerializedContrast:
+    from .modular import SCHEMA
+    from ..training.helpers import QUANT_CONTRAST_KEY
+
+    hydrated = False
+    # Scope plex_id by dataset_id so local sample_group_ids never collide (#268)
+    raw_sg_id = str(row.get("sample_group_id") or "").strip()
+    scoped_plex_id = f"{dataset_id}::{raw_sg_id}" if raw_sg_id else dataset_id
+
+    ms_map: dict[str, str] = {}
+    for col_k, axis_k in _HITLIST_MS_AXIS_COLUMNS:
+        if col_k in row:
+            mv_c = canonicalize_hitlist_ms_assay_value(axis_k, row.get(col_k))
+            if mv_c:
+                ms_map[axis_k] = mv_c
+
+    ctx_d: dict[str, Any] = {}
+    if plan.interventions:
+        ctx_d["interventions"] = plan.interventions
+    if plan.cytokines:
+        ctx_d["cytokines"] = plan.cytokines
+    if plan.components:
+        ctx_d["components"] = plan.components
+    if plan.enzyme:
+        ctx_d["enzyme"] = plan.enzyme
+    if plan.preparation:
+        ctx_d["preparation"] = plan.preparation
+        ctx_d["preparation_units"] = _prep_units_for(plan.preparation)
+    if ms_map:
+        ctx_d["ms_assay"] = ms_map
+    # Hydrate flanks non-destructively scoped by source_protein (#248, #249)
+    row_sn = str(row.get("source_n") or "").strip().upper()
+    row_sc = str(row.get("source_c") or "").strip().upper()
+    row_nt = row.get("n_terminus")
+    row_ct = row.get("c_terminus")
+    if row_sn:
+        ctx_d["source_n"] = row_sn
+    if row_sc:
+        ctx_d["source_c"] = row_sc
+    if row_nt is not None:
+        ctx_d["n_terminus"] = bool(row_nt)
+    if row_ct is not None:
+        ctx_d["c_terminus"] = bool(row_ct)
+    if (not row_sn or not row_sc) and flank_hydrator is not None:
+        got_f = flank_hydrator.lookup(
+            peptide, source_protein=str(row.get("source_protein") or "").strip() or None
+        )
+        if got_f is not None:
+            h_sn, h_sc, h_nt, h_ct = got_f
+            did_hyd = False
+            if not row_sn and h_sn:
+                ctx_d["source_n"] = h_sn
+                did_hyd = True
+            if not row_sc and h_sc:
+                ctx_d["source_c"] = h_sc
+                did_hyd = True
+            if row_nt is None and h_nt is not None:
+                ctx_d["n_terminus"] = bool(h_nt)
+                did_hyd = True
+            if row_ct is None and h_ct is not None:
+                ctx_d["c_terminus"] = bool(h_ct)
+                did_hyd = True
+            if did_hyd:
+                hydrated = True
+
+    ep_out = (
+        str(plan.endpoint_override)
+        if plan.endpoint_override
+        else ("elution_observation" if slot_ids else "proteasome_observation")
+    )
+    qmeta: dict[str, Any] = {
+        "dataset_id": dataset_id,
+        "plex_id": scoped_plex_id,
+        "raw_sample_group_id": raw_sg_id,
+        "condition_id": pair.a.condition,
+        "control_condition_id": pair.b.condition,
+        "perturbation_target": pair.target,
+        "perturbation_mode": plan.mode,
+        "contrast_type": pair.kind,
+        "target_log2_fc": curated.target_log2_fc,
+        "fc_censor_status": curated.fc_censor_status,
+        "calibration_mode": curated.calibration_mode,
+        "weight": curated.weight,
+        "control_interventions": plan.control_interventions,
+        "control_cytokines": plan.control_cytokines,
+        "control_components": plan.control_components,
+    }
+    if plan.has_control_enzyme:
+        qmeta["control_enzyme"] = plan.control_enzyme
+    if plan.control_preparation:
+        qmeta["control_preparation"] = plan.control_preparation
+        qmeta["control_preparation_units"] = _prep_units_for(plan.control_preparation)
+    if plan.control_mhc:
+        qmeta["control_mhc"] = plan.control_mhc
+
+    obs_d: dict[str, Any] = {
+        "schema": SCHEMA,
+        "observation_id": str(
+            row.get("contrast_id") or row.get("comparison_id") or f"hl4_ctr:{row_number}"
+        ),
+        "endpoint": ep_out,
+        "source": dataset_id,
+        "peptide": peptide,
+        "mhc_ids": slot_ids,
+        "context": ctx_d,
+        "split": canonical_split,
+        "value": 1.0,
+        "unit": "binary",
+        "qualifier": "=",
+        "provenance": {
+            "study_id": str(row.get("study_id") or dataset_id),
+            "dataset_id": dataset_id,
+            QUANT_CONTRAST_KEY: qmeta,
+        },
+    }
+    return _SerializedContrast(
+        json.dumps(obs_d, separators=(",", ":")).encode("utf-8"), ep_out, hydrated
+    )
+
+
+def build_apc_contrast_pool_from_contrasts(
+    contrasts_table: Any | None,
+    *,
+    mhc_by_id: Mapping[int, MHCInput],
+    mhc_tuple: tuple[MHCInput, ...],
+    id_to_slot: Mapping[int, int],
+    split: str = "train",
+    protected: Any | None = None,
+    max_rows: int | None = None,
+    split_policy: str = "hitlist_native",
+    exclude_mhc_species: Iterable[str] = (),
+    flank_hydrator: PeptideFlankHydrator | None = None,
+    curation_policy: ContrastCurationPolicy | None = None,
+    allow_test_split: bool = True,
+) -> ArrowObservationPool | None:
+    """Convert Hitlist ``contrasts.parquet`` perturbation pairs into ``QUANT_CONTRAST_KEY`` rows."""
+    # Validate and canonicalize split ONCE before scanning (#244, #257)
+    canonical_split = _normalize_split_request(split, allow_test_split=allow_test_split)
+    if split_policy not in ("hitlist_native", "presto_canonical_embargo"):
+        raise ValueError(
+            f"Unsupported split_policy={split_policy!r}; expected 'hitlist_native' or "
+            "'presto_canonical_embargo'"
+        )
+    if contrasts_table is None or int(contrasts_table.num_rows) == 0:
+        return None
+    import pyarrow as pa
+
+    from .arrow_pool import _ZstdRowStore
+
+    selected = _filter_apc_contrasts(
+        contrasts_table,
+        canonical_split=canonical_split,
+        split_policy=split_policy,
+        protected=protected,
+        exclude_mhc_species=exclude_mhc_species,
+        mhc_by_id=mhc_by_id,
+        max_rows=max_rows,
+    )
+    if selected is None:
+        return None
+    sub, ct_col = selected
+    catalog_ids = set(id_to_slot).intersection(mhc_by_id)
+    policy = curation_policy if curation_policy is not None else ContrastCurationPolicy()
+    cache: dict[ContrastPair, PlanResult] = {}
+    drop_counts: dict[str, int] = {}
     rows_json: list[bytes] = []
     out_splits: list[str] = []
     out_eps: list[str] = []
@@ -1282,520 +1487,6 @@ def build_apc_contrast_pool_from_contrasts(
     out_nals: list[int] = []
     out_perts: list[str] = []
 
-    def _infer_pert_mode(ctype_s: str, cond_a_s: str, pert_s: str) -> str:
-        c_low = f"{cond_a_s} {pert_s}".lower()
-        if ctype_s == "cytokine_stimulation" or any(
-            k in c_low for k in ("ifng", "ifn_g", "tnfa", "gmcsf", "il4")
-        ):
-            return "cytokine"
-        if any(k in c_low for k in ("inhib", "epox", "carfilz", "bortez", "mg132", "palbo")):
-            return "inhibitor"
-        if any(k in c_low for k in ("oe", "overexpr", "transfect", "transduc", "+dm", "erap2_oe")):
-            return "overexpression"
-        if any(k in c_low for k in ("kd", "sirna", "shrna", "knockdown")):
-            return "knockdown"
-        if ctype_s in ("dm_editing", "apc_perturbation"):
-            return "knockout"
-        return "knockout"
-
-    def _tok_upper_set(raw: Any) -> frozenset[str]:
-        if raw is None:
-            return frozenset()
-        s = str(raw).strip()
-        if not s:
-            return frozenset()
-        return frozenset(t.strip().upper() for t in s.split(";") if t.strip())
-
-    def _opt_finite_float(raw: Any) -> float | None:
-        if raw is None:
-            return None
-        try:
-            v = float(raw)
-        except (TypeError, ValueError):
-            return None
-        return v if math.isfinite(v) else None
-
-    def _serialize_mhc_min(m_obj: MHCInput) -> dict[str, Any]:
-        d_m: dict[str, Any] = {
-            "groove1": m_obj.groove1,
-            "groove2": m_obj.groove2,
-            "mhc_class": m_obj.mhc_class,
-        }
-        if m_obj.stalk1:
-            d_m["stalk1"] = m_obj.stalk1
-        if m_obj.stalk2:
-            d_m["stalk2"] = m_obj.stalk2
-        if m_obj.species1:
-            d_m["species1"] = m_obj.species1
-        if m_obj.species2:
-            d_m["species2"] = m_obj.species2
-        return d_m
-
-    def _apply_ctrl_state(
-        pert_d: dict[str, Any], ctrl_spec: Mapping[str, Any] | None, *, is_interv: bool = False
-    ) -> dict[str, Any]:
-        if is_interv and isinstance(ctrl_spec, Mapping) and not ctrl_spec:
-            return {}
-        out_d = dict(pert_d)
-        for k, st in (ctrl_spec or {}).items():
-            if st in ("absent", "none", None):
-                out_d.pop(str(k), None)
-            elif isinstance(st, dict):
-                out_d[str(k)] = dict(st)
-            else:
-                out_d[str(k)] = {"state": str(st)}
-        return out_d
-
-    # Cache per unique arm-pair metadata key -> ~200x faster across 4M rows!
-    pair_ctx_cache: dict[tuple[Any, ...], tuple[dict[str, Any] | None, str]] = {}
-    drop_counts: dict[str, int] = {}
-
-    def _prep_units_for(prep: Mapping[str, float] | None) -> dict[str, str]:
-        if not prep:
-            return {}
-        unit_map = {
-            "temperature_c": "C",
-            "ph": "pH",
-            "incubation_time_min": "min",
-        }
-        return {k: unit_map[k] for k in prep if k in unit_map}
-
-    def _resolve_pair_plan(
-        ctype_s: str,
-        cond_a: str,
-        cond_b: str,
-        pert_t: str,
-        sa_mode: str,
-        sa_act_s: str,
-        sa_abs_s: str,
-        sb_act_s: str,
-        sb_abs_s: str,
-        sa_cyto_s: str,
-        sb_cyto_s: str,
-        sa_inc: float | None,
-        sb_inc: float | None,
-        sa_temp: float | None,
-        sb_temp: float | None,
-        sa_ph: float | None,
-        sb_ph: float | None,
-        raw_mids_t: tuple[int, ...],
-        arm_b_mids_t: tuple[int, ...],
-    ) -> tuple[dict[str, Any] | None, str]:
-        ckey = (
-            ctype_s,
-            cond_a,
-            cond_b,
-            pert_t,
-            sa_mode,
-            sa_act_s,
-            sa_abs_s,
-            sb_act_s,
-            sb_abs_s,
-            sa_cyto_s,
-            sb_cyto_s,
-            sa_inc,
-            sb_inc,
-            sa_temp,
-            sb_temp,
-            sa_ph,
-            sb_ph,
-            raw_mids_t,
-            arm_b_mids_t,
-        )
-        hit = pair_ctx_cache.get(ckey)
-        if hit is not None:
-            return hit
-
-        sa_act = _tok_upper_set(sa_act_s)
-        sa_abs = _tok_upper_set(sa_abs_s)
-        sb_act = _tok_upper_set(sb_act_s)
-        sb_abs = _tok_upper_set(sb_abs_s)
-        sa_cyto = _tok_upper_set(sa_cyto_s)
-        sb_cyto = _tok_upper_set(sb_cyto_s)
-
-        intervs_d: dict[str, dict[str, Any]] = {}
-        cytos_d: dict[str, dict[str, Any]] = {}
-        comps_d: dict[str, dict[str, Any]] = {}
-        ctrl_i: dict[str, str] = {}
-        ctrl_c: dict[str, str] = {}
-        ctrl_comp: dict[str, Any] = {}
-        enz_a: str | None = None
-        enz_b: str | None = None
-        has_ctrl_enz = False
-        prep_a: dict[str, float] | None = None
-        prep_b: dict[str, float] | None = None
-        ctrl_mhc_dicts: list[dict[str, Any]] | None = None
-        endpoint_override: str | None = None
-        eff_pmode = sa_mode
-
-        def _store(plan: dict[str, Any] | None, reason: str) -> tuple[dict[str, Any] | None, str]:
-            res = (plan, reason)
-            pair_ctx_cache[ckey] = res
-            return res
-
-        # 1. Cross-MHC allotype polymorphism contrast (e.g. HLA-B*44:02 vs B*44:05, SLA-1 R156A)
-        if (
-            sa_mode == "allotype_variant"
-            and raw_mids_t
-            and arm_b_mids_t
-            and raw_mids_t != arm_b_mids_t
-            and all(m in mhc_by_id for m in arm_b_mids_t)
-        ):
-            ctrl_mhc_dicts = [_serialize_mhc_min(mhc_by_id[m]) for m in arm_b_mids_t]
-            return _store(
-                {
-                    "intervs": {},
-                    "cytos": {},
-                    "comps": {},
-                    "ctrl_i": {},
-                    "ctrl_c": {},
-                    "ctrl_comp": {},
-                    "enz_a": None,
-                    "enz_b": None,
-                    "has_ctrl_enz": False,
-                    "prep_a": None,
-                    "prep_b": None,
-                    "ctrl_mhc": ctrl_mhc_dicts,
-                    "eff_pmode": "allotype_variant",
-                    "endpoint_override": None,
-                },
-                "ok_cross_mhc",
-            )
-
-        # 2. Pure physical condition contrasts (temperature ramp, pH shift, timecourse)
-        #    when machinery/cytokines/MHC match across arms (or explicit thermal/pH mode).
-        eff_ta = sa_temp if sa_temp is not None else (37.0 if sb_temp is not None else None)
-        eff_tb = sb_temp if sb_temp is not None else (37.0 if sa_temp is not None else None)
-        has_temp_delta = eff_ta is not None and eff_tb is not None and abs(eff_ta - eff_tb) > 1e-3
-        eff_pha = sa_ph if sa_ph is not None else (7.4 if sb_ph is not None else None)
-        eff_phb = sb_ph if sb_ph is not None else (7.4 if sa_ph is not None else None)
-        has_ph_delta = eff_pha is not None and eff_phb is not None and abs(eff_pha - eff_phb) > 1e-3
-        has_inc_delta = sa_inc is not None and sb_inc is not None and abs(sa_inc - sb_inc) > 1e-6
-
-        if (
-            sa_mode
-            in (
-                "none",
-                "",
-                "thermal",
-                "thermal_ramp",
-                "temperature",
-                "thermostability",
-                "heat",
-                "cetsa",
-                "ph",
-                "ph_shift",
-            )
-            and sa_act == sb_act
-            and sa_abs == sb_abs
-            and sa_cyto == sb_cyto
-            and (not arm_b_mids_t or raw_mids_t == arm_b_mids_t)
-        ):
-            if has_temp_delta or has_ph_delta:
-                pa_phys: dict[str, float] = {}
-                pb_phys: dict[str, float] = {}
-                if eff_ta is not None and eff_tb is not None:
-                    pa_phys["temperature_c"] = float(eff_ta)
-                    pb_phys["temperature_c"] = float(eff_tb)
-                if eff_pha is not None and eff_phb is not None:
-                    pa_phys["ph"] = float(eff_pha)
-                    pb_phys["ph"] = float(eff_phb)
-                if sa_inc is not None:
-                    pa_phys["incubation_time_min"] = float(sa_inc)
-                if sb_inc is not None:
-                    pb_phys["incubation_time_min"] = float(sb_inc)
-                return _store(
-                    {
-                        "intervs": {},
-                        "cytos": {},
-                        "comps": {},
-                        "ctrl_i": {},
-                        "ctrl_c": {},
-                        "ctrl_comp": {},
-                        "enz_a": None,
-                        "enz_b": None,
-                        "has_ctrl_enz": False,
-                        "prep_a": pa_phys,
-                        "prep_b": pb_phys,
-                        "ctrl_mhc": None,
-                        "eff_pmode": "thermal_ramp" if has_temp_delta else "ph_shift",
-                        "endpoint_override": None,
-                    },
-                    "ok_thermal_ramp" if has_temp_delta else "ok_ph_shift",
-                )
-            if has_inc_delta and sa_inc is not None and sb_inc is not None:
-                if {"PSMB8", "PSMB9", "PSMB10", "I20S"} & sa_act:
-                    enz_a = enz_b = "i20s"
-                elif {"PSMB5", "PSMB6", "PSMB7", "C20S"} & sa_act:
-                    enz_a = enz_b = "c20s"
-                elif "ERAP1" in sa_act:
-                    enz_a = enz_b = "erap1"
-                elif "ERAP2" in sa_act:
-                    enz_a = enz_b = "erap2"
-                elif "LNPEP" in sa_act or "IRAP" in sa_act:
-                    enz_a = enz_b = "irap"
-                else:
-                    enz_a = enz_b = "proteasome"
-                has_ctrl_enz = True
-                prep_a = {"incubation_time_min": sa_inc}
-                prep_b = {"incubation_time_min": sb_inc}
-                if sa_temp is not None:
-                    prep_a["temperature_c"] = float(sa_temp)
-                if sb_temp is not None:
-                    prep_b["temperature_c"] = float(sb_temp)
-                if sa_ph is not None:
-                    prep_a["ph"] = float(sa_ph)
-                if sb_ph is not None:
-                    prep_b["ph"] = float(sb_ph)
-                return _store(
-                    {
-                        "intervs": {},
-                        "cytos": {},
-                        "comps": {},
-                        "ctrl_i": {},
-                        "ctrl_c": {},
-                        "ctrl_comp": {},
-                        "enz_a": enz_a,
-                        "enz_b": enz_b,
-                        "has_ctrl_enz": has_ctrl_enz,
-                        "prep_a": prep_a,
-                        "prep_b": prep_b,
-                        "ctrl_mhc": None,
-                        "eff_pmode": "timecourse",
-                        "endpoint_override": None,
-                    },
-                    "ok_timecourse",
-                )
-            if sa_mode == "none":
-                return _store(None, "non_perturbation_none_mode")
-
-        # 3. MHC-free proteasome isoform swap / i20S induction (winter_2017, invitrospi, goldberg)
-        a_has_i20s = bool({"PSMB8", "PSMB9", "PSMB10", "I20S"} & sa_act)
-        b_has_i20s = bool({"PSMB8", "PSMB9", "PSMB10", "I20S"} & sb_act)
-        a_has_c20s = bool({"PSMB5", "PSMB6", "PSMB7", "C20S"} & sa_act)
-        b_has_c20s = bool({"PSMB5", "PSMB6", "PSMB7", "C20S"} & sb_act)
-        if not raw_mids_t and ctype_s == "proteasome_isoform" and a_has_i20s and not b_has_i20s:
-            enz_a = "i20s"
-            enz_b = "c20s"
-            has_ctrl_enz = True
-            if not a_has_c20s and b_has_c20s:
-                # Pure i20S vs c20S swap (winter_2017, invitrospi_2023)
-                for g in ("PSMB8", "PSMB9", "PSMB10"):
-                    comps_d[g] = {"state": "intact"}
-                    ctrl_comp[g] = "lost"
-                for g in ("PSMB5", "PSMB6", "PSMB7"):
-                    comps_d[g] = {"state": "lost"}
-                    ctrl_comp[g] = "intact"
-            else:
-                # Immunoproteasome induction on top of c20S (goldberg_2025_mapp)
-                for g in ("PSMB8", "PSMB9", "PSMB10"):
-                    k_int = f"transfection:{g}"
-                    intervs_d[k_int] = {"state": "present"}
-                    ctrl_i[k_int] = "absent"
-                    comps_d[g] = {"state": "intact"}
-                    ctrl_comp[g] = "lost"
-            return _store(
-                {
-                    "intervs": intervs_d,
-                    "cytos": {},
-                    "comps": comps_d,
-                    "ctrl_i": ctrl_i,
-                    "ctrl_c": {},
-                    "ctrl_comp": ctrl_comp,
-                    "enz_a": enz_a,
-                    "enz_b": enz_b,
-                    "has_ctrl_enz": has_ctrl_enz,
-                    "prep_a": None,
-                    "prep_b": None,
-                    "ctrl_mhc": None,
-                    "eff_pmode": "overexpression",
-                    "endpoint_override": "proteasome_observation",
-                },
-                "ok_proteasome_isoform_diff",
-            )
-
-        # 4. MHC-free ERAP/IRAP enzyme addition or allotype comparison (stamatakis_2020/2021)
-        from .biology_sequences import (
-            extract_enzyme_concentration_uM,
-            extract_erap1_haplotype_token,
-        )
-
-        hap_a = extract_erap1_haplotype_token(cond_a)
-        hap_b = extract_erap1_haplotype_token(cond_b)
-        conc_a = extract_enzyme_concentration_uM(cond_a)
-        conc_b = extract_enzyme_concentration_uM(cond_b)
-        gained_trim = [g for g in ("ERAP1", "ERAP2", "LNPEP") if g in sa_act and g not in sb_act]
-        if (
-            not raw_mids_t
-            and ctype_s == "erap_allotype"
-            and (gained_trim or (hap_a and hap_a != hap_b))
-        ):
-            if gained_trim:
-                for g in gained_trim:
-                    k_int = f"transfection:{g}"
-                    intervs_d[k_int] = {"state": "present"}
-                    ctrl_i[k_int] = "absent"
-                    comps_d[g] = {"state": "intact"}
-                    ctrl_comp[g] = "lost"
-                if len(gained_trim) == 1:
-                    enz_map = {"ERAP1": hap_a or "erap1", "ERAP2": "erap2", "LNPEP": "irap"}
-                    enz_a = enz_map[gained_trim[0]]
-                    enz_b = hap_b
-                    has_ctrl_enz = True
-                elif set(gained_trim) == {"ERAP1", "ERAP2"}:
-                    enz_a = "erap1_erap2"
-                    enz_b = None
-                    has_ctrl_enz = True
-            else:
-                enz_a = hap_a
-                enz_b = hap_b or "erap1"
-                has_ctrl_enz = True
-            prep_a_e = {"concentration_uM": conc_a} if conc_a is not None else None
-            prep_b_e = (
-                {"concentration_uM": conc_b} if (conc_b is not None and not gained_trim) else None
-            )
-            return _store(
-                {
-                    "intervs": intervs_d,
-                    "cytos": {},
-                    "comps": comps_d,
-                    "ctrl_i": ctrl_i,
-                    "ctrl_c": {},
-                    "ctrl_comp": ctrl_comp,
-                    "enz_a": enz_a,
-                    "enz_b": enz_b,
-                    "has_ctrl_enz": has_ctrl_enz,
-                    "prep_a": prep_a_e,
-                    "prep_b": prep_b_e,
-                    "ctrl_mhc": None,
-                    "eff_pmode": "absent_vs_present" if gained_trim else "allotype_variant",
-                    "endpoint_override": "digest_observation",
-                },
-                "ok_erap_enzyme_addition",
-            )
-
-        # 5. Structured perturbation_mode (prefer samples.parquet; fallback to heuristic if empty)
-        eff_pmode = sa_mode if sa_mode else _infer_pert_mode(ctype_s, cond_a, pert_t)
-        eff_target = pert_t
-        cond_a_low = cond_a.lower()
-        if eff_pmode == "inhibitor" and "torin" in f"{cond_a_low} {pert_t.lower()}":
-            eff_target = "MTOR"
-        mapped = _map_perturbation_to_context(eff_target, eff_pmode, cond_a)
-        if mapped is None:
-            return _store(None, "unmapped_perturbation")
-        intervs_o, cytos_o, comps_o, ctrl_i_m, ctrl_c_m, ctrl_comp_m = mapped
-        intervs_d = {k: {"state": v.state} for k, v in intervs_o.items()}
-        cytos_d = {k: {"state": v.state} for k, v in cytos_o.items()}
-        comps_d = {
-            k: (
-                {"state": v.state, "activity": v.activity}
-                if v.activity is not None
-                else {"state": v.state}
-            )
-            for k, v in comps_o.items()
-        }
-        ctrl_i = dict(ctrl_i_m)
-        ctrl_c = dict(ctrl_c_m)
-        ctrl_comp = dict(ctrl_comp_m or {})
-
-        # Preserve HLA-DO dose tiers on overexpression ratio contrasts (olsson_2022_dodm_ratio);
-        # use valid Component state "unknown" + continuous activity (0.5/1.0/2.0) alongside
-        # positive transfection:HLA-DO so PhysiologicalContextEncoder encodes exact dose ordering!
-        if eff_pmode == "overexpression" and "HLA-DO" in comps_d:
-            if "_do_low" in cond_a_low:
-                comps_d["HLA-DO"] = {
-                    "state": "unknown",
-                    "activity": 0.5,
-                    "unit": "relative_expression",
-                }
-            elif "_do_med" in cond_a_low:
-                comps_d["HLA-DO"] = {
-                    "state": "unknown",
-                    "activity": 1.0,
-                    "unit": "relative_expression",
-                }
-            elif "_do_high" in cond_a_low:
-                comps_d["HLA-DO"] = {
-                    "state": "unknown",
-                    "activity": 2.0,
-                    "unit": "relative_expression",
-                }
-
-        # Keep MHC-free arms on the same processing_cleavage head (avoid is_tap_bin mismatch!)
-        if not raw_mids_t:
-            if ctype_s == "erap_allotype":
-                enz_a = enz_b = "erap1"
-                has_ctrl_enz = True
-                endpoint_override = "digest_observation"
-            elif ctype_s == "proteasome_isoform":
-                enz_a = enz_b = "i20s" if a_has_i20s else "c20s"
-                has_ctrl_enz = True
-            elif ctype_s == "cytokine_stimulation":
-                enz_a = "i20s" if a_has_i20s else "c20s"
-                enz_b = "c20s"
-                has_ctrl_enz = True
-
-        # Preserve explicit physical conditions (temperature_c, pH, incubation_time_min) on
-        # structured biological contrasts too (e.g. perturbation assayed at non-37 C or acidic pH)
-        if has_temp_delta or has_ph_delta or has_inc_delta:
-            pa_m = dict(prep_a or {})
-            pb_m = dict(prep_b or {})
-            if eff_ta is not None and eff_tb is not None and has_temp_delta:
-                pa_m["temperature_c"] = float(eff_ta)
-                pb_m["temperature_c"] = float(eff_tb)
-            if eff_pha is not None and eff_phb is not None and has_ph_delta:
-                pa_m["ph"] = float(eff_pha)
-                pb_m["ph"] = float(eff_phb)
-            if has_inc_delta and sa_inc is not None and sb_inc is not None:
-                pa_m["incubation_time_min"] = float(sa_inc)
-                pb_m["incubation_time_min"] = float(sb_inc)
-            if pa_m:
-                prep_a = pa_m
-            if pb_m:
-                prep_b = pb_m
-
-        # 6. Offline non-zero-delta invariant gate (guarantees non-zero PrestoV8 input diff!)
-        eff_ctrl_i = _apply_ctrl_state(intervs_d, ctrl_i, is_interv=True)
-        eff_ctrl_c = _apply_ctrl_state(cytos_d, ctrl_c)
-        eff_ctrl_comp = _apply_ctrl_state(comps_d, ctrl_comp)
-        sig_a = offline_context_signature(
-            interventions=intervs_d,
-            cytokines=cytos_d,
-            components=comps_d,
-            enzyme=enz_a,
-            preparation=prep_a,
-        )
-        sig_b = offline_context_signature(
-            interventions=eff_ctrl_i,
-            cytokines=eff_ctrl_c,
-            components=eff_ctrl_comp,
-            enzyme=(enz_b if has_ctrl_enz else enz_a),
-            preparation=prep_b,
-        )
-        if sig_a == sig_b:
-            return _store(None, "zero_resolvable_delta")
-
-        return _store(
-            {
-                "intervs": intervs_d,
-                "cytos": cytos_d,
-                "comps": comps_d,
-                "ctrl_i": ctrl_i,
-                "ctrl_c": ctrl_c,
-                "ctrl_comp": ctrl_comp,
-                "enz_a": enz_a,
-                "enz_b": enz_b,
-                "has_ctrl_enz": has_ctrl_enz,
-                "prep_a": prep_a,
-                "prep_b": prep_b,
-                "ctrl_mhc": None,
-                "eff_pmode": eff_pmode,
-                "endpoint_override": endpoint_override,
-            },
-            "ok_structured",
-        )
-
-    sub_names = set(sub.schema.names)
     idx_r = 0
     n_censored = 0
     n_flank_hydrated = 0
@@ -1803,201 +1494,38 @@ def build_apc_contrast_pool_from_contrasts(
         for row in rec_batch.to_pylist():
             idx_r += 1
             pep_s = str(row.get("peptide") or "").strip().upper()
-            du_s = str(row.get("delta_unit") or "").strip().lower()
-            d_raw = row.get("delta_value")
-            if not pep_s:
-                continue
-            d_f: float | None = None
-            if d_raw is not None:
-                d_cand = float(d_raw)
-                if math.isfinite(d_cand):
-                    d_f = d_cand
-            if d_f is None and du_s != "presence_delta":
-                continue
-            va_raw = row.get("value_a")
-            vb_raw = row.get("value_b")
-            va_f = float(va_raw) if va_raw is not None else None
-            vb_f = float(vb_raw) if vb_raw is not None else None
-            ctype_s = str(row.get(ct_col) or "").strip().lower()
-            cond_a = str(row.get("condition_a") or "").strip()
-            cond_b = str(row.get("condition_b") or "").strip()
-            pert_t = str(row.get("perturbation_target") or "").strip()
-
-            # Validate ALL mhc_ids references BEFORE mapping/curating (#258)!
-            raw_mids = list(row.get("mhc_ids") or ())
-            missing_mids = [
-                m
-                for m in raw_mids
-                if (m is None or int(m) not in id_to_slot or int(m) not in mhc_by_id)
-            ]
-            if missing_mids:
-                raise KeyError(
-                    "Contrast references missing mhc_id(s) not in catalog: "
-                    f"{missing_mids[:5]} (#258)."
-                )
-            raw_mids_t = tuple(int(m) for m in raw_mids)
-            arm_b_mids_raw = list(row.get("arm_b_mhc_ids") or ())
-            arm_b_mids_t = tuple(int(m) for m in arm_b_mids_raw if m is not None)
-
-            sa_mode = str(row.get("perturbation_mode") or "").strip().lower()
-            plan, plan_reason = _resolve_pair_plan(
-                ctype_s,
-                cond_a,
-                cond_b,
-                pert_t,
-                sa_mode,
-                str(row.get("active_machinery") or ""),
-                str(row.get("absent_machinery") or ""),
-                str(row.get("arm_b_active_machinery") or ""),
-                str(row.get("arm_b_absent_machinery") or ""),
-                str(row.get("cytokines") or ""),
-                str(row.get("arm_b_cytokines") or ""),
-                _opt_finite_float(row.get("incubation_time_min")),
-                _opt_finite_float(row.get("arm_b_incubation_time_min")),
-                _opt_finite_float(row.get("temperature_c")),
-                _opt_finite_float(row.get("arm_b_temperature_c")),
-                _opt_finite_float(row.get("ph")),
-                _opt_finite_float(row.get("arm_b_ph")),
-                raw_mids_t,
-                arm_b_mids_t,
-            )
+            pair = ContrastPair.decode(row, ct_col, catalog_ids)
+            result = cache.get(pair)
+            if result is None:
+                result = cache[pair] = resolve_contrast_plan(pair, mhc_by_id)
+            plan, reason = result
             if plan is None:
-                drop_counts[plan_reason] = drop_counts.get(plan_reason, 0) + 1
+                drop_counts[reason] = drop_counts.get(reason, 0) + 1
                 continue
-
-            pmode = str(plan["eff_pmode"])
-            slot_ids = [int(id_to_slot[m]) for m in raw_mids_t]
             ds_id = str(row.get("dataset_id") or row.get("study_id") or "hitlist_contrasts").strip()
-            curated = policy.curate(
-                perturbation_target=pert_t,
-                perturbation_mode=pmode,
-                delta_value=d_f,
-                delta_unit=du_s,
-                dataset_id=ds_id,
-                contrast_type=ctype_s,
-                has_mhc=bool(slot_ids),
-                value_a=va_f,
-                value_b=vb_f,
-            )
+            curated = _curate_apc_contrast(row, pair, plan, dataset_id=ds_id, policy=policy)
             if curated is None:
                 drop_counts["policy_curate"] = drop_counts.get("policy_curate", 0) + 1
                 continue
-            if curated.fc_censor_status != "exact":
-                n_censored += 1
-            m_cls = str(mhc_by_id[raw_mids_t[0]].mhc_class) if raw_mids_t else "I"
-            # Scope plex_id by dataset_id so local sample_group_ids never collide (#268)
-            raw_sg_id = str(row.get("sample_group_id") or "").strip()
-            scoped_plex_id = f"{ds_id}::{raw_sg_id}" if raw_sg_id else ds_id
-
-            ms_map: dict[str, str] = {}
-            for col_k, axis_k in _HITLIST_MS_AXIS_COLUMNS:
-                if col_k in sub_names:
-                    mv_c = canonicalize_hitlist_ms_assay_value(axis_k, row.get(col_k))
-                    if mv_c:
-                        ms_map[axis_k] = mv_c
-
-            ctx_d: dict[str, Any] = {}
-            if plan["intervs"]:
-                ctx_d["interventions"] = plan["intervs"]
-            if plan["cytos"]:
-                ctx_d["cytokines"] = plan["cytos"]
-            if plan["comps"]:
-                ctx_d["components"] = plan["comps"]
-            if plan["enz_a"]:
-                ctx_d["enzyme"] = plan["enz_a"]
-            if plan["prep_a"]:
-                ctx_d["preparation"] = plan["prep_a"]
-                ctx_d["preparation_units"] = _prep_units_for(plan["prep_a"])
-            if ms_map:
-                ctx_d["ms_assay"] = ms_map
-            # Hydrate flanks non-destructively scoped by source_protein (#248, #249)
-            row_sn = str(row.get("source_n") or "").strip().upper()
-            row_sc = str(row.get("source_c") or "").strip().upper()
-            row_nt = row.get("n_terminus")
-            row_ct = row.get("c_terminus")
-            if row_sn:
-                ctx_d["source_n"] = row_sn
-            if row_sc:
-                ctx_d["source_c"] = row_sc
-            if row_nt is not None:
-                ctx_d["n_terminus"] = bool(row_nt)
-            if row_ct is not None:
-                ctx_d["c_terminus"] = bool(row_ct)
-            if (not row_sn or not row_sc) and flank_hydrator is not None:
-                got_f = flank_hydrator.lookup(
-                    pep_s, source_protein=str(row.get("source_protein") or "").strip() or None
-                )
-                if got_f is not None:
-                    h_sn, h_sc, h_nt, h_ct = got_f
-                    did_hyd = False
-                    if not row_sn and h_sn:
-                        ctx_d["source_n"] = h_sn
-                        did_hyd = True
-                    if not row_sc and h_sc:
-                        ctx_d["source_c"] = h_sc
-                        did_hyd = True
-                    if row_nt is None and h_nt is not None:
-                        ctx_d["n_terminus"] = bool(h_nt)
-                        did_hyd = True
-                    if row_ct is None and h_ct is not None:
-                        ctx_d["c_terminus"] = bool(h_ct)
-                        did_hyd = True
-                    if did_hyd:
-                        n_flank_hydrated += 1
-
-            ep_out = (
-                str(plan["endpoint_override"])
-                if plan["endpoint_override"]
-                else ("elution_observation" if slot_ids else "proteasome_observation")
+            slot_ids = [int(id_to_slot[m]) for m in pair.a.mhc_ids]
+            m_cls = str(mhc_by_id[pair.a.mhc_ids[0]].mhc_class) if slot_ids else "I"
+            serialized = _serialize_apc_contrast(
+                row,
+                pair,
+                plan,
+                curated,
+                dataset_id=ds_id,
+                peptide=pep_s,
+                slot_ids=slot_ids,
+                canonical_split=canonical_split,
+                row_number=idx_r,
+                flank_hydrator=flank_hydrator,
             )
-            qmeta: dict[str, Any] = {
-                "dataset_id": ds_id,
-                "plex_id": scoped_plex_id,
-                "raw_sample_group_id": raw_sg_id,
-                "condition_id": cond_a,
-                "control_condition_id": cond_b,
-                "perturbation_target": pert_t,
-                "perturbation_mode": pmode,
-                "contrast_type": ctype_s,
-                "target_log2_fc": curated.target_log2_fc,
-                "fc_censor_status": curated.fc_censor_status,
-                "calibration_mode": curated.calibration_mode,
-                "weight": curated.weight,
-                "control_interventions": plan["ctrl_i"],
-                "control_cytokines": plan["ctrl_c"],
-                "control_components": plan["ctrl_comp"],
-            }
-            if plan["has_ctrl_enz"]:
-                qmeta["control_enzyme"] = plan["enz_b"]
-            if plan["prep_b"]:
-                qmeta["control_preparation"] = plan["prep_b"]
-                qmeta["control_preparation_units"] = _prep_units_for(plan["prep_b"])
-            if plan["ctrl_mhc"]:
-                qmeta["control_mhc"] = plan["ctrl_mhc"]
-
-            obs_d: dict[str, Any] = {
-                "schema": SCHEMA,
-                "observation_id": str(
-                    row.get("contrast_id") or row.get("comparison_id") or f"hl4_ctr:{idx_r}"
-                ),
-                "endpoint": ep_out,
-                "source": ds_id,
-                "peptide": pep_s,
-                "mhc_ids": slot_ids,
-                "context": ctx_d,
-                "split": canonical_split,
-                "value": 1.0,
-                "unit": "binary",
-                "qualifier": "=",
-                "provenance": {
-                    "study_id": str(row.get("study_id") or ds_id),
-                    "dataset_id": ds_id,
-                    QUANT_CONTRAST_KEY: qmeta,
-                },
-            }
-            rows_json.append(json.dumps(obs_d, separators=(",", ":")).encode("utf-8"))
+            n_flank_hydrated += int(serialized.hydrated)
+            n_censored += int(curated.fc_censor_status != "exact")
+            rows_json.append(serialized.data)
             out_splits.append(canonical_split)
-            out_eps.append(obs_d["endpoint"])
+            out_eps.append(serialized.endpoint)
             out_srcs.append(ds_id)
             out_cls.append(m_cls)
             out_peps.append(pep_s)
@@ -2005,7 +1533,7 @@ def build_apc_contrast_pool_from_contrasts(
             out_vals.append(1.0)
             out_quals.append("=")
             out_nals.append(len(slot_ids))
-            out_perts.append(pert_t or cond_a or "default")
+            out_perts.append(pair.target or pair.a.condition or "default")
 
     if not rows_json:
         return None
@@ -2103,7 +1631,13 @@ def load_hitlist_unified_export(
     directly to :func:`presto.data.hitlist_v2_loader.load_hitlist_v2_release`.
     Legacy pre-v2 4-table ``observations.parquet`` exports are retired.
     """
-    _ = enrich_mhc_fn
+    if enrich_mhc_fn is not None:
+        warnings.warn(
+            "enrich_mhc_fn is deprecated and has no effect on the v2 release catalog. "
+            "Use stream_postprocess for per-observation transformations.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     d = Path(export_dir)
     canonical_split = _normalize_split_request(split, allow_test_split=allow_test_split)
     eff_split_policy = str(split_policy or "hitlist_native").strip().lower()

@@ -309,7 +309,11 @@ def test_issues_335_and_336_fresh_eval_never_reuses_stale_scores_and_keeps_final
     # Fresh evaluation (already_saved_pending=False) MUST invoke evaluator and overwrite stale rows
     eval_calls = 0
     saved_history_snapshots: list[list[dict[str, object]]] = []
-    history: list[dict[str, object]] = []
+    history: list[dict[str, object]] = [
+        {"run_id": "other", "step": 10, "score": 7},
+        {"run_id": "r", "step": 10, "score": 1},
+        {"run_id": "r", "step": 10, "score": 3},
+    ]
 
     def _eval(st: int) -> dict[str, object]:
         nonlocal eval_calls
@@ -331,6 +335,7 @@ def test_issues_335_and_336_fresh_eval_never_reuses_stale_scores_and_keeps_final
         save_checkpoint_fn=_save,
         evaluate_fn=_eval,
         already_saved_pending=False,
+        evaluation_id="attempt-2",
         on_result_fn=_on_res,
     )
     assert eval_calls == 1
@@ -360,9 +365,27 @@ def test_issues_335_and_336_fresh_eval_never_reuses_stale_scores_and_keeps_final
         save_checkpoint_fn=lambda *_: None,
         evaluate_fn=_eval_should_not_run,
         already_saved_pending=True,
+        evaluation_id="attempt-2",
     )
     assert rec_calls == 0
     assert out_rec["score"] == 2
+
+    assert history == [other_rec, out]
+    assert out == history[-1] == saved_history_snapshots[-1][-1] == reloaded == out_rec
+    # A new pending checkpoint can share the run ID and step but precede its own JSONL write.
+    for attempt in ("attempt-3", None):
+        recovered = run_durable_evaluation_step(
+            step=10,
+            run_id="r",
+            val_history=[],
+            val_path=val_path,
+            save_checkpoint_fn=lambda *_: None,
+            evaluate_fn=_eval,
+            already_saved_pending=True,
+            evaluation_id=attempt,
+        )
+        assert recovered.get("evaluation_id") == attempt
+    assert eval_calls == 3
 
     # Missing-run_id row is NOT matched for a new run_id during recovery
     assert read_val_trajectory_record(val_path, run_id="brand_new", step=10) is None

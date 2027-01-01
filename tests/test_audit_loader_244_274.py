@@ -192,7 +192,24 @@ def test_258_and_268_contrast_builder_validates_mhc_fks_and_scopes_plex_id() -> 
     assert p_empty is not None
     assert p_empty[0].endpoint == "proteasome_observation"
 
-    for bad_ids in ([999], [999, 1], [1, 999], [1, 999, 1]):
+    for mids in ([999], [1, 999], [None]):
+        with pytest.raises(KeyError, match="arm B.*missing mhc_id"):
+            build_apc_contrast_pool_from_contrasts(
+                _make_tbl([1]).append_column("arm_b_mhc_ids", pa.array([mids])),
+                mhc_by_id={1: obj},
+                mhc_tuple=(obj,),
+                id_to_slot={1: 0},
+            )
+    pair = _make_tbl([1]).append_column("arm_b_mhc_ids", pa.array([[2]]))
+    asymmetric = build_apc_contrast_pool_from_contrasts(
+        pa.concat_tables([pair, pair]),
+        mhc_by_id={1: obj, 2: obj},
+        mhc_tuple=(obj, obj),
+        id_to_slot={1: 0, 2: 1},
+    )
+    assert asymmetric is not None and len(asymmetric) == 2
+
+    for bad_ids in ([None], [999], [999, 1], [1, 999], [1, 999, 1]):
         with pytest.raises(KeyError, match="missing mhc_id"):
             build_apc_contrast_pool_from_contrasts(
                 _make_tbl(bad_ids), mhc_by_id={1: obj}, mhc_tuple=(obj,), id_to_slot={1: 0}
@@ -376,3 +393,57 @@ def test_272_tcell_supplement_check_evaluates_each_pool_independently() -> None:
     )
     assert audit["class1_tcell_response"] == (False, "complete")
     assert audit["class2_tcell_response"][0] is True
+
+
+def test_species_holdout_applies_to_both_contrast_arms() -> None:
+    from presto.data.corpus_loader import _holdout_species_keep_mask
+    from presto.data.hitlist_v2_loader import _join_contrast_arm_b_columns
+
+    samples = pa.table(
+        {
+            "sample_id": [1, 2, 3],
+            "mhc_ids": [[1], [2], []],
+            "species_mhc": ["human", "human", "Canis familiaris"],
+        }
+    )
+    pairs = pa.table({"sample_id_b": [1, 2, 3], "mhc_ids": [[1], [1], [1]]})
+    joined = _join_contrast_arm_b_columns(pairs, samples)
+    mask = _holdout_species_keep_mask(joined, excluded_mhc_ids={2}, exclude_prefixes=("canis",))
+    assert mask.to_pylist() == [True, False, False]
+
+
+def test_cached_contrast_plans_preserve_arm_order_labels_and_rejections() -> None:
+    from unittest.mock import patch
+    from presto.data import corpus_loader
+    from presto.training.helpers import QUANT_CONTRAST_KEY
+
+    obj = MHCInput(mhc_class="II", groove1="A" * 85, groove2="C" * 85)
+    table = pa.table(
+        {
+            "contrast_id": list("abcde"),
+            "contrast_type": ["thermal_ramp"] * 5,
+            "perturbation_mode": ["none"] * 5,
+            "perturbation_target": ["temperature"] * 5,
+            "delta_value": [1.0, 2.0, 3.0, 4.0, 5.0],
+            "delta_unit": ["log2_fc"] * 5,
+            "peptide": ["AAAAAAA", "CCCCCCC", "DDDDDDD", "EEEEEEE", "FFFFFFF"],
+            "mhc_ids": [[1]] * 5,
+            "temperature_c": [55.0, 37.0, 37.0, 55.0, 37.0],
+            "arm_b_temperature_c": [37.0, 37.0, 55.0, 37.0, 37.0],
+        }
+    )
+    with patch.object(
+        corpus_loader, "resolve_contrast_plan", wraps=corpus_loader.resolve_contrast_plan
+    ) as resolve:
+        for call in (1, 2):
+            pool = build_apc_contrast_pool_from_contrasts(
+                table, mhc_by_id={1: obj}, mhc_tuple=(obj,), id_to_slot={1: 0}
+            )
+            assert pool is not None and len(pool) == 3
+            assert resolve.call_count == 3 * call
+            assert pool.stats["drop_reasons"] == {"non_perturbation_none_mode": 2}
+            rows = [pool[i] for i in range(3)]
+            assert [r.observation_id for r in rows] == ["a", "c", "d"]
+            labels = [r.provenance[QUANT_CONTRAST_KEY] for r in rows]
+            assert [q["target_log2_fc"] for q in labels] == [1.0, 3.0, 4.0]
+            assert [q["control_preparation"]["temperature_c"] for q in labels] == [37.0, 55.0, 37.0]

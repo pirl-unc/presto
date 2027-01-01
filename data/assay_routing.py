@@ -293,6 +293,8 @@ def resolve_capture_route(
          as exogenous ``elution_observation`` (``delivery='peptide'`` -> pure Stage 1
          binding + Stage 4 MS flyability, zero Stage 2 cellular processing).
     """
+    if str(raw_endpoint).strip().lower() not in ("mhc_capture_detection", "mhc_capture_intensity"):
+        raise ValueError(f"Expected a capture endpoint, got {raw_endpoint!r}")
     pw_l = str(processing_pathway or "").strip().lower()
     pm_l = str(perturbation_mode or "").strip().lower()
     pt_l = str(perturbation_target or "").strip().lower()

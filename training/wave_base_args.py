@@ -33,43 +33,34 @@ WAVE_L_BASE_ARGS: list[str] = WAVE_V9_BASE_ARGS
 
 
 def _apply_overrides(base: list[str], overrides: list[str], remove_flags: list[str]) -> list[str]:
-    """Return a copy of ``base`` CLI args with ``remove_flags`` dropped and ``overrides`` merged."""
-    out = list(base)
-    rem_set = set(remove_flags)
-    cleaned: list[str] = []
-    i = 0
-    while i < len(out):
-        tok = out[i]
-        if tok in rem_set:
-            if i + 1 < len(out) and not out[i + 1].startswith("--"):
-                i += 2
-            else:
-                i += 1
-            continue
-        cleaned.append(tok)
-        i += 1
-    out = cleaned
-    j = 0
-    while j < len(overrides):
-        flag = overrides[j]
-        has_val = j + 1 < len(overrides) and not overrides[j + 1].startswith("--")
-        val = overrides[j + 1] if has_val else None
-        j += 2 if has_val else 1
-        found = False
-        for k in range(len(out)):
-            if out[k] == flag:
-                if has_val and val is not None:
-                    if k + 1 < len(out) and not out[k + 1].startswith("--"):
-                        out[k + 1] = val
-                    else:
-                        out.insert(k + 1, val)
-                found = True
-                break
-        if not found:
-            out.append(flag)
-            if has_val and val is not None:
-                out.append(val)
-    return out
+    """Remove base options by CLI destination, then let argparse apply overrides in order.
+
+    Removing either boolean spelling removes both. Overrides can reintroduce a removed flag.
+    """
+    if not remove_flags:
+        return [*base, *overrides]
+
+    from .train_config import TrainConfig
+
+    parser = TrainConfig.build_arg_parser(add_backend_option=True, add_preflight_option=True)
+    options = parser._option_string_actions
+    removed = set()
+    for flag in remove_flags:
+        name = flag.partition("=")[0]
+        if name not in options:
+            raise ValueError(f"Unknown option to remove: {name!r}")
+        removed.add(options[name].dest)
+
+    kept = []
+    args = iter(base)
+    for token in args:
+        name, equals, _ = token.partition("=")
+        action = options.get(name)
+        if action is None or action.dest not in removed:
+            kept.append(token)
+        elif not equals and action.nargs != 0:
+            next(args, None)
+    return [*kept, *overrides]
 
 
 apply_flag_overrides = _apply_overrides

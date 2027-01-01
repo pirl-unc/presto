@@ -430,8 +430,6 @@ def _score_mhcflurry_pres(pairs_by_allele: dict[str, set[str]]) -> dict[str, flo
 def _eval_sa_elution_external(
     suite: Sequence[dict[str, Any]],
     score_tbl: dict[str, float],
-    *,
-    mhc_class: str,
 ) -> dict[str, Any]:
     ppv99_l, top01_l, auroc_l, auprc_l = [], [], [], []
     per_al: dict[str, dict[str, Any]] = {}
@@ -491,8 +489,6 @@ def _eval_sa_elution_external(
 def _eval_ma_elution_external(
     suite: Sequence[dict[str, Any]],
     score_tbl: dict[str, float],
-    *,
-    mhc_class: str,
 ) -> dict[str, Any]:
     ppv99_l, top01_l, auroc_l, auprc_l = [], [], [], []
     per_bag: dict[str, dict[str, Any]] = {}
@@ -1022,20 +1018,20 @@ def main() -> None:
         }
 
     out["panels"]["v16_disjoint_elution_i_val"] = {
-        "BigMHC_EL": _eval_sa_elution_external(sa_i, bigmhc_el, mhc_class="I"),
-        "MHCflurry_2_5_Pres": _eval_sa_elution_external(sa_i, mhcflurry_pres, mhc_class="I"),
-        "NetMHCpan_4_2_EL": _eval_sa_elution_external(sa_i, nmp42_el, mhc_class="I"),
+        "BigMHC_EL": _eval_sa_elution_external(sa_i, bigmhc_el),
+        "MHCflurry_2_5_Pres": _eval_sa_elution_external(sa_i, mhcflurry_pres),
+        "NetMHCpan_4_2_EL": _eval_sa_elution_external(sa_i, nmp42_el),
     }
     out["panels"]["v16_disjoint_elution_ii_val"] = {
-        "NetMHCIIpan_4_3_EL": _eval_sa_elution_external(sa_ii, nmpii43_el, mhc_class="II"),
+        "NetMHCIIpan_4_3_EL": _eval_sa_elution_external(sa_ii, nmpii43_el),
     }
     out["panels"]["v16_disjoint_multiallele_elution_i_val"] = {
-        "NetMHCpan_4_2_EL": _eval_ma_elution_external(ma_i, nmp42_el, mhc_class="I"),
-        "MHCflurry_2_5_Pres": _eval_ma_elution_external(ma_i, mhcflurry_pres, mhc_class="I"),
-        "BigMHC_EL": _eval_ma_elution_external(ma_i, bigmhc_el, mhc_class="I"),
+        "NetMHCpan_4_2_EL": _eval_ma_elution_external(ma_i, nmp42_el),
+        "MHCflurry_2_5_Pres": _eval_ma_elution_external(ma_i, mhcflurry_pres),
+        "BigMHC_EL": _eval_ma_elution_external(ma_i, bigmhc_el),
     }
     out["panels"]["v16_disjoint_multiallele_elution_ii_val"] = {
-        "NetMHCIIpan_4_3_EL": _eval_ma_elution_external(ma_ii, nmpii43_el, mhc_class="II"),
+        "NetMHCIIpan_4_3_EL": _eval_ma_elution_external(ma_ii, nmpii43_el),
     }
     disj_tcell_i_human_8_15 = [
         r

@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 
+from .validation import evaluation_mode, score_rows
 from ..data.modular import ENDPOINTS, observation_target
 from .metrics import (
     safe_auprc as _safe_auprc,
@@ -383,8 +384,6 @@ def compute_ms_bias_audit(
     """
     from dataclasses import replace as _dc_replace
 
-    import torch
-
     from ..data.modular import Context, Observation
 
     def _evenly_sample(seq: list[Any], limit: int) -> list[Any]:
@@ -396,10 +395,9 @@ def compute_ms_bias_audit(
     def _score_elut_batch(obs_list: list[Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         pres_l, ms_l, obs_l = [], [], []
         prev_fast = bool(getattr(model, "_fast_train_diagnostics", False))
-        model.eval()
         model._fast_train_diagnostics = False
         try:
-            with torch.inference_mode():
+            with evaluation_mode(model):
                 for i in range(0, len(obs_list), batch_size):
                     chunk = obs_list[i : i + batch_size]
                     outs = model(chunk)
@@ -600,7 +598,6 @@ def evaluate_nonoverlap_binding_panel(
     ``<=500 nM`` classification metrics (AUROC/AUPRC across all exact and unambiguous censored
     rows), unique peptide/allele counts, and per-detector breakdowns.
     """
-    import torch
 
     valid = [
         r
@@ -611,18 +608,7 @@ def evaluate_nonoverlap_binding_panel(
     ]
     if not valid:
         return {}
-    was_training = bool(getattr(model, "training", False))
-    model.eval()
-    preds_l: list[np.ndarray] = []
-    try:
-        with torch.inference_mode():
-            for i0 in range(0, len(valid), max(1, int(batch_size))):
-                ch = valid[i0 : i0 + max(1, int(batch_size))]
-                fb = model.forward_batch(ch, compute_receptors=False)
-                preds_l.append(fb["primary_values"].detach().float().cpu().numpy())
-    finally:
-        model.train(was_training)
-    preds = np.concatenate(preds_l, axis=0) if preds_l else np.zeros((0,), dtype=np.float64)
+    preds = score_rows(model, valid, batch_size=batch_size)
     y_l10 = np.asarray([observation_target(r) for r in valid], dtype=np.float64)
     quals = [str(getattr(r, "qualifier", "=") or "=") for r in valid]
     ex_idx = [i for i, q in enumerate(quals) if q == "=" and math.isfinite(float(y_l10[i]))]
@@ -749,7 +735,6 @@ def evaluate_native_stability_panel(
     batch_size: int = 256,
 ) -> dict[str, Any]:
     """Evaluate exact Hitlist native held-out stability rows (``half_life``, ``tm``, ``koff``)."""
-    import torch
 
     valid = [
         r
@@ -761,18 +746,7 @@ def evaluate_native_stability_panel(
     ]
     if not valid:
         return {}
-    was_training = bool(getattr(model, "training", False))
-    model.eval()
-    preds_l: list[np.ndarray] = []
-    try:
-        with torch.inference_mode():
-            for i0 in range(0, len(valid), max(1, int(batch_size))):
-                ch = valid[i0 : i0 + max(1, int(batch_size))]
-                fb = model.forward_batch(ch, compute_receptors=False)
-                preds_l.append(fb["primary_values"].detach().float().cpu().numpy())
-    finally:
-        model.train(was_training)
-    preds = np.concatenate(preds_l, axis=0) if preds_l else np.zeros((0,), dtype=np.float64)
+    preds = score_rows(model, valid, batch_size=batch_size)
     y_val = np.asarray([observation_target(r) for r in valid], dtype=np.float64)
     by_grp: dict[str, list[int]] = {}
     for i, r in enumerate(valid):
@@ -807,7 +781,6 @@ def evaluate_native_tcell_panel(
     Strictly avoids Simpson's Paradox across assay families (``th1_cytokine``, ``tcr_binding``,
     ``cytotoxicity``, ``proliferation``, ``activation_aim``, ``degranulation``, etc.).
     """
-    import torch
 
     valid = [
         r
@@ -819,18 +792,7 @@ def evaluate_native_tcell_panel(
     ]
     if not valid:
         return {}
-    was_training = bool(getattr(model, "training", False))
-    model.eval()
-    scores_l: list[np.ndarray] = []
-    try:
-        with torch.inference_mode():
-            for i0 in range(0, len(valid), max(1, int(batch_size))):
-                ch = valid[i0 : i0 + max(1, int(batch_size))]
-                fb = model.forward_batch(ch, compute_receptors=False)
-                scores_l.append(fb["primary_values"].detach().float().cpu().numpy())
-    finally:
-        model.train(was_training)
-    scores = np.concatenate(scores_l, axis=0) if scores_l else np.zeros((0,), dtype=np.float64)
+    scores = score_rows(model, valid, batch_size=batch_size)
     labels = np.asarray([1 if float(r.value) >= 0.5 else 0 for r in valid], dtype=int)
 
     by_fam: dict[str, list[int]] = {}
@@ -1086,8 +1048,6 @@ def evaluate_largen_elution_suite(
 
     if not suite:
         return {}
-    was_training = bool(getattr(model, "training", False))
-    model.eval()
     per_allele: dict[str, dict[str, Any]] = {}
     ppv99_pres_l: list[float] = []
     ppv99_phys_l: list[float] = []
@@ -1096,75 +1056,72 @@ def evaluate_largen_elution_suite(
     top01_pres_l: list[float] = []
     tot_pos = 0
     tot_dec = 0
-    try:
-        with torch.inference_mode():
-            for entry in suite:
-                al = str(entry["allele"])
-                m_obj = entry["mhc"]
-                pos_peps = entry["positives"]
-                dec_peps = entry["decoys"]
-                n_pos = len(pos_peps)
-                n_dec = len(dec_peps)
-                if n_pos == 0 or n_dec == 0:
-                    continue
-                all_peps = [*pos_peps, *dec_peps]
-                pres_parts: list[np.ndarray] = []
-                phys_parts: list[np.ndarray] = []
-                for s0 in range(0, len(all_peps), max(1, int(batch_size))):
-                    ch_peps = all_peps[s0 : s0 + max(1, int(batch_size))]
-                    obs_ch = [
-                        Observation(
-                            observation_id=f"v16el:{al}:{s0 + j}",
-                            source="v16_largen_val",
-                            endpoint="elution_observation",
-                            peptide=p_s,
-                            mhc=(m_obj,),
-                            context=Context(),
-                            split="validation",
-                            value=None,
-                        )
-                        for j, p_s in enumerate(ch_peps)
-                    ]
-                    fb = model.forward_batch(obs_ch, compute_receptors=False, surface_only=True)
-                    pres_parts.append(fb["row_pres_mu"].detach().float().cpu().numpy())
-                    phys_t = fb.get("row_log_n_surface_physics")
-                    if isinstance(phys_t, torch.Tensor):
-                        phys_parts.append(phys_t.detach().float().cpu().numpy())
-                y = np.zeros(n_pos + n_dec, dtype=int)
-                y[:n_pos] = 1
-                s_pres = np.concatenate(pres_parts, axis=0)
-                ord_p = np.argsort(-s_pres, kind="mergesort")
-                ppv99 = float(y[ord_p[:n_pos]].mean())
-                k01 = max(1, int(round(0.001 * (n_pos + n_dec))))
-                ppv01 = float(y[ord_p[:k01]].mean())
-                au = _safe_auroc(y, s_pres)
-                ap = _safe_auprc(y, s_pres)
-                ppv99_pres_l.append(ppv99)
-                top01_pres_l.append(ppv01)
-                if au is not None:
-                    auroc_pres_l.append(float(au))
-                if ap is not None:
-                    auprc_pres_l.append(float(ap))
-                ppv99_ph: float | None = None
-                if phys_parts:
-                    s_phys = np.concatenate(phys_parts, axis=0)
-                    ord_ph = np.argsort(-s_phys, kind="mergesort")
-                    ppv99_ph = float(y[ord_ph[:n_pos]].mean())
-                    ppv99_phys_l.append(ppv99_ph)
-                per_allele[al] = {
-                    "n_pos": n_pos,
-                    "n_dec": n_dec,
-                    "ppv_1to99_pres": round(ppv99, 4),
-                    "ppv_top0_1pct_pres": round(ppv01, 4),
-                    "auroc_pres": au,
-                    "auprc_pres": ap,
-                    "ppv_1to99_physics": round(ppv99_ph, 4) if ppv99_ph is not None else None,
-                    "mean_pos_pres_logit": round(float(np.mean(s_pres[:n_pos])), 4),
-                }
-                tot_pos += n_pos
-                tot_dec += n_dec
-    finally:
-        model.train(was_training)
+    with evaluation_mode(model):
+        for entry in suite:
+            al = str(entry["allele"])
+            m_obj = entry["mhc"]
+            pos_peps = entry["positives"]
+            dec_peps = entry["decoys"]
+            n_pos = len(pos_peps)
+            n_dec = len(dec_peps)
+            if n_pos == 0 or n_dec == 0:
+                continue
+            all_peps = [*pos_peps, *dec_peps]
+            pres_parts: list[np.ndarray] = []
+            phys_parts: list[np.ndarray] = []
+            for s0 in range(0, len(all_peps), max(1, int(batch_size))):
+                ch_peps = all_peps[s0 : s0 + max(1, int(batch_size))]
+                obs_ch = [
+                    Observation(
+                        observation_id=f"v16el:{al}:{s0 + j}",
+                        source="v16_largen_val",
+                        endpoint="elution_observation",
+                        peptide=p_s,
+                        mhc=(m_obj,),
+                        context=Context(),
+                        split="validation",
+                        value=None,
+                    )
+                    for j, p_s in enumerate(ch_peps)
+                ]
+                fb = model.forward_batch(obs_ch, compute_receptors=False, surface_only=True)
+                pres_parts.append(fb["row_pres_mu"].detach().float().cpu().numpy())
+                phys_t = fb.get("row_log_n_surface_physics")
+                if isinstance(phys_t, torch.Tensor):
+                    phys_parts.append(phys_t.detach().float().cpu().numpy())
+            y = np.zeros(n_pos + n_dec, dtype=int)
+            y[:n_pos] = 1
+            s_pres = np.concatenate(pres_parts, axis=0)
+            ord_p = np.argsort(-s_pres, kind="mergesort")
+            ppv99 = float(y[ord_p[:n_pos]].mean())
+            k01 = max(1, int(round(0.001 * (n_pos + n_dec))))
+            ppv01 = float(y[ord_p[:k01]].mean())
+            au = _safe_auroc(y, s_pres)
+            ap = _safe_auprc(y, s_pres)
+            ppv99_pres_l.append(ppv99)
+            top01_pres_l.append(ppv01)
+            if au is not None:
+                auroc_pres_l.append(float(au))
+            if ap is not None:
+                auprc_pres_l.append(float(ap))
+            ppv99_ph: float | None = None
+            if phys_parts:
+                s_phys = np.concatenate(phys_parts, axis=0)
+                ord_ph = np.argsort(-s_phys, kind="mergesort")
+                ppv99_ph = float(y[ord_ph[:n_pos]].mean())
+                ppv99_phys_l.append(ppv99_ph)
+            per_allele[al] = {
+                "n_pos": n_pos,
+                "n_dec": n_dec,
+                "ppv_1to99_pres": round(ppv99, 4),
+                "ppv_top0_1pct_pres": round(ppv01, 4),
+                "auroc_pres": au,
+                "auprc_pres": ap,
+                "ppv_1to99_physics": round(ppv99_ph, 4) if ppv99_ph is not None else None,
+                "mean_pos_pres_logit": round(float(np.mean(s_pres[:n_pos])), 4),
+            }
+            tot_pos += n_pos
+            tot_dec += n_dec
     if not ppv99_pres_l:
         return {}
     pos_mu_l = [
@@ -1407,8 +1364,6 @@ def evaluate_multiallele_elution_suite(
 
     if not suite:
         return {}
-    was_training = bool(getattr(model, "training", False))
-    model.eval()
     per_bag: dict[str, dict[str, Any]] = {}
     ppv99_l: list[float] = []
     top01_l: list[float] = []
@@ -1420,106 +1375,98 @@ def evaluate_multiallele_elution_suite(
     locus_totals: dict[str, float] = {}
     tot_pos = 0
     tot_dec = 0
-    try:
-        with torch.inference_mode():
-            for entry in suite:
-                bag_id = str(entry["bag_id"])
-                al_labels = tuple(entry["alleles"])
-                mhc_bag = tuple(entry["mhc"])
-                n_al = len(mhc_bag)
-                pos_peps = entry["positives"]
-                dec_peps = entry["decoys"]
-                n_pos = len(pos_peps)
-                n_dec = len(dec_peps)
-                if n_pos == 0 or n_dec == 0 or n_al < 2:
-                    continue
-                all_peps = [*pos_peps, *dec_peps]
-                pres_parts: list[np.ndarray] = []
-                pos_w_rows: list[np.ndarray] = []
-                for s0 in range(0, len(all_peps), max(1, int(batch_size))):
-                    ch_peps = all_peps[s0 : s0 + max(1, int(batch_size))]
-                    obs_ch = [
-                        Observation(
-                            observation_id=f"v16ma:{bag_id}:{s0 + j}",
-                            source="v16_multiallele_val",
-                            endpoint="elution_observation",
-                            peptide=p_s,
-                            mhc=mhc_bag,
-                            context=Context(),
-                            split="validation",
-                            value=None,
+    with evaluation_mode(model):
+        for entry in suite:
+            bag_id = str(entry["bag_id"])
+            al_labels = tuple(entry["alleles"])
+            mhc_bag = tuple(entry["mhc"])
+            n_al = len(mhc_bag)
+            pos_peps = entry["positives"]
+            dec_peps = entry["decoys"]
+            n_pos = len(pos_peps)
+            n_dec = len(dec_peps)
+            if n_pos == 0 or n_dec == 0 or n_al < 2:
+                continue
+            all_peps = [*pos_peps, *dec_peps]
+            pres_parts: list[np.ndarray] = []
+            pos_w_rows: list[np.ndarray] = []
+            for s0 in range(0, len(all_peps), max(1, int(batch_size))):
+                ch_peps = all_peps[s0 : s0 + max(1, int(batch_size))]
+                obs_ch = [
+                    Observation(
+                        observation_id=f"v16ma:{bag_id}:{s0 + j}",
+                        source="v16_multiallele_val",
+                        endpoint="elution_observation",
+                        peptide=p_s,
+                        mhc=mhc_bag,
+                        context=Context(),
+                        split="validation",
+                        value=None,
+                    )
+                    for j, p_s in enumerate(ch_peps)
+                ]
+                fb = model.forward_batch(obs_ch, compute_receptors=False, surface_only=True)
+                pres_parts.append(fb["row_pres_mu"].detach().float().cpu().numpy())
+                # Extract per-allele deconvolution responsibilities for positive slice
+                if s0 < n_pos:
+                    n_take = min(len(ch_peps), n_pos - s0)
+                    cw = fb.get("c_pres_weights")
+                    if isinstance(cw, torch.Tensor) and int(cw.numel()) >= n_take * n_al:
+                        w_np = (
+                            cw[: n_take * n_al].detach().float().cpu().numpy().reshape(n_take, n_al)
                         )
-                        for j, p_s in enumerate(ch_peps)
-                    ]
-                    fb = model.forward_batch(obs_ch, compute_receptors=False, surface_only=True)
-                    pres_parts.append(fb["row_pres_mu"].detach().float().cpu().numpy())
-                    # Extract per-allele deconvolution responsibilities for positive slice
-                    if s0 < n_pos:
-                        n_take = min(len(ch_peps), n_pos - s0)
-                        cw = fb.get("c_pres_weights")
-                        if isinstance(cw, torch.Tensor) and int(cw.numel()) >= n_take * n_al:
-                            w_np = (
-                                cw[: n_take * n_al]
-                                .detach()
-                                .float()
-                                .cpu()
-                                .numpy()
-                                .reshape(n_take, n_al)
-                            )
-                            pos_w_rows.append(w_np)
-                y = np.zeros(n_pos + n_dec, dtype=int)
-                y[:n_pos] = 1
-                s_pres = np.concatenate(pres_parts, axis=0)
-                ord_p = np.argsort(-s_pres, kind="mergesort")
-                ppv99 = float(y[ord_p[:n_pos]].mean())
-                k01 = max(1, int(round(0.001 * (n_pos + n_dec))))
-                ppv01 = float(y[ord_p[:k01]].mean())
-                au = _safe_auroc(y, s_pres)
-                ap = _safe_auprc(y, s_pres)
-                pos_mu = float(np.mean(s_pres[:n_pos]))
-                ppv99_l.append(ppv99)
-                top01_l.append(ppv01)
-                pos_mu_l.append(pos_mu)
-                if au is not None:
-                    auroc_l.append(float(au))
-                if ap is not None:
-                    auprc_l.append(float(ap))
-                bag_rec: dict[str, Any] = {
-                    "n_alleles": n_al,
-                    "alleles": list(al_labels),
-                    "n_pos": n_pos,
-                    "n_dec": n_dec,
-                    "ppv_1to99_pres": round(ppv99, 4),
-                    "ppv_top0_1pct_pres": round(ppv01, 4),
-                    "auroc_pres": au,
-                    "auprc_pres": ap,
-                    "mean_pos_pres_logit": round(pos_mu, 4),
+                        pos_w_rows.append(w_np)
+            y = np.zeros(n_pos + n_dec, dtype=int)
+            y[:n_pos] = 1
+            s_pres = np.concatenate(pres_parts, axis=0)
+            ord_p = np.argsort(-s_pres, kind="mergesort")
+            ppv99 = float(y[ord_p[:n_pos]].mean())
+            k01 = max(1, int(round(0.001 * (n_pos + n_dec))))
+            ppv01 = float(y[ord_p[:k01]].mean())
+            au = _safe_auroc(y, s_pres)
+            ap = _safe_auprc(y, s_pres)
+            pos_mu = float(np.mean(s_pres[:n_pos]))
+            ppv99_l.append(ppv99)
+            top01_l.append(ppv01)
+            pos_mu_l.append(pos_mu)
+            if au is not None:
+                auroc_l.append(float(au))
+            if ap is not None:
+                auprc_l.append(float(ap))
+            bag_rec: dict[str, Any] = {
+                "n_alleles": n_al,
+                "alleles": list(al_labels),
+                "n_pos": n_pos,
+                "n_dec": n_dec,
+                "ppv_1to99_pres": round(ppv99, 4),
+                "ppv_top0_1pct_pres": round(ppv01, 4),
+                "auroc_pres": au,
+                "auprc_pres": ap,
+                "mean_pos_pres_logit": round(pos_mu, 4),
+            }
+            if pos_w_rows:
+                w_mat = np.concatenate(pos_w_rows, axis=0)
+                w_clip = np.clip(w_mat, 1e-8, 1.0)
+                top1_r = float(np.mean(np.max(w_mat, axis=1)))
+                nent_r = float(np.mean(-np.sum(w_clip * np.log(w_clip), axis=1)) / np.log(n_al))
+                top1_resp_l.append(top1_r)
+                norm_ent_l.append(nent_r)
+                bag_rec["mean_top1_allele_resp"] = round(top1_r, 4)
+                bag_rec["mean_resp_norm_entropy"] = round(nent_r, 4)
+                # Track soft locus shares when bag contains HLA-A/B/C or DR/DQ/DP
+                loc_sum = np.sum(w_mat, axis=0)
+                bag_loc: dict[str, float] = {}
+                for a_i, al_name in enumerate(al_labels):
+                    lg = _locus_group_of_allele(al_name)
+                    bag_loc[lg] = bag_loc.get(lg, 0.0) + float(loc_sum[a_i])
+                    locus_totals[lg] = locus_totals.get(lg, 0.0) + float(loc_sum[a_i])
+                bag_tot = max(1e-8, sum(bag_loc.values()))
+                bag_rec["locus_resp_share"] = {
+                    k: round(v / bag_tot, 4) for k, v in sorted(bag_loc.items())
                 }
-                if pos_w_rows:
-                    w_mat = np.concatenate(pos_w_rows, axis=0)
-                    w_clip = np.clip(w_mat, 1e-8, 1.0)
-                    top1_r = float(np.mean(np.max(w_mat, axis=1)))
-                    nent_r = float(np.mean(-np.sum(w_clip * np.log(w_clip), axis=1)) / np.log(n_al))
-                    top1_resp_l.append(top1_r)
-                    norm_ent_l.append(nent_r)
-                    bag_rec["mean_top1_allele_resp"] = round(top1_r, 4)
-                    bag_rec["mean_resp_norm_entropy"] = round(nent_r, 4)
-                    # Track soft locus shares when bag contains HLA-A/B/C or DR/DQ/DP
-                    loc_sum = np.sum(w_mat, axis=0)
-                    bag_loc: dict[str, float] = {}
-                    for a_i, al_name in enumerate(al_labels):
-                        lg = _locus_group_of_allele(al_name)
-                        bag_loc[lg] = bag_loc.get(lg, 0.0) + float(loc_sum[a_i])
-                        locus_totals[lg] = locus_totals.get(lg, 0.0) + float(loc_sum[a_i])
-                    bag_tot = max(1e-8, sum(bag_loc.values()))
-                    bag_rec["locus_resp_share"] = {
-                        k: round(v / bag_tot, 4) for k, v in sorted(bag_loc.items())
-                    }
-                per_bag[bag_id] = bag_rec
-                tot_pos += n_pos
-                tot_dec += n_dec
-    finally:
-        model.train(was_training)
+            per_bag[bag_id] = bag_rec
+            tot_pos += n_pos
+            tot_dec += n_dec
     if not ppv99_l:
         return {}
     loc_tot_sum = sum(locus_totals.values())

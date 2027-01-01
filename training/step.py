@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, nullcontext
 import math
 from typing import Any, Sequence
 
@@ -10,7 +11,11 @@ import torch
 
 from ..data.ectodomain import ReceptorInput
 from ..data.modular import Observation
-from ..models.execution_policy import HardwareRuntimePlanner, TrainingExecutionPlan
+from ..models.execution_policy import (
+    HardwareRuntimePlanner,
+    TrainingExecutionPlan,
+    is_out_of_memory,
+)
 from ..models.presto import Presto as PrestoV8
 from .allele_swap import AlleleSwapGroup, flatten_allele_swap_pairs
 from .contrasts import (
@@ -31,12 +36,12 @@ from .famo import FAMOBalancer
 from .losses import (
     _build_v8_plan,
     _compute_shared_bank_elution_terms,
-    _compute_v8_chunk,
+    compute_training_chunk,
     _pack_v8_atomic_microbatches,
-    _plan_family_weight,
     compute_v8_fast_peptide_ms_loss,
 )
 from .optimizer import stage_grad_norms
+from .runner_hooks import resolve_operation
 
 
 def backward_loss(loss: torch.Tensor, *, grad_scaler: Any | None = None) -> None:
@@ -50,9 +55,47 @@ _CANONICAL_BACKWARD_LOSS = backward_loss
 backward_v8_loss = backward_loss
 
 
-def _invoke_backward(loss: torch.Tensor, *, grad_scaler: Any | None = None) -> None:
-    fn = backward_v8_loss if backward_v8_loss is not _CANONICAL_BACKWARD_LOSS else backward_loss
-    fn(loss, grad_scaler=grad_scaler)
+class GradientOverflow(FloatingPointError):
+    """The scaler reduced its scale without applying an optimizer update."""
+
+
+class IncompleteUpdate(RuntimeError):
+    """A failed update may already have changed persistent training state."""
+
+
+@contextmanager
+def _commit_guard() -> Generator[None, None, None]:
+    try:
+        yield
+    except RuntimeError as exc:
+        if not is_out_of_memory(exc):
+            raise
+        raise IncompleteUpdate(
+            "Training state may have changed. It is unsafe to retry this batch in place. "
+            "Restore the last complete checkpoint."
+        ) from exc
+
+
+def _apply_optimizer_step(
+    optimizer: torch.optim.Optimizer, scaler: Any | None, metrics: dict[str, float]
+) -> None:
+    loss = metrics.get("loss_total", 0.0)
+    norm = metrics["gnorm"]
+    if not math.isfinite(loss) or not math.isfinite(norm):
+        optimizer.zero_grad(set_to_none=True)
+        if scaler is not None:
+            before = scaler.get_scale()
+            scaler.update()
+            if math.isfinite(loss) and scaler.get_scale() < before:
+                raise GradientOverflow(f"Reduced loss scale from {before} to {scaler.get_scale()}")
+        raise FloatingPointError(
+            f"Nonfinite training step before optimizer update (loss={loss}, gradient norm={norm})"
+        )
+    if scaler is None:
+        optimizer.step()
+    else:
+        scaler.step(optimizer)
+        scaler.update()
 
 
 def train_step(
@@ -117,6 +160,7 @@ def train_step(
     fuse_aux_passes: bool = True,
     fuse_shared_bank_phase_a: bool | None = None,
     execution_plan: TrainingExecutionPlan | None = None,
+    backward_fn: Callable[..., None] | None = None,
 ) -> dict[str, float]:
     """Execute one exact-parity microbatched V8 gradient step with unified FAMO & bf16/fp16 AMP."""
     model.train()
@@ -142,18 +186,21 @@ def train_step(
     use_scaler = bool(grad_scaler is not None and use_fp16 and not use_bf16 and dev_type == "cuda")
 
     has_grad = False
+    backward = resolve_operation(
+        _CANONICAL_BACKWARD_LOSS, backward_loss, backward_v8_loss, explicit=backward_fn
+    )
 
     def _backward(loss_t: torch.Tensor) -> None:
         nonlocal has_grad
         has_grad = True
-        _invoke_backward(loss_t, grad_scaler=grad_scaler if use_scaler else None)
+        backward(loss_t, grad_scaler=grad_scaler if use_scaler else None)
 
     use_tcr = bool(rows and tcr_infonce_weight > 0.0)
     tcr_sel: list[Observation] = []
     tcr_seq_bag: list[str] = []
     tcr_aux_bag: list[str] = []
     if use_tcr:
-        tcr_sel, tcr_seq_bag, tcr_aux_bag, _ = _select_tcr_infonce_inputs(model, rows)
+        tcr_sel, tcr_seq_bag, tcr_aux_bag, _ = _select_tcr_infonce_inputs(rows)
         use_tcr = bool(tcr_sel)
 
     plan = _build_v8_plan(
@@ -217,7 +264,7 @@ def train_step(
     sb_cand_budget_sz = int(exec_plan.sb_cand_budget)
     sb_skip_ckpt_sz = int(exec_plan.sb_skip_ckpt_budget)
 
-    w_elut_sb = _plan_family_weight(plan, "elution") if shared_bank_batch is not None else 0.0
+    w_elut_sb = plan.family_weights.get("elution", 0.0) if shared_bank_batch is not None else 0.0
     can_fuse_sb = shared_bank_batch is not None and len(chunks) == 1 and w_elut_sb > 0.0
     if fuse_shared_bank_phase_a is None:
         fuse_sb_in_a = (
@@ -236,7 +283,7 @@ def train_step(
     enzyme_done_in_phase_a = False
     regs_done_in_phase_a = False
     fast_ms_done_in_phase_a = False
-    sb_scores_phase_a: list[torch.Tensor] = []
+    replay_scores = None
 
     # Phase A: Main batch micro-chunks (+ fused Shared-Bank, TCR InfoNCE, enzyme contrast,
     # fast-peptide-MS, and L2 regularizers when single-chunk & VRAM-safe!)
@@ -259,9 +306,8 @@ def train_step(
         else:
             use_coll = None
         need_aux_cache = is_single_chunk and (want_phase_a_tcr or want_phase_a_enz)
-        main_out_ref: list[dict[str, Any]] | None = [] if need_aux_cache else None
         with amp_ctx:
-            lc, mc = _compute_v8_chunk(
+            chunk = compute_training_chunk(
                 model,
                 ch,
                 plan,
@@ -279,18 +325,18 @@ def train_step(
                 ms_physics_direct_weight=ms_physics_direct_weight,
                 collated_batch=use_coll,
                 shared_bank_batch=shared_bank_batch if (is_single_chunk and fuse_sb_in_a) else None,
-                sb_scores_out=sb_scores_phase_a if (is_single_chunk and fuse_sb_in_a) else None,
                 sb_pair_chunk_size=sb_pair_chunk_sz,
                 sb_pres_chunk_size=sb_pres_chunk_sz,
                 sb_cand_budget=sb_cand_budget_sz,
                 sb_skip_ckpt_budget=sb_skip_ckpt_sz,
                 execution_plan=exec_plan,
                 return_aux_cache=need_aux_cache,
-                main_out_ref=main_out_ref,
             )
+            lc, mc = chunk.loss, chunk.metrics
+            replay_scores = chunk.replay_scores
             phase_a_extra: list[torch.Tensor] = []
-            if main_out_ref:
-                b_main = main_out_ref[0]
+            if chunk.main_out is not None:
+                b_main = chunk.main_out
                 if want_phase_a_tcr:
                     til, tim = compute_v8_tcr_infonce_loss(
                         model,
@@ -318,8 +364,8 @@ def train_step(
                         phase_a_extra.append(w_ezl)
                         _record_aux_metrics(ezm)
                         deferred_total_terms.append(w_ezl.detach().float().reshape(()))
-                main_out_ref.clear()
                 del b_main
+            del chunk
             if is_last_chunk and fuse_aux_passes:
                 phase_a_extra.extend(_collect_step_regularizers())
                 regs_done_in_phase_a = True
@@ -341,20 +387,6 @@ def train_step(
         _backward(lc)
         for k, v in mc.items():
             agg[k] = agg.get(k, 0.0) + v
-
-    if fuse_sb_in_a and shared_bank_batch is not None:
-        agg["sb_k_neg"] = float(shared_bank_batch.k_neg)
-        agg["sb_u_pair"] = float(len(shared_bank_batch.binding.unique_pairs))
-        agg["sb_u_pres"] = float(shared_bank_batch.pres_pair_idx.numel())
-        if shared_bank_engine is not None and sb_scores_phase_a:
-            n_pushed = int(
-                shared_bank_engine.update_hard_cache_from_scores(
-                    shared_bank_batch, sb_scores_phase_a[0]
-                )
-            )
-            agg["sb_hard_pushed"] = float(n_pushed)
-            agg["sb_hard_assigned"] = float(shared_bank_batch.n_hard_assigned)
-            agg["sb_fresh_assigned"] = float(shared_bank_batch.n_fresh_assigned)
 
     # Phase B: Decoupled chunk-safe 50:1/64:1 Shared-Bank elution pass (runs for L_15M,
     # bs=4096, multi-chunk microbatches, or whenever Phase-A fusion is disabled!)
@@ -403,18 +435,15 @@ def train_step(
             agg["loss_total"] = agg.get("loss_total", 0.0) + float(sb_weighted.detach().item())
             if sb_infonce_val is not None:
                 agg["loss_sb_infonce"] = float(sb_infonce_val.detach().item())
-            agg["sb_k_neg"] = float(shared_bank_batch.k_neg)
-            agg["sb_u_pair"] = float(len(shared_bank_batch.binding.unique_pairs))
-            agg["sb_u_pres"] = float(shared_bank_batch.pres_pair_idx.numel())
-            if shared_bank_engine is not None:
-                n_pushed = int(
-                    shared_bank_engine.update_hard_cache_from_scores(
-                        shared_bank_batch, sb_out["pair_max_pres_logit"]
-                    )
-                )
-                agg["sb_hard_pushed"] = float(n_pushed)
-                agg["sb_hard_assigned"] = float(shared_bank_batch.n_hard_assigned)
-                agg["sb_fresh_assigned"] = float(shared_bank_batch.n_fresh_assigned)
+            replay_scores = sb_out["pair_max_pres_logit"].detach()
+            del sb_out, pos_out_sb
+
+    if shared_bank_batch is not None and replay_scores is not None:
+        agg["sb_k_neg"] = float(shared_bank_batch.k_neg)
+        agg["sb_u_pair"] = float(len(shared_bank_batch.binding.unique_pairs))
+        agg["sb_u_pres"] = float(shared_bank_batch.pres_pair_idx.numel())
+        agg["sb_hard_assigned"] = float(shared_bank_batch.n_hard_assigned)
+        agg["sb_fresh_assigned"] = float(shared_bank_batch.n_fresh_assigned)
 
     # Phase 1: Fused collated binding contrasts across QAD, nested-set, and allele-swap
     # (+ fallback TCR InfoNCE only when Phase A was multi-chunked or fusion was disabled!)
@@ -723,17 +752,18 @@ def train_step(
             _record_aux_metrics(fp_m)
             deferred_total_terms.append(w_fp.detach().float().reshape(()))
 
-    if use_scaler and has_grad and grad_scaler is not None:
-        grad_scaler.unscale_(optimizer)
-    agg.update(stage_grad_norms(model))
-    gnorm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-    # Reuse the existing metric transfer to validate unscaled steps before any
-    # optimizer state changes. FP16 GradScaler retains its own overflow handling.
-    deferred_gpu["gnorm"] = gnorm_t.detach().float().reshape(())
-    if deferred_total_terms:
-        deferred_gpu["_aux_total_add"] = torch.stack(deferred_total_terms).sum()
-    if deferred_gpu:
-        d_keys = list(deferred_gpu.keys())
+    scaler = grad_scaler if use_scaler and has_grad else None
+    # unscale_ changes the scaler's per-optimizer state. Once it starts we
+    # cannot safely repeat a failed update with the same scaler.
+    with _commit_guard() if scaler is not None else nullcontext():
+        if scaler is not None:
+            scaler.unscale_(optimizer)
+        agg.update(stage_grad_norms(model))
+        gnorm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+        deferred_gpu["gnorm"] = gnorm_t.detach().float().reshape(())
+        if deferred_total_terms:
+            deferred_gpu["_aux_total_add"] = torch.stack(deferred_total_terms).sum()
+        d_keys = list(deferred_gpu)
         d_vals = torch.stack([deferred_gpu[k] for k in d_keys]).cpu().tolist()
         for dk, dv in zip(d_keys, d_vals, strict=True):
             if dk == "_aux_total_add":
@@ -742,22 +772,25 @@ def train_step(
                 agg[dk] = float(dv)
 
     if has_grad:
-        if use_scaler and grad_scaler is not None:
-            grad_scaler.step(optimizer)
-            grad_scaler.update()
-        else:
-            if not math.isfinite(agg["gnorm"]) or not math.isfinite(agg.get("loss_total", 0.0)):
-                optimizer.zero_grad(set_to_none=True)
-                raise FloatingPointError(
-                    f"Nonfinite training step before optimizer update "
-                    f"(loss={agg.get('loss_total')}, gradient norm={agg['gnorm']})"
+        with _commit_guard():
+            _apply_optimizer_step(optimizer, scaler, agg)
+            if (
+                shared_bank_engine is not None
+                and shared_bank_batch is not None
+                and replay_scores is not None
+            ):
+                pushed = shared_bank_engine.update_hard_cache_from_scores(
+                    shared_bank_batch, replay_scores
                 )
-            optimizer.step()
-
-    if famo_balancer is not None:
-        fl = {fam: agg[f"loss_{fam}"] for fam in famo_balancer.families if f"loss_{fam}" in agg}
-        if fl:
-            famo_balancer.update(fl)
+                agg["sb_hard_pushed"] = float(pushed)
+            if famo_balancer is not None:
+                fl = {
+                    fam: agg[f"loss_{fam}"]
+                    for fam in famo_balancer.families
+                    if f"loss_{fam}" in agg
+                }
+                if fl:
+                    famo_balancer.update(fl)
 
     agg["micro_batches"] = float(len(chunks))
     agg.setdefault("loss_total", 0.0)

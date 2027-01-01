@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 from pathlib import Path
@@ -721,30 +720,76 @@ def test_v8_held_out_indirect_ms_and_assay_evaluators(tmp_path: Path) -> None:
     assert model.training is True
 
 
-def test_runner_v15_wiring_ast_guard() -> None:
-    runner_path = Path(__file__).resolve().parents[1] / "scripts" / "train_presto.py"
-    src = runner_path.read_text(encoding="utf-8")
-    ast.parse(src)
-    for required_sym in (
-        'hl_staged_dir / "proteins.parquet"',
-        "load_hitlist_v2_expression_index",
-        "HitlistV2SharedContext",
-        "build_indirect_ms_val_bundle",
-        "build_indirect_assay_val_bundle",
-        "evaluate_v8_indirect_ms_suite",
-        "evaluate_v8_indirect_assay_suite",
-        "il_holdout_modalities",
-        "TrainConfig.from_runner_kwargs",
-        "deduplicate_run_buckets_against_indirect",
-        "_load_wave11_phys_val_fallback",
-        "load_contrasts=True",
-    ):
-        assert required_sym in src, f"Missing expected v15 runner wiring: {required_sym}"
-    # Guard that hl_val loads validation contrasts so chen_2020_b51_erap1_kd runs online
-    hl_val_idx = src.index("hl_val = load_hitlist_unified_export(")
-    hl_val_block = src[hl_val_idx : hl_val_idx + 600]
-    assert "load_contrasts=True" in hl_val_block
-    assert "load_contrasts=False" not in hl_val_block
+def test_runner_loads_matching_splits_and_validation_bundles(monkeypatch, tmp_path: Path) -> None:
+    from unittest.mock import Mock, sentinel
+    from presto.training import runner_data as runner
+
+    ctx = Mock(release_dir=tmp_path)
+    read = Mock(side_effect=[sentinel.train, sentinel.val])
+    ms = Mock(return_value=sentinel.ms)
+    assay = Mock(return_value=sentinel.assay)
+    monkeypatch.setattr(runner, "load_hitlist_unified_export", read)
+    monkeypatch.setattr(runner, "build_indirect_ms_val_bundle", ms)
+    monkeypatch.setattr(runner, "build_indirect_assay_val_bundle", assay)
+    policy = runner.RunnerDataPolicy(
+        exclude_predicted_restriction=True,
+        max_reference_year=2021,
+        include_unknown_reference_year=False,
+    )
+    assert policy.load_splits(ctx, protected=sentinel.embargo, postprocess={}, cache_dir=None) == (
+        sentinel.train,
+        sentinel.val,
+    )
+    train, val = [call.kwargs for call in read.call_args_list]
+    assert (train["split"], val["split"]) == ("train", "validation")
+    assert train["protected"] is sentinel.embargo and val["protected"] is None
+    assert train["exclude_mhc_species"] == ("gallus", "canis")
+    assert val["exclude_mhc_species"] == ()
+    for args in (train, val):
+        assert args["shared_ctx"] is ctx
+        assert args["load_contrasts"] is True and args["allow_test_split"] is False
+        assert args["split_policy"] == "presto_canonical_embargo"
+        assert args["max_reference_year"] == 2021
+        assert args["il_holdout_modalities"] == (
+            "antigen_processing",
+            "yeast_display_binding",
+            "nk_receptor_binding",
+        )
+    assert policy.validation_bundles(ctx, seed=13) == (sentinel.ms, sentinel.assay)
+    for builder in (ms, assay):
+        builder.assert_called_once()
+        kwargs = builder.call_args.kwargs
+        assert kwargs["shared_ctx"] is ctx and kwargs["seed"] == 13
+        pol = kwargs["policy"]
+        assert pol.splits == ("validation",) and not pol.allow_test_split
+        assert pol.exclude_mhc_species == () and pol.max_reference_year == 2021
+        assert pol.load_contrasts
+    assert not ms.call_args.kwargs["policy"].load_bulk_ms
+    assert assay.call_args.kwargs["policy"].il_holdout_modalities == val["il_holdout_modalities"]
+    assert (
+        policy.indirect_policy("train", "assay").il_holdout_modalities
+        == train["il_holdout_modalities"]
+    )
+
+
+def test_runner_routes_only_populated_indirect_bundles(monkeypatch) -> None:
+    from unittest.mock import Mock, sentinel
+    from presto.training import runner_data as runner
+
+    ms_eval = Mock(return_value={"ms": 1})
+    assay_eval = Mock(return_value={"assay": 2})
+    monkeypatch.setattr(runner, "evaluate_v8_indirect_ms_suite", ms_eval)
+    monkeypatch.setattr(runner, "evaluate_v8_indirect_assay_suite", assay_eval)
+    ms, assay = Mock(is_empty=False), Mock(is_empty=False)
+    result = runner.evaluate_indirect_validation(sentinel.model, ms=ms, assay=assay, step=5)
+    assert result == {"indirect_ms_val": {"ms": 1}, "indirect_assay_val": {"assay": 2}}
+    for missing in (None, Mock(is_empty=True)):
+        assert (
+            runner.evaluate_indirect_validation(sentinel.model, ms=missing, assay=missing, step=5)
+            == {}
+        )
+    ms_eval.assert_called_once_with(sentinel.model, ms, chunk_size=256)
+    assay_eval.assert_called_once_with(sentinel.model, assay, chunk_size=256)
 
 
 def test_wave11_phys_val_fallback_strictly_validation_only(tmp_path: Path) -> None:

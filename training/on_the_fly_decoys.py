@@ -344,6 +344,7 @@ class OnTheFlyElutionDecoySampler:
         *,
         avoid_peptide: str = "",
         max_tries: int = 16,
+        known_positive_sets: tuple[frozenset[str], ...] = (),
     ) -> tuple[str, str, str, bool, bool] | None:
         max_start = len(seq) - length
         if max_start < 0:
@@ -352,7 +353,8 @@ class OnTheFlyElutionDecoySampler:
         for _ in range(max_tries):
             start = rng.randint(0, max_start)
             pep = seq[start : start + length]
-            if avoid_il and _il_key(pep) == avoid_il:
+            key = _il_key(pep)
+            if key == avoid_il or any(key in known for known in known_positive_sets):
                 continue
             if self._is_forbidden(pep):
                 continue
@@ -367,6 +369,7 @@ class OnTheFlyElutionDecoySampler:
         *,
         avoid_peptide: str = "",
         max_tries: int = 32,
+        known_positive_sets: tuple[frozenset[str], ...] = (),
     ) -> tuple[str, str, str, str, bool, bool] | None:
         pool = self.by_proteome.get(proteome_key) or self.by_proteome[self.default_proteome]
         n_pool = len(pool)
@@ -378,7 +381,12 @@ class OnTheFlyElutionDecoySampler:
             if len(seq) < length:
                 continue
             got = self._sample_from_protein(
-                seq, length, rng, avoid_peptide=avoid_peptide, max_tries=4
+                seq,
+                length,
+                rng,
+                avoid_peptide=avoid_peptide,
+                max_tries=4,
+                known_positive_sets=known_positive_sets,
             )
             if got is not None:
                 pep, sn, sc, nt, ct = got
@@ -713,6 +721,7 @@ class OnTheFlyElutionDecoySampler:
         step: int | None = None,
         total_steps: int | None = None,
         include_uniform_elution: bool = True,
+        known_allele_pos_il: Mapping[tuple[str, str, bool | None], frozenset[str]] | None = None,
     ) -> list[Observation]:
         out: list[Observation] = list(rows)
         decoy_w = self.effective_decoy_weight(step=step, total_steps=total_steps)
@@ -859,12 +868,20 @@ class OnTheFlyElutionDecoySampler:
 
             # 1. Same-protein disjoint decoys (matched length to parent positive to isolate
             #    binding + cleavage from protein abundance; fallback to uniform-length proteome)
+            known = tuple(
+                keys
+                for m in (row.mhc or ())
+                if known_allele_pos_il
+                and (
+                    keys := known_allele_pos_il.get((m.groove1, m.groove2, m.grooves_on_same_chain))
+                )
+            )
             n_same_done = 0
             if self.k_same_protein > 0 and parent_seq is not None:
                 p_len = len(row.peptide)
                 for _ in range(self.k_same_protein):
                     got = self._sample_from_protein(
-                        parent_seq, p_len, rng, avoid_peptide=row.peptide
+                        parent_seq, p_len, rng, avoid_peptide=row.peptide, known_positive_sets=known
                     )
                     if got is not None:
                         pep, sn, sc, nt, ct = got
@@ -926,7 +943,11 @@ class OnTheFlyElutionDecoySampler:
                         sample_lengths = self.class2_core_lengths
                         decoy_method = "core_length_proteome"
                 got_u = self._sample_uniform_proteome(
-                    prot_key, sample_lengths, rng, avoid_peptide=row.peptide
+                    prot_key,
+                    sample_lengths,
+                    rng,
+                    avoid_peptide=row.peptide,
+                    known_positive_sets=known,
                 )
                 if got_u is not None:
                     pid, pep, sn, sc, nt, ct = got_u

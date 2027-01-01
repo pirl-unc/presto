@@ -32,7 +32,7 @@ from __future__ import annotations
 from collections import ChainMap
 from dataclasses import replace
 import math
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, NamedTuple, Sequence
 
 import numpy as np
 import torch
@@ -44,6 +44,7 @@ from ..data.biology_sequences import (
 )
 from ..data.ectodomain import STANDARD_RECEPTOR_BUNDLE, ReceptorInput, resolve_receptor
 from ..data.modular import Observation
+from .batch_outputs import GroupedReadouts, primary_fields
 from .binding_interfaces import (
     BINDING_ROLE_NAMES as BINDING_ROLE_NAMES,
     VALID_PFR_POS_MODES as VALID_PFR_POS_MODES,
@@ -181,6 +182,37 @@ from .priors import (
     initialize_structural_priors as initialize_structural_priors,
     initialize_v8_structural_priors as initialize_v8_structural_priors,
 )
+
+
+if TYPE_CHECKING:
+    from ..data.tensor_batch import CollatedV8Batch
+
+
+class _RecognitionBatch(NamedTuple):
+    batch: CollatedV8Batch
+    pooled: Mapping[str, torch.Tensor]
+    states: Mapping[str, torch.Tensor]
+    binding: Mapping[str, torch.Tensor]
+    mhc: torch.Tensor
+    coreceptors: Sequence[torch.Tensor]
+    rim_bank: torch.Tensor | None
+    rim_pad: torch.Tensor | None
+    presentation: torch.Tensor | None
+
+
+class _MSReadoutState(NamedTuple):
+    peptide: torch.Tensor
+    flyability: torch.Tensor
+    modulation: torch.Tensor
+    charge: torch.Tensor
+    embedding: torch.Tensor
+    bias: torch.Tensor
+    logit: torch.Tensor
+    log_var: torch.Tensor
+    detached: bool
+
+
+_MS_PHYSICS = ("ms_retention_time", "ms_ion_mobility")
 
 
 class Presto(nn.Module):
@@ -1251,6 +1283,147 @@ class Presto(nn.Module):
                 return torch.stack(vecs, dim=0).mean(dim=0)
         return self.unspecified_coreceptor.to(device=device, dtype=dtype)
 
+    def _ms_readouts(
+        self,
+        batch: CollatedV8Batch,
+        pooled: Mapping[str, torch.Tensor] | None,
+        states: _PackedResidues | None,
+        dev: torch.device,
+        dt: torch.dtype,
+    ) -> _MSReadoutState:
+        """Encode once for both forward paths, allowing live stem gradients only where requested."""
+        n = len(batch.rows)
+        _ms_p_names = ("unknown", "dda", "dia", "targeted")
+        _ms_p_eps = tuple(
+            f"ms_detectability_{p}" if p != "unknown" else "ms_detectability" for p in _ms_p_names
+        )
+        _ms_base_tbl = torch.stack(
+            [self.output_types.embed_canonical(ep_n, device=dev, dtype=dt) for ep_n in _ms_p_eps],
+            dim=0,
+        )
+        _ms_bias_tbl = torch.stack(
+            [self.output_types.prior_bias(ep_n, device=dev, dtype=dt) for ep_n in _ms_p_eps],
+            dim=0,
+        )
+        d = int(self.config.d_model)
+        detach_fly_ms = bool(
+            self.ms_adapter is not None
+            and self.config.ms_encoder_mode == "shared_rope_adapter_detach_fly"
+        )
+        peps_ms_list = [r.peptide for r in batch.rows]
+        groups = batch.groups
+        assert groups is not None
+        peptide_ms_fly_state = self._encode_ms_peptides_collated(
+            batch.seqs, peps_ms_list, pooled, enc_states=states, detach_stem=detach_fly_ms
+        )
+        peptide_ms_state = peptide_ms_fly_state
+        if detach_fly_ms:
+            phys_ms_idx = list(groups.ms_ion_mobility_rows) + [
+                r_i for r_i, ep_c in groups.ms_quantity_rows if ep_c in _MS_PHYSICS
+            ]
+            if phys_ms_idx:
+                phys_t = torch.tensor(phys_ms_idx, dtype=torch.long, device=dev)
+                phys_st = self._encode_ms_peptides_from_states(
+                    [peps_ms_list[i] for i in phys_ms_idx], states, detach_stem=False
+                )
+                peptide_ms_state = peptide_ms_fly_state.index_copy(0, phys_t, phys_st)
+        ms_p_idx_t = batch.assays.row_ms_paradigm_ids
+        e_ms_base_rows = _ms_base_tbl.index_select(0, ms_p_idx_t)
+        b_ms_base_rows = _ms_bias_tbl.index_select(0, ms_p_idx_t)
+        e_ms_mod = self.output_types.embed_ms_assays_collated(
+            batch.assays.ms_assay_uniq_keys,
+            batch.assays.row_ms_assay_ids,
+            device=dev,
+            dtype=dt,
+        )
+        if batch.assays.ms_cont_idx is not None and batch.assays.ms_cont_feats is not None:
+            ms_c_sub = self.output_types.continuous_mod.forward_tensor(
+                batch.assays.ms_cont_feats.to(dtype=dt)
+            )
+            e_ms_mod = e_ms_mod.index_add(
+                0, batch.assays.ms_cont_idx, ms_c_sub.to(dtype=e_ms_mod.dtype)
+            )
+        if (
+            batch.assays.ms_charge_nz_idx is not None
+            and batch.assays.ms_charge_nz_feats is not None
+        ):
+            chg_h = self.output_types.charge_mod(batch.assays.ms_charge_nz_feats.to(dtype=dt)).to(
+                dtype=dt
+            )
+            e_ms_charge = torch.zeros((n, d), device=dev, dtype=dt).index_copy(
+                0, batch.assays.ms_charge_nz_idx, chg_h
+            )
+        else:
+            e_ms_charge = torch.zeros((n, d), device=dev, dtype=dt)
+
+        ms_flyability_logit, ms_flyability_logvar = self._score_ms_flyability(
+            peptide_ms_fly_state,
+            e_ms_base_rows,
+            b_ms_base_rows,
+            e_ms_mod,
+            e_ms_charge,
+            peps_ms_list,
+            batch.assays.ms_assay_uniq_keys,
+            batch.assays.row_ms_assay_ids,
+            device=dev,
+            dtype=dt,
+        )
+
+        return _MSReadoutState(
+            peptide_ms_state,
+            peptide_ms_fly_state,
+            e_ms_mod,
+            e_ms_charge,
+            e_ms_base_rows,
+            b_ms_base_rows,
+            ms_flyability_logit,
+            ms_flyability_logvar,
+            detach_fly_ms,
+        )
+
+    def _add_ms_quantities(
+        self, readouts: GroupedReadouts, batch: CollatedV8Batch, ms: _MSReadoutState
+    ) -> None:
+        groups = batch.groups
+        assert groups is not None
+        if groups.ms_ion_mobility_rows:
+            ii = groups.ms_ion_mobility_t
+            feats = batch.assays.im_phys_feats
+            assert self.im_phys_head is not None and ii is not None and feats is not None
+            readouts.add(
+                groups.ms_ion_mobility_rows,
+                *self.im_phys_head(
+                    ms.peptide.index_select(0, ii),
+                    feats.to(dtype=ms.modulation.dtype),
+                    ms.modulation.index_select(0, ii),
+                ),
+            )
+        rows = groups.ms_quantity_rows
+        if not rows:
+            return
+        if ms.detached:
+            partitions = (
+                ([r for r in rows if r[1] in _MS_PHYSICS], ms.peptide, None),
+                ([r for r in rows if r[1] not in _MS_PHYSICS], ms.flyability, None),
+            )
+        else:
+            partitions = ((rows, ms.peptide, groups.ms_quantity_t),)
+        for subset, state, index in partitions:
+            if not subset:
+                continue
+            ids = [i for i, _ in subset]
+            if index is None:
+                index = torch.tensor(ids, device=state.device, dtype=torch.long)
+            readouts.add(
+                ids,
+                *self._readout_ms_head(
+                    state.index_select(0, index),
+                    [ep for _, ep in subset],
+                    ms.modulation.index_select(0, index),
+                    ms.charge.index_select(0, index),
+                ),
+            )
+
     def forward_peptide_ms_batch(
         self,
         rows: Sequence[Observation],
@@ -1266,12 +1439,14 @@ class Presto(nn.Module):
         otherwise auto-collates once at entry so a single tensorized code path handles both.
         Matches ``forward_batch(rows, compute_receptors=False)`` numerically to ``<1e-5``.
         """
+        if collated is not None:
+            collated.require_rows(rows)
         dev = next(self.parameters()).device
         dt = next(self.parameters()).dtype
         if collated is None:
             if len(rows) == 0:
                 z0 = torch.zeros((0,), device=dev, dtype=dt)
-                return {"n": 0, "primary_mu": z0, "primary_log_var": z0, "ms_det_mu": z0}
+                return {**primary_fields(0, z0, z0), "ms_det_mu": z0}
             for row in rows:
                 ep = row.endpoint
                 if ep == "bulk_observation" or ep.startswith("bulk_quantity:"):
@@ -1300,115 +1475,26 @@ class Presto(nn.Module):
         n = len(rows)
         if n == 0:
             z0 = torch.zeros((0,), device=dev, dtype=dt)
-            return {"n": 0, "primary_mu": z0, "primary_log_var": z0, "ms_det_mu": z0}
+            return {**primary_fields(0, z0, z0), "ms_det_mu": z0}
 
-        _ms_p_names = ("unknown", "dda", "dia", "targeted")
-        _ms_p_eps = tuple(
-            f"ms_detectability_{p}" if p != "unknown" else "ms_detectability" for p in _ms_p_names
-        )
-        _ms_base_tbl = torch.stack(
-            [self.output_types.embed_canonical(ep_n, device=dev, dtype=dt) for ep_n in _ms_p_eps],
-            dim=0,
-        )
-        _ms_bias_tbl = torch.stack(
-            [self.output_types.prior_bias(ep_n, device=dev, dtype=dt) for ep_n in _ms_p_eps],
-            dim=0,
-        )
-        d = int(self.config.d_model)
-        detach_fly_ms = bool(
-            self.ms_adapter is not None
-            and self.config.ms_encoder_mode == "shared_rope_adapter_detach_fly"
-        )
-        peps_ms_list = [r.peptide for r in rows]
-        cg_fast = coll_d.groups
-        assert cg_fast is not None
         enc_p_ms: dict[str, torch.Tensor] | None = None
         enc_s_ms: _PackedResidues | None = None
         if self.ms_adapter is not None or not bool(self.config.dedicated_ms_encoder):
             enc_p_ms, enc_s_ms = self._encode_all_collated(coll_d.seqs)
-        if detach_fly_ms:
-            peptide_ms_fly_state = self._encode_ms_peptides_collated(
-                coll_d.seqs, peps_ms_list, enc_p_ms, enc_states=enc_s_ms, detach_stem=True
-            )
-            phys_ms_idx = list(cg_fast.ms_ion_mobility_rows) + [
-                r_i
-                for r_i, ep_c in cg_fast.ms_quantity_rows
-                if ep_c in ("ms_retention_time", "ms_ion_mobility")
-            ]
-            if phys_ms_idx:
-                phys_t = torch.tensor(phys_ms_idx, dtype=torch.long, device=dev)
-                phys_st = self._encode_ms_peptides_from_states(
-                    [peps_ms_list[i] for i in phys_ms_idx], enc_s_ms, detach_stem=False
-                )
-                peptide_ms_state = peptide_ms_fly_state.index_copy(0, phys_t, phys_st)
-            else:
-                peptide_ms_state = peptide_ms_fly_state
-        else:
-            peptide_ms_state = self._encode_ms_peptides_collated(
-                coll_d.seqs, peps_ms_list, enc_p_ms, enc_states=enc_s_ms, detach_stem=False
-            )
-            peptide_ms_fly_state = peptide_ms_state
+        cg_fast = coll_d.groups
+        assert cg_fast is not None
+        ms = self._ms_readouts(coll_d, enc_p_ms, enc_s_ms, dev, dt)
+        ms_flyability_logit, ms_flyability_logvar = ms.logit, ms.log_var
 
-        ms_p_idx_t = coll_d.assays.row_ms_paradigm_ids
-        e_ms_base_rows = _ms_base_tbl.index_select(0, ms_p_idx_t)
-        b_ms_base_rows = _ms_bias_tbl.index_select(0, ms_p_idx_t)
-        e_ms_mod = self.output_types.embed_ms_assays_collated(
-            coll_d.assays.ms_assay_uniq_keys,
-            coll_d.assays.row_ms_assay_ids,
-            device=dev,
-            dtype=dt,
-        )
-        if coll_d.assays.ms_cont_idx is not None and coll_d.assays.ms_cont_feats is not None:
-            ms_c_sub = self.output_types.continuous_mod.forward_tensor(
-                coll_d.assays.ms_cont_feats.to(dtype=dt)
-            )
-            e_ms_mod = e_ms_mod.index_add(
-                0, coll_d.assays.ms_cont_idx, ms_c_sub.to(dtype=e_ms_mod.dtype)
-            )
-        if (
-            coll_d.assays.ms_charge_nz_idx is not None
-            and coll_d.assays.ms_charge_nz_feats is not None
-        ):
-            chg_h = self.output_types.charge_mod(coll_d.assays.ms_charge_nz_feats.to(dtype=dt)).to(
-                dtype=dt
-            )
-            e_ms_charge = torch.zeros((n, d), device=dev, dtype=dt).index_copy(
-                0, coll_d.assays.ms_charge_nz_idx, chg_h
-            )
-        else:
-            e_ms_charge = torch.zeros((n, d), device=dev, dtype=dt)
-
-        ms_flyability_logit, ms_flyability_logvar = self._score_ms_flyability(
-            peptide_ms_fly_state,
-            e_ms_base_rows,
-            b_ms_base_rows,
-            e_ms_mod,
-            e_ms_charge,
-            peps_ms_list,
-            coll_d.assays.ms_assay_uniq_keys,
-            coll_d.assays.row_ms_assay_ids,
-            device=dev,
-            dtype=dt,
-        )
-
-        ms_resp_rows = list(cg_fast.ms_flyability_rows)
         bulk_rows_i = (
             list(cg_fast.lab_bulk_rows)
             if self.lab_digestion_head is not None
             else list(cg_fast.endog_bulk_rows)
         )
-        im_rows_i = list(cg_fast.ms_ion_mobility_rows)
-        ms_qty_rows = list(cg_fast.ms_quantity_rows)
 
-        idx_chunks: list[list[int]] = []
-        mu_chunks: list[torch.Tensor] = []
-        lv_chunks: list[torch.Tensor] = []
+        readouts = GroupedReadouts()
 
-        if ms_resp_rows:
-            assert cg_fast.ms_flyability_t is not None
-            idx_chunks.append(ms_resp_rows)
-            mu_chunks.append(ms_flyability_logit.index_select(0, cg_fast.ms_flyability_t))
-            lv_chunks.append(ms_flyability_logvar.index_select(0, cg_fast.ms_flyability_t))
+        readouts.gather(cg_fast.ms_flyability_rows, cg_fast.ms_flyability_t, ms.logit, ms.log_var)
 
         if bulk_rows_i:
             ii = (
@@ -1459,72 +1545,16 @@ class Presto(nn.Module):
                     e_clv.unsqueeze(0).expand(len(bulk_rows_i), -1),
                     prior_bias=b_clv.unsqueeze(0).expand(len(bulk_rows_i)),
                 )
-            idx_chunks.append(bulk_rows_i)
-            mu_chunks.append(dig_mu + ms_flyability_logit.index_select(0, ii))
-            lv_chunks.append(0.5 * (dig_lv + ms_flyability_logvar.index_select(0, ii)))
-
-        if im_rows_i:
-            assert self.im_phys_head is not None
-            assert cg_fast.ms_ion_mobility_t is not None
-            assert coll_d.assays.im_phys_feats is not None
-            ii = cg_fast.ms_ion_mobility_t
-            im_mu, im_lv = self.im_phys_head(
-                peptide_ms_state.index_select(0, ii),
-                coll_d.assays.im_phys_feats.to(dtype=dt),
-                e_ms_mod.index_select(0, ii),
+            readouts.add(
+                bulk_rows_i,
+                dig_mu + ms_flyability_logit.index_select(0, ii),
+                0.5 * (dig_lv + ms_flyability_logvar.index_select(0, ii)),
             )
-            idx_chunks.append(im_rows_i)
-            mu_chunks.append(im_mu)
-            lv_chunks.append(im_lv)
 
-        if ms_qty_rows:
-            if detach_fly_ms:
-                phys_sub = [
-                    x for x in ms_qty_rows if x[1] in ("ms_retention_time", "ms_ion_mobility")
-                ]
-                fly_sub = [
-                    x for x in ms_qty_rows if x[1] not in ("ms_retention_time", "ms_ion_mobility")
-                ]
-                for sub_rows, src_ms in (
-                    (phys_sub, peptide_ms_state),
-                    (fly_sub, peptide_ms_fly_state),
-                ):
-                    if not sub_rows:
-                        continue
-                    s_ids = [x[0] for x in sub_rows]
-                    ii_s = torch.tensor(s_ids, dtype=torch.long, device=dev)
-                    mq_mu, mq_lv = self._readout_ms_head(
-                        src_ms.index_select(0, ii_s),
-                        [ep_c for _, ep_c in sub_rows],
-                        e_ms_mod.index_select(0, ii_s),
-                        e_ms_charge.index_select(0, ii_s),
-                    )
-                    idx_chunks.append(s_ids)
-                    mu_chunks.append(mq_mu)
-                    lv_chunks.append(mq_lv)
-            else:
-                assert cg_fast.ms_quantity_t is not None
-                r_ids = [x[0] for x in ms_qty_rows]
-                ii = cg_fast.ms_quantity_t
-                mq_mu, mq_lv = self._readout_ms_head(
-                    peptide_ms_state.index_select(0, ii),
-                    [ep_c for _, ep_c in ms_qty_rows],
-                    e_ms_mod.index_select(0, ii),
-                    e_ms_charge.index_select(0, ii),
-                )
-                idx_chunks.append(r_ids)
-                mu_chunks.append(mq_mu)
-                lv_chunks.append(mq_lv)
+        self._add_ms_quantities(readouts, coll_d, ms)
 
-        all_idx = [i for grp in idx_chunks for i in grp]
-        all_mu = torch.cat(mu_chunks, dim=0).to(dtype=dt)
-        all_lv = torch.cat(lv_chunks, dim=0).to(dtype=dt)
-        inv_perm = torch.empty((n,), dtype=torch.long, device=dev)
-        inv_perm[torch.tensor(all_idx, dtype=torch.long, device=dev)] = torch.arange(n, device=dev)
         return {
-            "n": n,
-            "primary_mu": all_mu.index_select(0, inv_perm),
-            "primary_log_var": all_lv.index_select(0, inv_perm),
+            **readouts.finish(n, dtype=dt),
             "ms_det_mu": ms_flyability_logit,
         }
 
@@ -1574,6 +1604,8 @@ class Presto(nn.Module):
         """
         self._last_locus_prior_reg = None
         n = len(rows)
+        if collated is not None:
+            collated.require_rows(rows)
         dev = next(self.parameters()).device
         dt = next(self.parameters()).dtype
         d = self.config.d_model
@@ -1581,7 +1613,7 @@ class Presto(nn.Module):
             z0 = torch.zeros((0,), device=dev, dtype=dt)
             if surface_only:
                 return {"n": 0, "row_log_n_surface": z0, "row_pres_mu": z0}
-            return {"n": 0, "primary_mu": z0, "primary_log_var": z0}
+            return {**primary_fields(0, z0, z0)}
 
         if collated is None:
             from ..data.tensor_batch import collate_observations_to_v8_batch
@@ -1726,121 +1758,17 @@ class Presto(nn.Module):
             n_term_cleavage_logit = n_term_cleavage_logit + cf_delta
 
         # Stage 4a: Strictly MHC-free peptide mass-spec flyability latent (skipped on surface_only)
-        e_ms_base_rows: torch.Tensor | None = None
-        b_ms_base_rows: torch.Tensor | None = None
-        detach_fly_ms = bool(
-            self.ms_adapter is not None
-            and self.config.ms_encoder_mode == "shared_rope_adapter_detach_fly"
-        )
+        ms = None
         if surface_only:
-            peptide_ms_state = torch.empty((0, d), device=dev, dtype=dt)
-            peptide_ms_fly_state = peptide_ms_state
-            e_ms_mod = torch.empty((0, d), device=dev, dtype=dt)
-            e_ms_charge = torch.empty((0, d), device=dev, dtype=dt)
             ms_flyability_logit = torch.zeros((n,), device=dev, dtype=dt)
             ms_flyability_logvar = torch.zeros((n,), device=dev, dtype=dt)
         else:
-            _ms_p_names = ("unknown", "dda", "dia", "targeted")
-            _ms_p_eps = tuple(
-                f"ms_detectability_{p}" if p != "unknown" else "ms_detectability"
-                for p in _ms_p_names
-            )
-            _ms_base_tbl = torch.stack(
-                [
-                    self.output_types.embed_canonical(ep_n, device=dev, dtype=dt)
-                    for ep_n in _ms_p_eps
-                ],
-                dim=0,
-            )
-            _ms_bias_tbl = torch.stack(
-                [self.output_types.prior_bias(ep_n, device=dev, dtype=dt) for ep_n in _ms_p_eps],
-                dim=0,
-            )
-            peps_all_ms = [r.peptide for r in rows]
-            if detach_fly_ms:
-                peptide_ms_fly_state = self._encode_ms_peptides_collated(
-                    collated.seqs,
-                    peps_all_ms,
-                    enc_pooled,
-                    enc_states=enc_states,
-                    detach_stem=True,
-                )
-                # Only RT / IM rows carry live stem grads into shared encoder (~0.5% of main
-                # batch) -> avoid a redundant second full-batch ms_adapter forward/backward!
-                cg_ms = collated.groups
-                assert cg_ms is not None
-                phys_ms_idx = list(cg_ms.ms_ion_mobility_rows) + [
-                    r_i
-                    for r_i, ep_c in cg_ms.ms_quantity_rows
-                    if ep_c in ("ms_retention_time", "ms_ion_mobility")
-                ]
-                if phys_ms_idx:
-                    phys_t = torch.tensor(phys_ms_idx, dtype=torch.long, device=dev)
-                    phys_st = self._encode_ms_peptides_from_states(
-                        [peps_all_ms[i] for i in phys_ms_idx],
-                        enc_states,
-                        detach_stem=False,
-                    )
-                    peptide_ms_state = peptide_ms_fly_state.index_copy(0, phys_t, phys_st)
-                else:
-                    peptide_ms_state = peptide_ms_fly_state
-            else:
-                peptide_ms_state = self._encode_ms_peptides_collated(
-                    collated.seqs,
-                    peps_all_ms,
-                    enc_pooled,
-                    enc_states=enc_states,
-                    detach_stem=False,
-                )
-                peptide_ms_fly_state = peptide_ms_state
-            ms_p_idx_t = collated.assays.row_ms_paradigm_ids
-            e_ms_base_rows = _ms_base_tbl.index_select(0, ms_p_idx_t)
-            b_ms_base_rows = _ms_bias_tbl.index_select(0, ms_p_idx_t)
-            e_ms_mod = self.output_types.embed_ms_assays_collated(
-                collated.assays.ms_assay_uniq_keys,
-                collated.assays.row_ms_assay_ids,
-                device=dev,
-                dtype=dt,
-            )
-            if (
-                collated.assays.ms_cont_idx is not None
-                and collated.assays.ms_cont_feats is not None
-            ):
-                ms_c_sub = self.output_types.continuous_mod.forward_tensor(
-                    collated.assays.ms_cont_feats.to(dtype=dt)
-                )
-                e_ms_mod = e_ms_mod.index_add(
-                    0, collated.assays.ms_cont_idx, ms_c_sub.to(dtype=e_ms_mod.dtype)
-                )
-            if (
-                collated.assays.ms_charge_nz_idx is not None
-                and collated.assays.ms_charge_nz_feats is not None
-            ):
-                chg_h = self.output_types.charge_mod(
-                    collated.assays.ms_charge_nz_feats.to(dtype=dt)
-                ).to(dtype=dt)
-                e_ms_charge = torch.zeros((n, d), device=dev, dtype=dt).index_copy(
-                    0, collated.assays.ms_charge_nz_idx, chg_h
-                )
-            else:
-                e_ms_charge = torch.zeros((n, d), device=dev, dtype=dt)
-            ms_flyability_logit, ms_flyability_logvar = self._score_ms_flyability(
-                peptide_ms_fly_state,
-                e_ms_base_rows,
-                b_ms_base_rows,
-                e_ms_mod,
-                e_ms_charge,
-                peps_all_ms,
-                collated.assays.ms_assay_uniq_keys,
-                collated.assays.row_ms_assay_ids,
-                device=dev,
-                dtype=dt,
-            )
+            ms = self._ms_readouts(collated, enc_pooled, enc_states, dev, dt)
+            ms_flyability_logit, ms_flyability_logvar = ms.logit, ms.log_var
 
         # Deduplicate (pep, g1, g2, same_chain) and 4D MHC candidates across all rows
         unique_pairs = list(collated.binding.unique_pairs)
         unique_mhc4d = list(collated.binding.unique_mhc4d)
-        cand_row_ids = list(collated.binding.cand_row_ids_list)
         cand_pair_ids = list(collated.binding.cand_pair_ids_list)
         cand_mhc4d_ids = list(collated.binding.cand_mhc4d_ids_list)
         row_cand_spans = list(collated.binding.row_cand_spans)
@@ -2155,48 +2083,29 @@ class Presto(nn.Module):
 
         # Resolve per-row primary (mu, log_var) via endpoint-grouped vectorized GPU batches!
         tcell_ord_logits: dict[int, torch.Tensor] = {}
-        idx_chunks: list[list[int]] = []
-        mu_chunks: list[torch.Tensor] = []
-        lv_chunks: list[torch.Tensor] = []
+        readouts = GroupedReadouts()
 
         cg = collated.groups
         assert cg is not None
-        elution_rows = list(cg.elution_rows)
-        surface_quantity_rows = list(cg.surface_quantity_rows)
-        ms_flyability_rows = list(cg.ms_flyability_rows)
-        processing_rows = list(cg.processing_rows)
         lab_bulk_rows = list(cg.lab_bulk_rows)
         endog_bulk_rows = list(cg.endog_bulk_rows)
-        ms_ion_mobility_rows = list(cg.ms_ion_mobility_rows)
-        ms_quantity_rows = list(cg.ms_quantity_rows)
         elution_quantity_rows = list(cg.elution_quantity_rows)
         binding_and_stability_rows = list(cg.binding_and_stability_rows)
         nk_recognition_rows = list(cg.nk_recognition_rows)
         uncalibrated_pmhc_rows = list(cg.uncalibrated_pmhc_rows)
-        exogenous_tcell_rows = list(cg.exogenous_tcell_rows)
-        endogenous_tcell_rows = list(cg.endogenous_tcell_rows)
 
-        # Group 1: zero-cost direct gathers
-        if elution_rows:
-            assert cg.elution_t is not None
-            idx_chunks.append(elution_rows)
-            mu_chunks.append(elution_detection_logit.index_select(0, cg.elution_t))
-            lv_chunks.append(elution_detection_logvar.index_select(0, cg.elution_t))
-        if surface_quantity_rows:
-            assert cg.surface_quantity_t is not None
-            idx_chunks.append(surface_quantity_rows)
-            mu_chunks.append(surface_presentation_logit.index_select(0, cg.surface_quantity_t))
-            lv_chunks.append(surface_presentation_logvar.index_select(0, cg.surface_quantity_t))
-        if ms_flyability_rows:
-            assert cg.ms_flyability_t is not None
-            idx_chunks.append(ms_flyability_rows)
-            mu_chunks.append(ms_flyability_logit.index_select(0, cg.ms_flyability_t))
-            lv_chunks.append(ms_flyability_logvar.index_select(0, cg.ms_flyability_t))
-        if processing_rows:
-            assert cg.processing_t is not None
-            idx_chunks.append(processing_rows)
-            mu_chunks.append(processing_logit.index_select(0, cg.processing_t))
-            lv_chunks.append(processing_logvar.index_select(0, cg.processing_t))
+        assert ms is not None
+        readouts.gather(
+            cg.elution_rows, cg.elution_t, elution_detection_logit, elution_detection_logvar
+        )
+        readouts.gather(
+            cg.surface_quantity_rows,
+            cg.surface_quantity_t,
+            surface_presentation_logit,
+            surface_presentation_logvar,
+        )
+        readouts.gather(cg.ms_flyability_rows, cg.ms_flyability_t, ms.logit, ms.log_var)
+        readouts.gather(cg.processing_rows, cg.processing_t, processing_logit, processing_logvar)
         if lab_bulk_rows:
             assert (
                 self.lab_digestion_head is not None
@@ -2206,13 +2115,14 @@ class Presto(nn.Module):
             lab_mu, lab_lv = self.lab_digestion_head.forward_tensors(
                 collated.junctions.lab_digestion, dtype=dt
             )
-            idx_chunks.append(lab_bulk_rows)
-            mu_chunks.append(lab_mu + ms_flyability_logit.index_select(0, cg.lab_bulk_t))
-            lv_chunks.append(0.5 * (lab_lv + ms_flyability_logvar.index_select(0, cg.lab_bulk_t)))
+            readouts.add(
+                lab_bulk_rows,
+                lab_mu + ms_flyability_logit.index_select(0, cg.lab_bulk_t),
+                0.5 * (lab_lv + ms_flyability_logvar.index_select(0, cg.lab_bulk_t)),
+            )
         if endog_bulk_rows:
             assert cg.endog_bulk_t is not None
             ii = cg.endog_bulk_t
-            idx_chunks.append(endog_bulk_rows)
             # Route untyped Class II MS through endolysosomal processing when dual processing is
             # active, keeping Class I untyped MS and MAPP proteasome IP on cytosolic processing!
             if endolysosomal_processing_state is not None and cg.endog_bulk_c2_mask is not None:
@@ -2234,64 +2144,13 @@ class Presto(nn.Module):
             else:
                 q1_b_mu = processing_logit.index_select(0, ii)
                 q1_b_lv = processing_logvar.index_select(0, ii)
-            mu_chunks.append(q1_b_mu + ms_flyability_logit.index_select(0, ii))
-            lv_chunks.append(0.5 * (q1_b_lv + ms_flyability_logvar.index_select(0, ii)))
+            readouts.add(
+                endog_bulk_rows,
+                q1_b_mu + ms_flyability_logit.index_select(0, ii),
+                0.5 * (q1_b_lv + ms_flyability_logvar.index_select(0, ii)),
+            )
 
-        # Group 2: batched MHC-free MS physics / intensity
-        if ms_ion_mobility_rows:
-            assert (
-                self.im_phys_head is not None
-                and cg.ms_ion_mobility_t is not None
-                and collated.assays.im_phys_feats is not None
-            )
-            ii = cg.ms_ion_mobility_t
-            im_mu, im_lv = self.im_phys_head(
-                peptide_ms_state.index_select(0, ii),
-                collated.assays.im_phys_feats.to(dtype=dt),
-                e_ms_mod.index_select(0, ii),
-            )
-            idx_chunks.append(ms_ion_mobility_rows)
-            mu_chunks.append(im_mu)
-            lv_chunks.append(im_lv)
-        if ms_quantity_rows:
-            if detach_fly_ms:
-                phys_sub_b = [
-                    x for x in ms_quantity_rows if x[1] in ("ms_retention_time", "ms_ion_mobility")
-                ]
-                fly_sub_b = [
-                    x
-                    for x in ms_quantity_rows
-                    if x[1] not in ("ms_retention_time", "ms_ion_mobility")
-                ]
-                for sub_rows, src_ms in (
-                    (phys_sub_b, peptide_ms_state),
-                    (fly_sub_b, peptide_ms_fly_state),
-                ):
-                    if not sub_rows:
-                        continue
-                    s_ids = [x[0] for x in sub_rows]
-                    ii_s = torch.tensor(s_ids, dtype=torch.long, device=dev)
-                    mq_mu, mq_lv = self._readout_ms_head(
-                        src_ms.index_select(0, ii_s),
-                        [ep_c for _, ep_c in sub_rows],
-                        e_ms_mod.index_select(0, ii_s),
-                        e_ms_charge.index_select(0, ii_s),
-                    )
-                    idx_chunks.append(s_ids)
-                    mu_chunks.append(mq_mu)
-                    lv_chunks.append(mq_lv)
-            else:
-                r_ids = [x[0] for x in ms_quantity_rows]
-                ii = torch.tensor(r_ids, dtype=torch.long, device=dev)
-                mq_mu, mq_lv = self._readout_ms_head(
-                    peptide_ms_state.index_select(0, ii),
-                    [ep_c for _, ep_c in ms_quantity_rows],
-                    e_ms_mod.index_select(0, ii),
-                    e_ms_charge.index_select(0, ii),
-                )
-                idx_chunks.append(r_ids)
-                mu_chunks.append(mq_mu)
-                lv_chunks.append(mq_lv)
+        self._add_ms_quantities(readouts, collated, ms)
 
         # Group 3: batched elution_quantity:* (shared MS readout + intensity composition contract)
         if elution_quantity_rows:
@@ -2302,10 +2161,10 @@ class Presto(nn.Module):
                 for _, mp in elution_quantity_rows
             ]
             ms_int_mu, ms_int_lv = self._readout_ms_head(
-                peptide_ms_fly_state.index_select(0, ii),
+                ms.flyability.index_select(0, ii),
                 ep_names,
-                e_ms_mod.index_select(0, ii),
-                e_ms_charge.index_select(0, ii),
+                ms.modulation.index_select(0, ii),
+                ms.charge.index_select(0, ii),
             )
             el_mu, el_lv = self._combine_elution_intensity(
                 surface_presentation_logit.index_select(0, ii),
@@ -2314,9 +2173,7 @@ class Presto(nn.Module):
                 ms_int_lv,
                 [mp for _, mp in elution_quantity_rows],
             )
-            idx_chunks.append(r_ids)
-            mu_chunks.append(el_mu)
-            lv_chunks.append(el_lv)
+            readouts.add(r_ids, el_mu, el_lv)
 
         # Group 4: batched binding & stability readouts
         if binding_and_stability_rows:
@@ -2351,9 +2208,7 @@ class Presto(nn.Module):
                 boltzmann_fe=bfe_bs,
                 kd_canon_mu=binding_outputs["log10_kd"].index_select(0, pi_t),
             )
-            idx_chunks.append(binding_and_stability_rows)
-            mu_chunks.append(bs_mu)
-            lv_chunks.append(bs_lv)
+            readouts.add(binding_and_stability_rows, bs_mu, bs_lv)
 
         # Group 5: batched NK & uncalibrated pmhc_quantity:* (yeast display, cell-free capture)
         if nk_recognition_rows:
@@ -2431,9 +2286,7 @@ class Presto(nn.Module):
                     .expand(len(r_ids), -1)
                 )
             nk_mu, nk_lv = self.readout(nk_recognition_state, e_t)
-            idx_chunks.append(r_ids)
-            mu_chunks.append(nk_mu)
-            lv_chunks.append(nk_lv)
+            readouts.add(r_ids, nk_mu, nk_lv)
         if uncalibrated_pmhc_rows:
             assert binding_outputs is not None
             pi_t = torch.tensor(
@@ -2447,263 +2300,46 @@ class Presto(nn.Module):
                 .expand(len(uncalibrated_pmhc_rows), -1)
             )
             pq_mu, pq_lv = self.readout(binding_outputs["z_bind"].index_select(0, pi_t), e_t)
-            idx_chunks.append(uncalibrated_pmhc_rows)
-            mu_chunks.append(pq_mu)
-            lv_chunks.append(pq_lv)
+            readouts.add(uncalibrated_pmhc_rows, pq_mu, pq_lv)
 
-        # Group 6: batched T-cell & TCR recognition (exogenous + endogenous)
-        z_tcr_pep_u = (
-            binding_outputs.get("z_tcr_pep_surf")
-            if (
-                binding_outputs is not None
-                and isinstance(binding_outputs.get("z_tcr_pep_surf"), torch.Tensor)
-            )
-            else None
-        )
-        if exogenous_tcell_rows:
-            assert binding_outputs is not None and mhc_ectodomain_state is not None
-            r_ids = [x[0] for x in exogenous_tcell_rows]
-            pi_t = torch.tensor(
-                [cand_pair_ids[row_best_q0[r_i]] for r_i in r_ids], dtype=torch.long, device=dev
-            )
-            mi_t = torch.tensor(
-                [cand_mhc4d_ids[row_best_q0[r_i]] for r_i in r_ids], dtype=torch.long, device=dev
-            )
-            zb_recog = binding_outputs["z_bind"].index_select(0, pi_t).detach()
-            if z_tcr_pep_u is not None:
-                zb_recog = zb_recog + z_tcr_pep_u.index_select(0, pi_t)
-            zm_recog = (
-                mhc_recognition_state.index_select(0, mi_t)
-                if mhc_recognition_state is not None
-                else mhc_ectodomain_state.index_select(0, mi_t).detach()
-            )
-            z_cr_b = torch.stack([row_cr_vecs[r_i] for r_i in r_ids], dim=0)
-            z_tcr_b = self.tcr_attn.encode_batch(
-                zb_recog,
-                [(rows[r_i].tcr_a, rows[r_i].tcr_b) for r_i in r_ids],
+        receptor_recognition_candidates = None
+        want_candidates = compute_tcell_candidates and not self.training and n_cands > 0
+        if cg.exogenous_tcell_rows or cg.endogenous_tcell_rows or want_candidates:
+            assert binding_outputs is not None and mhc_recognition_state is not None
+            recognition = _RecognitionBatch(
+                collated,
                 enc_pooled,
                 enc_states,
-            )
-            if self.q5_rim_encoder is not None and rim_bank_u is not None and rim_pad_u is not None:
-                z_tcr_b = z_tcr_b + self.q5_rim_encoder.attend_receptor(
-                    z_tcr_b,
-                    rim_bank_u.index_select(0, mi_t),
-                    rim_pad_u.index_select(0, mi_t),
-                )
-            zb_recog = self._apply_tcr_pep_attn(
-                zb_recog,
-                z_tcr_b,
-                z_cr_b,
-                [rows[r_i].peptide for r_i in r_ids],
-                [cand_pair_ids[row_best_q0[r_i]] for r_i in r_ids],
-                enc_states,
                 binding_outputs,
-                device=dev,
-                dtype=dt,
+                mhc_recognition_state,
+                row_cr_vecs,
+                rim_bank_u,
+                rim_pad_u,
+                c_pres_mu,
             )
-            receptor_recognition_state = self.recog_interact(zb_recog, zm_recog, z_cr_b, z_tcr_b)
-            ctxs_b = [rows[r_i].context for r_i in r_ids]
-            e_tc_mod = self.output_types.embed_tcell_protocols_batch(
-                ctxs_b, device=dev, dtype=dt
-            ) + self.output_types.embed_continuous_batch(ctxs_b, device=dev, dtype=dt)
-            if any(add_e for _, _, add_e in exogenous_tcell_rows):
-                exog_mask = torch.tensor(
-                    [1.0 if add_e else 0.0 for _, _, add_e in exogenous_tcell_rows],
-                    device=dev,
-                    dtype=dt,
-                ).unsqueeze(-1)
-                e_tc_mod = e_tc_mod + exog_mask * self.output_types.exogenous_emb.to(
-                    device=dev, dtype=dt
-                ).unsqueeze(0)
-            e_t = torch.stack(
-                [
-                    self.output_types.embed_canonical(
-                        "pmhc_multimer" if fam == "pmhc_multimer" else fam, device=dev, dtype=dt
+            if cg.exogenous_tcell_rows:
+                tcell_ord_logits.update(
+                    self._add_response_readouts(
+                        readouts,
+                        recognition,
+                        cg.exogenous_tcell_rows,
+                        row_best_q0,
+                        endogenous=False,
                     )
-                    for _, fam, _ in exogenous_tcell_rows
-                ],
-                dim=0,
-            )
-            tc_mu, tc_lv = self.readout(receptor_recognition_state, e_t, e_tc_mod, mod_bound=1.5)
-            sup_ex = self._compute_recog_supply_anchor(
-                binding_outputs["log10_kd"].index_select(0, pi_t), is_endog=False
-            )
-            if sup_ex is not None:
-                tc_mu = tc_mu + sup_ex
-            ord_b = self.tcell_ordinal_head(receptor_recognition_state)
-            for pos_j, r_i in enumerate(r_ids):
-                tcell_ord_logits[r_i] = ord_b[pos_j]
-            idx_chunks.append(r_ids)
-            mu_chunks.append(tc_mu)
-            lv_chunks.append(tc_lv)
-
-        if endogenous_tcell_rows:
-            assert (
-                binding_outputs is not None
-                and mhc_ectodomain_state is not None
-                and surface_presentation_state is not None
-                and c_pres_mu is not None
-            )
-            r_ids = [x[0] for x in endogenous_tcell_rows]
-            bc_sf_l = [row_best_sf[r_i] for r_i in r_ids]
-            pi_sf_t = torch.tensor(
-                [cand_pair_ids[bc] for bc in bc_sf_l], dtype=torch.long, device=dev
-            )
-            mi_sf_t = torch.tensor(
-                [cand_mhc4d_ids[bc] for bc in bc_sf_l], dtype=torch.long, device=dev
-            )
-            bc_sf_t = torch.tensor(bc_sf_l, dtype=torch.long, device=dev)
-            zb_sf = binding_outputs["z_bind"].index_select(0, pi_sf_t).detach()
-            if z_tcr_pep_u is not None:
-                zb_sf = zb_sf + z_tcr_pep_u.index_select(0, pi_sf_t)
-            zm_sf = (
-                mhc_recognition_state.index_select(0, mi_sf_t)
-                if mhc_recognition_state is not None
-                else mhc_ectodomain_state.index_select(0, mi_sf_t).detach()
-            )
-            z_cr_b = torch.stack([row_cr_vecs[r_i] for r_i in r_ids], dim=0)
-            z_tcr_b = self.tcr_attn.encode_batch(
-                zb_sf, [(rows[r_i].tcr_a, rows[r_i].tcr_b) for r_i in r_ids], enc_pooled, enc_states
-            )
-            if self.q5_rim_encoder is not None and rim_bank_u is not None and rim_pad_u is not None:
-                z_tcr_b = z_tcr_b + self.q5_rim_encoder.attend_receptor(
-                    z_tcr_b,
-                    rim_bank_u.index_select(0, mi_sf_t),
-                    rim_pad_u.index_select(0, mi_sf_t),
                 )
-            zb_sf = self._apply_tcr_pep_attn(
-                zb_sf,
-                z_tcr_b,
-                z_cr_b,
-                [rows[r_i].peptide for r_i in r_ids],
-                [cand_pair_ids[bc] for bc in bc_sf_l],
-                enc_states,
-                binding_outputs,
-                device=dev,
-                dtype=dt,
-            )
-            receptor_recognition_state = self.recog_interact(zb_sf, zm_sf, z_cr_b, z_tcr_b)
-            tcell_effector_state = receptor_recognition_state
-            ctxs_b = [rows[r_i].context for r_i in r_ids]
-            e_tc_mod = self.output_types.embed_tcell_protocols_batch(
-                ctxs_b, device=dev, dtype=dt
-            ) + self.output_types.embed_continuous_batch(ctxs_b, device=dev, dtype=dt)
-            e_t = torch.stack(
-                [
-                    self.output_types.embed_canonical(fam, device=dev, dtype=dt)
-                    for _, fam in endogenous_tcell_rows
-                ],
-                dim=0,
-            )
-            tc_mu, tc_lv = self.readout(tcell_effector_state, e_t, e_tc_mod, mod_bound=1.5)
-            sup_en = self._compute_recog_supply_anchor(
-                binding_outputs["log10_kd"].index_select(0, pi_sf_t),
-                c_pres_mu.index_select(0, bc_sf_t),
-                is_endog=True,
-            )
-            if sup_en is not None:
-                tc_mu = tc_mu + sup_en
-            ord_b = self.tcell_ordinal_head(tcell_effector_state)
-            for pos_j, r_i in enumerate(r_ids):
-                tcell_ord_logits[r_i] = ord_b[pos_j]
-            idx_chunks.append(r_ids)
-            mu_chunks.append(tc_mu)
-            lv_chunks.append(tc_lv)
-
-        all_idx = [i for grp in idx_chunks for i in grp]
-        assert len(all_idx) == n
-        all_mu = torch.cat(mu_chunks, dim=0).to(dtype=dt)
-        all_lv = torch.cat(lv_chunks, dim=0).to(dtype=dt)
-        inv_perm = torch.empty((n,), dtype=torch.long, device=dev)
-        inv_perm[torch.tensor(all_idx, dtype=torch.long, device=dev)] = torch.arange(n, device=dev)
-        primary_mu = all_mu.index_select(0, inv_perm)
-        primary_log_var = all_lv.index_select(0, inv_perm)
-
-        # Optional eval-time candidate-level receptor recognition summary
-        receptor_recognition_candidates: dict[str, Any] | None = None
-        if (
-            compute_tcell_candidates
-            and n_cands > 0
-            and (not self.training)
-            and binding_outputs is not None
-            and mhc_ectodomain_state is not None
-            and surface_presentation_state is not None
-        ):
-            cand_row_t = torch.tensor(cand_row_ids, dtype=torch.long, device=dev)
-            cand_pair_t = torch.tensor(cand_pair_ids, dtype=torch.long, device=dev)
-            cand_m4_t = torch.tensor(cand_mhc4d_ids, dtype=torch.long, device=dev)
-            c_zbind_recog = binding_outputs["z_bind"].index_select(0, cand_pair_t)
-            if z_tcr_pep_u is not None:
-                c_zbind_recog = c_zbind_recog + z_tcr_pep_u.index_select(0, cand_pair_t)
-            c_cr = torch.stack(row_cr_vecs, dim=0).index_select(0, cand_row_t)
-            c_tcr_pairs = [(rows[ri].tcr_a, rows[ri].tcr_b) for ri in cand_row_ids]
-            c_z_tcr = self.tcr_attn.encode_batch(c_zbind_recog, c_tcr_pairs, enc_pooled, enc_states)
-            c_zmhc_recog = (
-                mhc_recognition_state.index_select(0, cand_m4_t)
-                if mhc_recognition_state is not None
-                else mhc_ectodomain_state.index_select(0, cand_m4_t)
-            )
-            if self.q5_rim_encoder is not None and rim_bank_u is not None and rim_pad_u is not None:
-                c_z_tcr = c_z_tcr + self.q5_rim_encoder.attend_receptor(
-                    c_z_tcr,
-                    rim_bank_u.index_select(0, cand_m4_t),
-                    rim_pad_u.index_select(0, cand_m4_t),
+            if cg.endogenous_tcell_rows:
+                group = [(i, family, False) for i, family in cg.endogenous_tcell_rows]
+                tcell_ord_logits.update(
+                    self._add_response_readouts(
+                        readouts, recognition, group, row_best_sf, endogenous=True
+                    )
                 )
-            c_zbind_recog = self._apply_tcr_pep_attn(
-                c_zbind_recog,
-                c_z_tcr,
-                c_cr,
-                [rows[ri].peptide for ri in cand_row_ids],
-                cand_pair_ids,
-                enc_states,
-                binding_outputs,
-                device=dev,
-                dtype=dt,
-            )
-            cand_recognition_state = self.recog_interact(
-                c_zbind_recog,
-                c_zmhc_recog,
-                c_cr,
-                c_z_tcr,
-            )
-            cand_effector_state = cand_recognition_state
-            e_mm = (
-                self.output_types.embed_canonical("pmhc_multimer", device=dev, dtype=dt)
-                .unsqueeze(0)
-                .expand(n_cands, -1)
-            )
-            mm_c, _ = self.readout(cand_recognition_state, e_mm)
-            c_kd_recog = binding_outputs["log10_kd"].index_select(0, cand_pair_t)
-            sup_c_ex = self._compute_recog_supply_anchor(c_kd_recog, is_endog=False)
-            sup_c_en = self._compute_recog_supply_anchor(c_kd_recog, c_pres_mu, is_endog=True)
-            if sup_c_ex is not None:
-                mm_c = mm_c + sup_c_ex
-            tc_vals: dict[str, torch.Tensor] = {}
-            for fam_k in (
-                "soluble_factor_release",
-                "activation_or_proliferation",
-                "cytotoxicity",
-            ):
-                ef = (
-                    self.output_types.embed_canonical(fam_k, device=dev, dtype=dt)
-                    .unsqueeze(0)
-                    .expand(n_cands, -1)
-                )
-                v_c, _ = self.readout(cand_effector_state, ef)
-                if sup_c_en is not None:
-                    v_c = v_c + sup_c_en
-                tc_vals[fam_k] = v_c
-            receptor_recognition_candidates = {
-                "tcell_multimer_binding": mm_c,
-                "tcell_functional_endogenous": tc_vals["soluble_factor_release"],
-                "tcell_values": tc_vals,
-            }
+            if want_candidates and surface_presentation_state is not None:
+                receptor_recognition_candidates = self._candidate_responses(recognition)
+        primary = readouts.finish(n, dtype=dt)
 
         return {
-            "n": n,
-            "primary_mu": primary_mu,
-            "primary_values": primary_mu,
-            "primary_log_var": primary_log_var,
+            **primary,
             "q0": binding_outputs,
             "q0_pairs": binding_outputs,
             "q1_mu": processing_logit,
@@ -2725,9 +2361,9 @@ class Presto(nn.Module):
             "row_obs_log_var": elution_detection_logvar,
             "ms_det_mu": ms_flyability_logit,
             "ms_det_log_var": ms_flyability_logvar,
-            "z_ms": peptide_ms_state,
-            "e_ms_mod": e_ms_mod,
-            "e_ms_charge": e_ms_charge,
+            "z_ms": ms.peptide,
+            "e_ms_mod": ms.modulation,
+            "e_ms_charge": ms.charge,
             "q4": {
                 "ms_observation": elution_detection_logit,
                 "ms_detectability": ms_flyability_logit,
@@ -2771,7 +2407,7 @@ class Presto(nn.Module):
             "mhc_latent": mhc_ectodomain_state,
             "mhc_recognition_latent": mhc_recognition_state,
             "processing_latent": cytosolic_processing_state,
-            "ms_latent": peptide_ms_state,
+            "ms_latent": ms.peptide,
             "receptor_recognition_candidates": receptor_recognition_candidates,
             "erap_row_kinetics": erap_row_kinetics,
             "erap_kd_center": erap_kd_center_out,
@@ -2784,10 +2420,10 @@ class Presto(nn.Module):
                         ),
                         "mhc_ectodomain_state": mhc_ectodomain_state,
                         "unique_mhc4d_to_idx": {mk: idx for idx, mk in enumerate(unique_mhc4d)},
-                        "e_ms_base_rows": e_ms_base_rows,
-                        "b_ms_base_rows": b_ms_base_rows,
-                        "e_ms_mod": e_ms_mod,
-                        "e_ms_charge": e_ms_charge,
+                        "e_ms_base_rows": ms.embedding,
+                        "b_ms_base_rows": ms.bias,
+                        "e_ms_mod": ms.modulation,
+                        "e_ms_charge": ms.charge,
                         "ms_assay_uniq_keys": collated.assays.ms_assay_uniq_keys,
                         "row_ms_assay_ids": collated.assays.row_ms_assay_ids,
                         "row_thermal_temp_c": row_thermal_temp_c,
@@ -2812,6 +2448,134 @@ class Presto(nn.Module):
                 if return_aux_cache
                 else {}
             ),
+        }
+
+    def _recognition_state(
+        self,
+        inputs: _RecognitionBatch,
+        row_ids: Sequence[int],
+        candidates: Sequence[int],
+        *,
+        detach_binding: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather matched candidates once for training rows and the evaluation summary."""
+        binding = inputs.binding
+        pairs = inputs.batch.binding
+        rows = inputs.batch.rows
+        dev = inputs.mhc.device
+        dt = next(self.parameters()).dtype
+        pair_ids = [pairs.cand_pair_ids_list[c] for c in candidates]
+        pi = torch.tensor(pair_ids, dtype=torch.long, device=dev)
+        mi = torch.tensor(
+            [pairs.cand_mhc4d_ids_list[c] for c in candidates], dtype=torch.long, device=dev
+        )
+        z = binding["z_bind"].index_select(0, pi)
+        if detach_binding:
+            z = z.detach()
+        surface = binding.get("z_tcr_pep_surf")
+        if isinstance(surface, torch.Tensor):
+            z = z + surface.index_select(0, pi)
+        mhc = inputs.mhc.index_select(0, mi)
+        cr = torch.stack([inputs.coreceptors[i] for i in row_ids])
+        tcr = self.tcr_attn.encode_batch(
+            z, [(rows[i].tcr_a, rows[i].tcr_b) for i in row_ids], inputs.pooled, inputs.states
+        )
+        if (
+            self.q5_rim_encoder is not None
+            and inputs.rim_bank is not None
+            and inputs.rim_pad is not None
+        ):
+            tcr = tcr + self.q5_rim_encoder.attend_receptor(
+                tcr, inputs.rim_bank.index_select(0, mi), inputs.rim_pad.index_select(0, mi)
+            )
+        z = self._apply_tcr_pep_attn(
+            z,
+            tcr,
+            cr,
+            [rows[i].peptide for i in row_ids],
+            pair_ids,
+            inputs.states,
+            binding,
+            device=dev,
+            dtype=dt,
+        )
+        return self.recog_interact(z, mhc, cr, tcr), binding["log10_kd"].index_select(0, pi)
+
+    def _add_response_readouts(
+        self,
+        readouts: GroupedReadouts,
+        inputs: _RecognitionBatch,
+        group: Sequence[tuple[int, str, bool]],
+        best: Sequence[int],
+        *,
+        endogenous: bool,
+    ) -> dict[int, torch.Tensor]:
+        ids = [i for i, _, _ in group]
+        candidates = [best[i] for i in ids]
+        if any(c < 0 for c in candidates):
+            raise ValueError("Response row has no matching candidate")
+        state, kd = self._recognition_state(inputs, ids, candidates, detach_binding=True)
+        dev, dt = state.device, next(self.parameters()).dtype
+        contexts = [inputs.batch.rows[i].context for i in ids]
+        mod = self.output_types.embed_tcell_protocols_batch(
+            contexts, device=dev, dtype=dt
+        ) + self.output_types.embed_continuous_batch(contexts, device=dev, dtype=dt)
+        if any(add for _, _, add in group):
+            mask = torch.tensor([add for _, _, add in group], device=dev, dtype=dt).unsqueeze(-1)
+            mod = mod + mask * self.output_types.exogenous_emb.to(device=dev, dtype=dt).unsqueeze(0)
+        embedding = torch.stack(
+            [
+                self.output_types.embed_canonical(family, device=dev, dtype=dt)
+                for _, family, _ in group
+            ]
+        )
+        mu, lv = self.readout(state, embedding, mod, mod_bound=1.5)
+        pres = None
+        if endogenous:
+            assert inputs.presentation is not None
+            pres = inputs.presentation.index_select(0, torch.tensor(candidates, device=dev))
+        anchor = self._compute_recog_supply_anchor(kd, pres, is_endog=endogenous)
+        readouts.add(ids, mu if anchor is None else mu + anchor, lv)
+        ordinal = self.tcell_ordinal_head(state)
+        return {i: ordinal[j] for j, i in enumerate(ids)}
+
+    def _candidate_responses(self, inputs: _RecognitionBatch) -> dict[str, Any]:
+        pairs = inputs.batch.binding
+        n_cands = pairs.n_cands
+        state, kd = self._recognition_state(
+            inputs, pairs.cand_row_ids_list, range(n_cands), detach_binding=False
+        )
+        dev, dt = state.device, next(self.parameters()).dtype
+        e_mm = (
+            self.output_types.embed_canonical("pmhc_multimer", device=dev, dtype=dt)
+            .unsqueeze(0)
+            .expand(n_cands, -1)
+        )
+        mm_c, _ = self.readout(state, e_mm)
+        c_kd_recog = kd
+        sup_c_ex = self._compute_recog_supply_anchor(c_kd_recog, is_endog=False)
+        sup_c_en = self._compute_recog_supply_anchor(c_kd_recog, inputs.presentation, is_endog=True)
+        if sup_c_ex is not None:
+            mm_c = mm_c + sup_c_ex
+        tc_vals: dict[str, torch.Tensor] = {}
+        for fam_k in (
+            "soluble_factor_release",
+            "activation_or_proliferation",
+            "cytotoxicity",
+        ):
+            ef = (
+                self.output_types.embed_canonical(fam_k, device=dev, dtype=dt)
+                .unsqueeze(0)
+                .expand(n_cands, -1)
+            )
+            v_c, _ = self.readout(state, ef)
+            if sup_c_en is not None:
+                v_c = v_c + sup_c_en
+            tc_vals[fam_k] = v_c
+        return {
+            "tcell_multimer_binding": mm_c,
+            "tcell_functional_endogenous": tc_vals["soluble_factor_release"],
+            "tcell_values": tc_vals,
         }
 
     def forward_shared_bank_decoys(
@@ -4379,7 +4143,6 @@ class Presto(nn.Module):
         open_prob: torch.Tensor | None = None,
         boltzmann_fe: torch.Tensor | None = None,
         kd_canon_mu: torch.Tensor | None = None,
-        _z_decoded: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Single source of truth for equilibrium binding & kinetic/thermal stability readouts."""
         k_n = len(endpoints)
@@ -4387,7 +4150,6 @@ class Presto(nn.Module):
         if k_n == 0:
             z0 = torch.zeros((0,), device=dev, dtype=dt)
             return z0, z0
-        del _z_decoded
         mod_b = float(self.config.binding_mod_bound)
         e_cont = self.output_types.embed_continuous_batch(
             contexts,
@@ -4621,7 +4383,6 @@ class Presto(nn.Module):
                 open_prob=open_prob.index_select(0, ii) if open_prob is not None else None,
                 boltzmann_fe=boltzmann_fe.index_select(0, ii) if boltzmann_fe is not None else None,
                 kd_canon_mu=kd_canon_mu.index_select(0, ii) if kd_canon_mu is not None else None,
-                _z_decoded=True,
             )
             # Thermodynamic identity: Tm (DSF/CD) and Td50 (SPA) measure the same pMHC
             # unfolding midpoint, differing by a peptide-independent assay-format scalar offset
@@ -4644,7 +4405,6 @@ class Presto(nn.Module):
                 open_prob=open_prob.index_select(0, ii) if open_prob is not None else None,
                 boltzmann_fe=boltzmann_fe.index_select(0, ii) if boltzmann_fe is not None else None,
                 kd_canon_mu=kd_canon_mu.index_select(0, ii) if kd_canon_mu is not None else None,
-                _z_decoded=True,
             )
             e_ko = (
                 self.output_types.embed_canonical("koff", device=dev, dtype=dt)
@@ -4669,7 +4429,6 @@ class Presto(nn.Module):
                 open_prob=open_prob.index_select(0, ii) if open_prob is not None else None,
                 boltzmann_fe=boltzmann_fe.index_select(0, ii) if boltzmann_fe is not None else None,
                 kd_canon_mu=kd_canon_mu.index_select(0, ii) if kd_canon_mu is not None else None,
-                _z_decoded=True,
             )
             kd_mu, kd_lv = self._predict_binding_or_stability_batch(
                 ["kd"] * len(g_kon),
@@ -4679,7 +4438,6 @@ class Presto(nn.Module):
                 contexts=[contexts[i] for i in g_kon],
                 open_prob=open_prob.index_select(0, ii) if open_prob is not None else None,
                 boltzmann_fe=boltzmann_fe.index_select(0, ii) if boltzmann_fe is not None else None,
-                _z_decoded=True,
             )
             e_kn = (
                 self.output_types.embed_canonical("kon", device=dev, dtype=dt)
