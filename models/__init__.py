@@ -1,36 +1,35 @@
-"""Neural network models."""
+"""Presto neural network architecture and coherent 6-stage configuration API."""
 
-from .encoders import SequenceEncoder, ProjectionHead, l2_normalize
-from .pmhc import (
-    ProcessingModule,
-    PMHCEncoder,
-    BindingModule,
-    StableBindingHead,
-    PresentationBottleneck,
-    stable_noisy_or,
-    posterior_attribution,
-    enumerate_core_windows,
+from .config import (
+    MODEL_SIZE_PRESETS,
+    PRESTO_MODEL_VERSION,
+    BackboneConfig,
+    BindingConfig,
+    MassSpecConfig,
+    PresentationConfig,
+    PrestoConfig,
+    ProcessingConfig,
+    RecognitionConfig,
 )
-from .heads import (
-    AssayHeads,
-    TCellHead,
-    ElutionHead,
-    to_log10_nM,
-    from_log10_nM,
-    normalize_tm,
-    denormalize_tm,
-)
-from .affinity import (
-    DEFAULT_MIN_AFFINITY_NM,
-    DEFAULT_MAX_AFFINITY_NM,
-    DEFAULT_BINDING_MIDPOINT_NM,
-    DEFAULT_BINDING_LOG10_SCALE,
-    max_log10_nM,
-    affinity_nm_to_log10,
-    affinity_log10_to_nm,
-    binding_logit_from_kd_log10,
-    binding_prob_from_kd_log10,
-    normalize_binding_target_log10,
-)
-from .presto import Presto
-from .tcr_specificity import TCRSpecificityModel, functional_response_loss
+from .encoders import SequenceEncoder
+from .ensemble import PrestoEnsemble, PrestoV8Ensemble, load_checkpoint_strict
+from .presto import Presto, PrestoV8, PrestoV8Config
+
+__all__ = [
+    "BackboneConfig",
+    "BindingConfig",
+    "MODEL_SIZE_PRESETS",
+    "MassSpecConfig",
+    "PRESTO_MODEL_VERSION",
+    "PresentationConfig",
+    "Presto",
+    "PrestoConfig",
+    "PrestoEnsemble",
+    "PrestoV8",
+    "PrestoV8Config",
+    "PrestoV8Ensemble",
+    "ProcessingConfig",
+    "RecognitionConfig",
+    "SequenceEncoder",
+    "load_checkpoint_strict",
+]

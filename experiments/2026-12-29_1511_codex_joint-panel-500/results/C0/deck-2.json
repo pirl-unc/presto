@@ -1,0 +1,82 @@
+[
+  {
+    "cls": 2,
+    "through": 100,
+    "eligible_panels": 26,
+    "assigned_panels": 26,
+    "natural_panels": 0,
+    "pairs": 2400,
+    "unique_pairs": 2400,
+    "multiset": "9a16824dee6bc338a378d447960b338761f1d4d271b07b6fe05d259e4ff1ff65",
+    "order": "eef7c38a352937da18992ef0ec544f1390d2d18f940cac0d4abfbc57c8cc14b3",
+    "grouped_order": "0e832aa87d5edb8dfdb320cd9266c6aff316f829dda6d3f0e22a5a0fe7db99ee",
+    "treated_by_endpoint": {
+      "ic50": 16,
+      "kd_via_ic50": 10
+    }
+  },
+  {
+    "cls": 2,
+    "through": 200,
+    "eligible_panels": 22,
+    "assigned_panels": 22,
+    "natural_panels": 0,
+    "pairs": 2400,
+    "unique_pairs": 2400,
+    "multiset": "815160ebbd9ef038a23db7a50654048f278e84a52f43cb5c562b1601a98faf5e",
+    "order": "24c910f96b713feb812cbb59ef3d4e18478e6a7d137e513ae26842bb225fd27f",
+    "grouped_order": "131c0e46ef9edd8d2c23dfbcc2ca9fd31c6bc42279f8c174de3730800ed5cbe7",
+    "treated_by_endpoint": {
+      "ic50": 12,
+      "kd_via_ic50": 10
+    }
+  },
+  {
+    "cls": 2,
+    "through": 300,
+    "eligible_panels": 24,
+    "assigned_panels": 24,
+    "natural_panels": 0,
+    "pairs": 2400,
+    "unique_pairs": 2400,
+    "multiset": "cc248b88531eb2cb26105c8052992d5c89d4be8919d4abe0ab505affa7c8baed",
+    "order": "4e8f07ac54bd160d09bfc01206beee9c340880cec075226b28124229457cd477",
+    "grouped_order": "d2e58d1c30a042354c0b52070378026f8341368e0a805c91ad69c3ce10cee7ec",
+    "treated_by_endpoint": {
+      "ic50": 14,
+      "kd_via_ic50": 10
+    }
+  },
+  {
+    "cls": 2,
+    "through": 400,
+    "eligible_panels": 43,
+    "assigned_panels": 43,
+    "natural_panels": 0,
+    "pairs": 2400,
+    "unique_pairs": 2400,
+    "multiset": "be3303245b75da8eedd81e6623a14bd0bec8656188e5b4daa56578407ea23a87",
+    "order": "a68ef4819d7b731db3f849fe2d087d16494c9656a6f9a1cdf837138c12575179",
+    "grouped_order": "7b221d370e9a81904d3e4c134f0b674b0d22dc59d82a57fb882fc191fcfb4c55",
+    "treated_by_endpoint": {
+      "ic50": 28,
+      "kd_via_ic50": 15
+    }
+  },
+  {
+    "cls": 2,
+    "through": 500,
+    "eligible_panels": 31,
+    "assigned_panels": 31,
+    "natural_panels": 0,
+    "pairs": 2400,
+    "unique_pairs": 2400,
+    "multiset": "72f37ee315d67f34ec93a9e11dab61397779d7dcf2c26308523d364f69167a64",
+    "order": "0856efe09d9e43341231993f664e868e2279e18df784312d645a26ddcdc144c7",
+    "grouped_order": "73ae7db2952e7eec316223651b32c961b18f5b03ac089da61695c44fcafb8f4e",
+    "treated_by_endpoint": {
+      "ic50": 18,
+      "kd_via_ic50": 13
+    }
+  }
+]

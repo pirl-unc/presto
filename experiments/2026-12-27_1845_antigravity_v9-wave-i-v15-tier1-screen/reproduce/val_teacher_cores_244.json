@@ -1,0 +1,1466 @@
+[
+  {
+    "obs_id": "temporal:binding.parquet:139224",
+    "peptide": "EAKQKGFVPFLVSATAGTTV",
+    "allele": "DRB1_0401",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:139229",
+    "peptide": "LLMSRKHKWKLSGVERANSV",
+    "allele": "DRB1_0401",
+    "teacher_offset": 8
+  },
+  {
+    "obs_id": "temporal:binding.parquet:139246",
+    "peptide": "GDKVNFFRMVISNPAATHQD",
+    "allele": "DRB1_0401",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:139314",
+    "peptide": "MNILLQYVVKSFD",
+    "allele": "DRB1_0401",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:139317",
+    "peptide": "IAFTSEHSHFSLK",
+    "allele": "DRB1_0401",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:139318",
+    "peptide": "KGFVPFLVSATAG",
+    "allele": "DRB1_0401",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:139319",
+    "peptide": "VPFLVSATAGTTV",
+    "allele": "DRB1_0401",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:139321",
+    "peptide": "HKWKLSGVERANS",
+    "allele": "DRB1_0401",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:139322",
+    "peptide": "VNFFRMVISNPAA",
+    "allele": "DRB1_0401",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183449",
+    "peptide": "VNFYAWKRMEVGQQA",
+    "allele": "DRB1_0401",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183513",
+    "peptide": "GLALLSEAVLRGQAL",
+    "allele": "DRB1_0401",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183593",
+    "peptide": "LQLHVDKAVSGLRSL",
+    "allele": "DRB1_0401",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183641",
+    "peptide": "TTLLRALGAQKEAIS",
+    "allele": "DRB1_0401",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183897",
+    "peptide": "FPTIPLSRLFDNAML",
+    "allele": "DRB1_0401",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183977",
+    "peptide": "IPKEQKYSFLQNPQT",
+    "allele": "DRB1_0401",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184009",
+    "peptide": "TSLCFSESIPTPSNR",
+    "allele": "DRB1_0401",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184105",
+    "peptide": "FLRSVFANSLVYGAS",
+    "allele": "DRB1_0401",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184217",
+    "peptide": "QTYSKFDTNSHNDDA",
+    "allele": "DRB1_0401",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184297",
+    "peptide": "FLRIVQCRSVEGSCG",
+    "allele": "DRB1_0401",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184361",
+    "peptide": "QCQKLLWQLNGRLEY",
+    "allele": "DRB1_0401",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184457",
+    "peptide": "QLQQFQKEDAALTIY",
+    "allele": "DRB1_0401",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184489",
+    "peptide": "ALTIYEMLQNIFAIF",
+    "allele": "DRB1_0401",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184521",
+    "peptide": "IFAIFRQDSSSTGWN",
+    "allele": "DRB1_0401",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184665",
+    "peptide": "FTRGKLMSSLHLKRY",
+    "allele": "DRB1_0401",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184761",
+    "peptide": "CAWTIVRVEILRNFY",
+    "allele": "DRB1_0401",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184777",
+    "peptide": "VRVEILRNFYFINRL",
+    "allele": "DRB1_0401",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184905",
+    "peptide": "VEALYLVCGERGFFY",
+    "allele": "DRB1_0401",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184984",
+    "peptide": "GERSLTTLLRALGAQ",
+    "allele": "DRB1_0401",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185003",
+    "peptide": "GGRSLTTLLRALGAQ",
+    "allele": "DRB1_0401",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185093",
+    "peptide": "GLRSDTTLLRALGAQ",
+    "allele": "DRB1_0401",
+    "teacher_offset": 1
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185168",
+    "peptide": "DTFRKLFDVYSNFLR",
+    "allele": "DRB1_0401",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183304",
+    "peptide": "APPRLICDSRVLERY",
+    "allele": "DRB1_0301",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183416",
+    "peptide": "NENITVPDTKVNFYA",
+    "allele": "DRB1_0301",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183592",
+    "peptide": "LQLHVDKAVSGLRSL",
+    "allele": "DRB1_0301",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183720",
+    "peptide": "RTITADTFRKLFRVY",
+    "allele": "DRB1_0301",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184520",
+    "peptide": "IFAIFRQDSSSTGWN",
+    "allele": "DRB1_0301",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185103",
+    "peptide": "GLRSDTTLLRALGAQ",
+    "allele": "DRB1_0301",
+    "teacher_offset": 1
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185163",
+    "peptide": "DTFRKDFRVYSNFLR",
+    "allele": "DRB1_0301",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185208",
+    "peptide": "DTFRKLFRDYSNFLR",
+    "allele": "DRB1_0301",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183312",
+    "peptide": "APPRLICDSRVLERY",
+    "allele": "DRB1_1302",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183408",
+    "peptide": "EHCSLNENITVPDTK",
+    "allele": "DRB1_1302",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183536",
+    "peptide": "SEAVLRGQALLVNSS",
+    "allele": "DRB1_1302",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183552",
+    "peptide": "RGQALLVNSSQPWEP",
+    "allele": "DRB1_1302",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183600",
+    "peptide": "LQLHVDKAVSGLRSL",
+    "allele": "DRB1_1302",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183744",
+    "peptide": "DTFRKLFRVYSNFLR",
+    "allele": "DRB1_1302",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184000",
+    "peptide": "SFLQNPQTSLCFSES",
+    "allele": "DRB1_1302",
+    "teacher_offset": 1
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184800",
+    "peptide": "RNFYFINRLTGYLRN",
+    "allele": "DRB1_1302",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185098",
+    "peptide": "GLRSDTTLLRALGAQ",
+    "allele": "DRB1_1302",
+    "teacher_offset": 1
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185158",
+    "peptide": "DTFRKDFRVYSNFLR",
+    "allele": "DRB1_1302",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185188",
+    "peptide": "DTFRKLFGVYSNFLR",
+    "allele": "DRB1_1302",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:290494",
+    "peptide": "DTFRKDFRVYDNFLR",
+    "allele": "DRB1_1302",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183489",
+    "peptide": "VGQQAVEVWQGLALL",
+    "allele": "DRB1_1501",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183537",
+    "peptide": "SEAVLRGQALLVNSS",
+    "allele": "DRB1_1501",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183617",
+    "peptide": "DKAVSGLRSLTTLLR",
+    "allele": "DRB1_1501",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183649",
+    "peptide": "TTLLRALGAQKEAIS",
+    "allele": "DRB1_1501",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183729",
+    "peptide": "RTITADTFRKLFRVY",
+    "allele": "DRB1_1501",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183761",
+    "peptide": "LFRVYSNFLRGKLKL",
+    "allele": "DRB1_1501",
+    "teacher_offset": 1
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183777",
+    "peptide": "SNFLRGKLKLYTGEA",
+    "allele": "DRB1_1501",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183793",
+    "peptide": "KLKLYTGEACRTGDR",
+    "allele": "DRB1_1501",
+    "teacher_offset": 1
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183841",
+    "peptide": "KLSQELHKLQTYPRT",
+    "allele": "DRB1_1501",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183857",
+    "peptide": "LHKLQTYPRTNTGSG",
+    "allele": "DRB1_1501",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184097",
+    "peptide": "SWLEPVQFLRSVFAN",
+    "allele": "DRB1_1501",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184241",
+    "peptide": "TNSHNDDALLKNYGL",
+    "allele": "DRB1_1501",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184257",
+    "peptide": "ALLKNYGLLYCFRKD",
+    "allele": "DRB1_1501",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184289",
+    "peptide": "DMDKVETFLRIVQCR",
+    "allele": "DRB1_1501",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184321",
+    "peptide": "MSYNLLGFLQRSSNF",
+    "allele": "DRB1_1501",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184369",
+    "peptide": "QCQKLLWQLNGRLEY",
+    "allele": "DRB1_1501",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184529",
+    "peptide": "IFAIFRQDSSSTGWN",
+    "allele": "DRB1_1501",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184673",
+    "peptide": "FTRGKLMSSLHLKRY",
+    "allele": "DRB1_1501",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184689",
+    "peptide": "LMSSLHLKRYYGRIL",
+    "allele": "DRB1_1501",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184705",
+    "peptide": "HLKRYYGRILHYLKA",
+    "allele": "DRB1_1501",
+    "teacher_offset": 1
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184721",
+    "peptide": "YGRILHYLKAKEYSH",
+    "allele": "DRB1_1501",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184785",
+    "peptide": "VRVEILRNFYFINRL",
+    "allele": "DRB1_1501",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185159",
+    "peptide": "DTFRKDFRVYSNFLR",
+    "allele": "DRB1_1501",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185204",
+    "peptide": "DTFRKLFRDYSNFLR",
+    "allele": "DRB1_1501",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185219",
+    "peptide": "DTFRKLFRGYSNFLR",
+    "allele": "DRB1_1501",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185234",
+    "peptide": "DTFRKLFRRYSNFLR",
+    "allele": "DRB1_1501",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185264",
+    "peptide": "DTFRKLFRVYSDFLR",
+    "allele": "DRB1_1501",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185279",
+    "peptide": "DTFRKDFRVYDNFLR",
+    "allele": "DRB1_1501",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:290480",
+    "peptide": "GGRSLTDLLRALGAQ",
+    "allele": "DRB1_1501",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:290495",
+    "peptide": "DTFRKDFRVYDNFLR",
+    "allele": "DRB1_1501",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183346",
+    "peptide": "VLERYLLEAKEAENI",
+    "allele": "DRB3_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185195",
+    "peptide": "DTFRKLFRDYSNFLR",
+    "allele": "DRB3_0101",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183629",
+    "peptide": "GLRSLTTLLRALGAQ",
+    "allele": "DRB1_0802",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183741",
+    "peptide": "DTFRKLFRVYSNFLR",
+    "allele": "DRB1_0802",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184333",
+    "peptide": "LGFLQRSSNFQCQKL",
+    "allele": "DRB1_0802",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184349",
+    "peptide": "RSSNFQCQKLLWQLN",
+    "allele": "DRB1_0802",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184589",
+    "peptide": "NLLANVYHQINHLKT",
+    "allele": "DRB1_0802",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184701",
+    "peptide": "HLKRYYGRILHYLKA",
+    "allele": "DRB1_0802",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184797",
+    "peptide": "RNFYFINRLTGYLRN",
+    "allele": "DRB1_0802",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184975",
+    "peptide": "GARSLTTLLRALGAQ",
+    "allele": "DRB1_0802",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184988",
+    "peptide": "GERSLTTLLRALGAQ",
+    "allele": "DRB1_0802",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185029",
+    "peptide": "GSRSLTTLLRALGAQ",
+    "allele": "DRB1_0802",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185044",
+    "peptide": "GLDSLTTLLRALGAQ",
+    "allele": "DRB1_0802",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185059",
+    "peptide": "GLGSLTTLLRALGAQ",
+    "allele": "DRB1_0802",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185077",
+    "peptide": "GLRRLTTLLRALGAQ",
+    "allele": "DRB1_0802",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185107",
+    "peptide": "GLRSLTDLLRALGAQ",
+    "allele": "DRB1_0802",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185197",
+    "peptide": "DTFRKLFRDYSNFLR",
+    "allele": "DRB1_0802",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185212",
+    "peptide": "DTFRKLFRGYSNFLR",
+    "allele": "DRB1_0802",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185227",
+    "peptide": "DTFRKLFRRYSNFLR",
+    "allele": "DRB1_0802",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185242",
+    "peptide": "DTFRKLFRVYDNFLR",
+    "allele": "DRB1_0802",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185257",
+    "peptide": "DTFRKLFRVYSDFLR",
+    "allele": "DRB1_0802",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:290475",
+    "peptide": "GGRSLTDLLRALGAQ",
+    "allele": "DRB1_0802",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183444",
+    "peptide": "VPDTKVNFYAWKRME",
+    "allele": "DRB5_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183604",
+    "peptide": "LQLHVDKAVSGLRSL",
+    "allele": "DRB5_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183620",
+    "peptide": "DKAVSGLRSLTTLLR",
+    "allele": "DRB5_0101",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183636",
+    "peptide": "GLRSLTTLLRALGAQ",
+    "allele": "DRB5_0101",
+    "teacher_offset": 1
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183684",
+    "peptide": "KEAISPPDAASAAPL",
+    "allele": "DRB5_0101",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183716",
+    "peptide": "SAAPLRTITADTFRK",
+    "allele": "DRB5_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183748",
+    "peptide": "DTFRKLFRVYSNFLR",
+    "allele": "DRB5_0101",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183764",
+    "peptide": "LFRVYSNFLRGKLKL",
+    "allele": "DRB5_0101",
+    "teacher_offset": 1
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183780",
+    "peptide": "SNFLRGKLKLYTGEA",
+    "allele": "DRB5_0101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183844",
+    "peptide": "KLSQELHKLQTYPRT",
+    "allele": "DRB5_0101",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184260",
+    "peptide": "ALLKNYGLLYCFRKD",
+    "allele": "DRB5_0101",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184516",
+    "peptide": "EMLQNIFAIFRQDSS",
+    "allele": "DRB5_0101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184596",
+    "peptide": "NLLANVYHQINHLKT",
+    "allele": "DRB5_0101",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184612",
+    "peptide": "VYHQINHLKTVLEEK",
+    "allele": "DRB5_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184708",
+    "peptide": "HLKRYYGRILHYLKA",
+    "allele": "DRB5_0101",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184724",
+    "peptide": "YGRILHYLKAKEYSH",
+    "allele": "DRB5_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184788",
+    "peptide": "VRVEILRNFYFINRL",
+    "allele": "DRB5_0101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184804",
+    "peptide": "RNFYFINRLTGYLRN",
+    "allele": "DRB5_0101",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185086",
+    "peptide": "GLRRLTTLLRALGAQ",
+    "allele": "DRB5_0101",
+    "teacher_offset": 1
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185221",
+    "peptide": "DTFRKLFRGYSNFLR",
+    "allele": "DRB5_0101",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185236",
+    "peptide": "DTFRKLFRRYSNFLR",
+    "allele": "DRB5_0101",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185251",
+    "peptide": "DTFRKLFRVYDNFLR",
+    "allele": "DRB5_0101",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185266",
+    "peptide": "DTFRKLFRVYSDFLR",
+    "allele": "DRB5_0101",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183463",
+    "peptide": "WKRMEVGQQAVEVWQ",
+    "allele": "DRB1_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183479",
+    "peptide": "VGQQAVEVWQGLALL",
+    "allele": "DRB1_0101",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183511",
+    "peptide": "GLALLSEAVLRGQAL",
+    "allele": "DRB1_0101",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183527",
+    "peptide": "SEAVLRGQALLVNSS",
+    "allele": "DRB1_0101",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183591",
+    "peptide": "LQLHVDKAVSGLRSL",
+    "allele": "DRB1_0101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183607",
+    "peptide": "DKAVSGLRSLTTLLR",
+    "allele": "DRB1_0101",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183639",
+    "peptide": "TTLLRALGAQKEAIS",
+    "allele": "DRB1_0101",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183719",
+    "peptide": "RTITADTFRKLFRVY",
+    "allele": "DRB1_0101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183735",
+    "peptide": "DTFRKLFRVYSNFLR",
+    "allele": "DRB1_0101",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183831",
+    "peptide": "KLSQELHKLQTYPRT",
+    "allele": "DRB1_0101",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183911",
+    "peptide": "RLFDNAMLRAHRLHQ",
+    "allele": "DRB1_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183975",
+    "peptide": "IPKEQKYSFLQNPQT",
+    "allele": "DRB1_0101",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184055",
+    "peptide": "SNLELLRISLLLIQS",
+    "allele": "DRB1_0101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184087",
+    "peptide": "SWLEPVQFLRSVFAN",
+    "allele": "DRB1_0101",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184167",
+    "peptide": "GIQTLMGRLEDGSPR",
+    "allele": "DRB1_0101",
+    "teacher_offset": 1
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184247",
+    "peptide": "ALLKNYGLLYCFRKD",
+    "allele": "DRB1_0101",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184295",
+    "peptide": "FLRIVQCRSVEGSCG",
+    "allele": "DRB1_0101",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184327",
+    "peptide": "LGFLQRSSNFQCQKL",
+    "allele": "DRB1_0101",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184455",
+    "peptide": "QLQQFQKEDAALTIY",
+    "allele": "DRB1_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184487",
+    "peptide": "ALTIYEMLQNIFAIF",
+    "allele": "DRB1_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184663",
+    "peptide": "FTRGKLMSSLHLKRY",
+    "allele": "DRB1_0101",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184711",
+    "peptide": "YGRILHYLKAKEYSH",
+    "allele": "DRB1_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184759",
+    "peptide": "CAWTIVRVEILRNFY",
+    "allele": "DRB1_0101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184775",
+    "peptide": "VRVEILRNFYFINRL",
+    "allele": "DRB1_0101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184903",
+    "peptide": "VEALYLVCGERGFFY",
+    "allele": "DRB1_0101",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185102",
+    "peptide": "GLRSDTTLLRALGAQ",
+    "allele": "DRB1_0101",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185162",
+    "peptide": "DTFRKDFRVYSNFLR",
+    "allele": "DRB1_0101",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185177",
+    "peptide": "DTFRKLFDVYSNFLR",
+    "allele": "DRB1_0101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185192",
+    "peptide": "DTFRKLFGVYSNFLR",
+    "allele": "DRB1_0101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:290498",
+    "peptide": "DTFRKDFRVYDNFLR",
+    "allele": "DRB1_0101",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183450",
+    "peptide": "VNFYAWKRMEVGQQA",
+    "allele": "DRB1_0404",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183514",
+    "peptide": "GLALLSEAVLRGQAL",
+    "allele": "DRB1_0404",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183594",
+    "peptide": "LQLHVDKAVSGLRSL",
+    "allele": "DRB1_0404",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183610",
+    "peptide": "DKAVSGLRSLTTLLR",
+    "allele": "DRB1_0404",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183642",
+    "peptide": "TTLLRALGAQKEAIS",
+    "allele": "DRB1_0404",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183706",
+    "peptide": "SAAPLRTITADTFRK",
+    "allele": "DRB1_0404",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183738",
+    "peptide": "DTFRKLFRVYSNFLR",
+    "allele": "DRB1_0404",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183898",
+    "peptide": "FPTIPLSRLFDNAML",
+    "allele": "DRB1_0404",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184074",
+    "peptide": "ISLLLIQSWLEPVQF",
+    "allele": "DRB1_0404",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184090",
+    "peptide": "SWLEPVQFLRSVFAN",
+    "allele": "DRB1_0404",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184298",
+    "peptide": "FLRIVQCRSVEGSCG",
+    "allele": "DRB1_0404",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184330",
+    "peptide": "LGFLQRSSNFQCQKL",
+    "allele": "DRB1_0404",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184362",
+    "peptide": "QCQKLLWQLNGRLEY",
+    "allele": "DRB1_0404",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184778",
+    "peptide": "VRVEILRNFYFINRL",
+    "allele": "DRB1_0404",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184906",
+    "peptide": "VEALYLVCGERGFFY",
+    "allele": "DRB1_0404",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:290488",
+    "peptide": "GGRSLTDLLRALGAQ",
+    "allele": "DRB1_0404",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:290490",
+    "peptide": "DTFRKDFRVYDNFLR",
+    "allele": "DRB1_0404",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183451",
+    "peptide": "VNFYAWKRMEVGQQA",
+    "allele": "DRB1_0405",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183499",
+    "peptide": "VEVWQGLALLSEAVL",
+    "allele": "DRB1_0405",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183579",
+    "peptide": "QPWEPLQLHVDKAVS",
+    "allele": "DRB1_0405",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183643",
+    "peptide": "TTLLRALGAQKEAIS",
+    "allele": "DRB1_0405",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183963",
+    "peptide": "QEFEEAYIPKEQKYS",
+    "allele": "DRB1_0405",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183979",
+    "peptide": "IPKEQKYSFLQNPQT",
+    "allele": "DRB1_0405",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184075",
+    "peptide": "ISLLLIQSWLEPVQF",
+    "allele": "DRB1_0405",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184107",
+    "peptide": "FLRSVFANSLVYGAS",
+    "allele": "DRB1_0405",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184139",
+    "peptide": "SDSNVYDLLKDLEEG",
+    "allele": "DRB1_0405",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184203",
+    "peptide": "RTGQIFKQTYSKFDT",
+    "allele": "DRB1_0405",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184219",
+    "peptide": "QTYSKFDTNSHNDDA",
+    "allele": "DRB1_0405",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184299",
+    "peptide": "FLRIVQCRSVEGSCG",
+    "allele": "DRB1_0405",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184491",
+    "peptide": "ALTIYEMLQNIFAIF",
+    "allele": "DRB1_0405",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184523",
+    "peptide": "IFAIFRQDSSSTGWN",
+    "allele": "DRB1_0405",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184571",
+    "peptide": "ETIVENLLANVYHQI",
+    "allele": "DRB1_0405",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184603",
+    "peptide": "VYHQINHLKTVLEEK",
+    "allele": "DRB1_0405",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184667",
+    "peptide": "FTRGKLMSSLHLKRY",
+    "allele": "DRB1_0405",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184779",
+    "peptide": "VRVEILRNFYFINRL",
+    "allele": "DRB1_0405",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185170",
+    "peptide": "DTFRKLFDVYSNFLR",
+    "allele": "DRB1_0405",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183631",
+    "peptide": "GLRSLTTLLRALGAQ",
+    "allele": "DRB1_1101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183743",
+    "peptide": "DTFRKLFRVYSNFLR",
+    "allele": "DRB1_1101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183759",
+    "peptide": "LFRVYSNFLRGKLKL",
+    "allele": "DRB1_1101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183775",
+    "peptide": "SNFLRGKLKLYTGEA",
+    "allele": "DRB1_1101",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184799",
+    "peptide": "RNFYFINRLTGYLRN",
+    "allele": "DRB1_1101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184977",
+    "peptide": "GARSLTTLLRALGAQ",
+    "allele": "DRB1_1101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184990",
+    "peptide": "GERSLTTLLRALGAQ",
+    "allele": "DRB1_1101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185007",
+    "peptide": "GGRSLTTLLRALGAQ",
+    "allele": "DRB1_1101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185022",
+    "peptide": "GPRSLTTLLRALGAQ",
+    "allele": "DRB1_1101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185037",
+    "peptide": "GSRSLTTLLRALGAQ",
+    "allele": "DRB1_1101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185052",
+    "peptide": "GLDSLTTLLRALGAQ",
+    "allele": "DRB1_1101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185067",
+    "peptide": "GLGSLTTLLRALGAQ",
+    "allele": "DRB1_1101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185082",
+    "peptide": "GLRRLTTLLRALGAQ",
+    "allele": "DRB1_1101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185112",
+    "peptide": "GLRSLTDLLRALGAQ",
+    "allele": "DRB1_1101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185127",
+    "peptide": "GGRSLTDLLRALGAQ",
+    "allele": "DRB1_1101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185142",
+    "peptide": "GSRSLTDLLRALGAQ",
+    "allele": "DRB1_1101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185157",
+    "peptide": "DTFRKDFRVYSNFLR",
+    "allele": "DRB1_1101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185172",
+    "peptide": "DTFRKLFDVYSNFLR",
+    "allele": "DRB1_1101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185187",
+    "peptide": "DTFRKLFGVYSNFLR",
+    "allele": "DRB1_1101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185202",
+    "peptide": "DTFRKLFRDYSNFLR",
+    "allele": "DRB1_1101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185217",
+    "peptide": "DTFRKLFRGYSNFLR",
+    "allele": "DRB1_1101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185232",
+    "peptide": "DTFRKLFRRYSNFLR",
+    "allele": "DRB1_1101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185247",
+    "peptide": "DTFRKLFRVYDNFLR",
+    "allele": "DRB1_1101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185262",
+    "peptide": "DTFRKLFRVYSDFLR",
+    "allele": "DRB1_1101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:290478",
+    "peptide": "GGRSLTDLLRALGAQ",
+    "allele": "DRB1_1101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183523",
+    "peptide": "GLALLSEAVLRGQAL",
+    "allele": "DRB4_0101",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183539",
+    "peptide": "SEAVLRGQALLVNSS",
+    "allele": "DRB4_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183587",
+    "peptide": "QPWEPLQLHVDKAVS",
+    "allele": "DRB4_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183603",
+    "peptide": "LQLHVDKAVSGLRSL",
+    "allele": "DRB4_0101",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183715",
+    "peptide": "SAAPLRTITADTFRK",
+    "allele": "DRB4_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183939",
+    "peptide": "LRAHRLHQLAFDTYQ",
+    "allele": "DRB4_0101",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184211",
+    "peptide": "RTGQIFKQTYSKFDT",
+    "allele": "DRB4_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184355",
+    "peptide": "RSSNFQCQKLLWQLN",
+    "allele": "DRB4_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184451",
+    "peptide": "PEEIKQLQQFQKEDA",
+    "allele": "DRB4_0101",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184531",
+    "peptide": "IFAIFRQDSSSTGWN",
+    "allele": "DRB4_0101",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184771",
+    "peptide": "CAWTIVRVEILRNFY",
+    "allele": "DRB4_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184915",
+    "peptide": "VEALYLVCGERGFFY",
+    "allele": "DRB4_0101",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184981",
+    "peptide": "GARSLTTLLRALGAQ",
+    "allele": "DRB4_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184994",
+    "peptide": "GERSLTTLLRALGAQ",
+    "allele": "DRB4_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185010",
+    "peptide": "GGRSLTTLLRALGAQ",
+    "allele": "DRB4_0101",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183548",
+    "peptide": "RGQALLVNSSQPWEP",
+    "allele": "DRB1_0701",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:183740",
+    "peptide": "DTFRKLFRVYSNFLR",
+    "allele": "DRB1_0701",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184124",
+    "peptide": "NSLVYGASDSNVYDL",
+    "allele": "DRB1_0701",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184204",
+    "peptide": "RTGQIFKQTYSKFDT",
+    "allele": "DRB1_0701",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184460",
+    "peptide": "QLQQFQKEDAALTIY",
+    "allele": "DRB1_0701",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184492",
+    "peptide": "ALTIYEMLQNIFAIF",
+    "allele": "DRB1_0701",
+    "teacher_offset": 4
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184668",
+    "peptide": "FTRGKLMSSLHLKRY",
+    "allele": "DRB1_0701",
+    "teacher_offset": 3
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184684",
+    "peptide": "LMSSLHLKRYYGRIL",
+    "allele": "DRB1_0701",
+    "teacher_offset": 6
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184780",
+    "peptide": "VRVEILRNFYFINRL",
+    "allele": "DRB1_0701",
+    "teacher_offset": 2
+  },
+  {
+    "obs_id": "temporal:binding.parquet:184876",
+    "peptide": "QHLCGSHLVEALYLV",
+    "allele": "DRB1_0701",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:185216",
+    "peptide": "DTFRKLFRGYSNFLR",
+    "allele": "DRB1_0901",
+    "teacher_offset": 5
+  },
+  {
+    "obs_id": "temporal:binding.parquet:290492",
+    "peptide": "DTFRKDFRVYDNFLR",
+    "allele": "DRB1_0901",
+    "teacher_offset": 6
+  }
+]

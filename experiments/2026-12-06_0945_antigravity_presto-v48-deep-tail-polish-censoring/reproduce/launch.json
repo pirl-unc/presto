@@ -1,0 +1,67 @@
+{
+  "experiment_id": "2026-12-06_0945_antigravity_presto-v48-deep-tail-polish-censoring",
+  "date": "2026-12-06",
+  "agent": "antigravity",
+  "git_commit": "a0e615c23a0067253508b610843663d7b07aee29",
+  "git_dirty": true,
+  "requested_modal_gpu": "H100!",
+  "test_accessed": false,
+  "parent_checkpoint": "presto-checkpoints:/2026-12-04_1400_antigravity_presto-v47-full-hitlist276-v2-joint/fits/joint_v2_10k_bs256/last.pt",
+  "corpus_volume_dir": "presto-checkpoints:/2026-12-04_full-hitlist276-v2-parquet/",
+  "binding_censoring_policy": "CensorScreenPolicy.lab_assay_default",
+  "arms": {
+    "A1_k8_f125_msl2": {
+      "modal_app_id": "ap-mHj6uvgG1EkHsmxPAGiEhr",
+      "seed": 42,
+      "steps": 3000,
+      "batch_size": 256,
+      "lr": 0.00015,
+      "k_uniform": 6,
+      "k_same_protein": 2,
+      "elution_neg_focal_gamma": 1.25,
+      "elution_proc_gate_max_scale": 1.0,
+      "ms_response_elution_l2_weight": 0.05,
+      "untyped_mhc_budget": 0.0
+    },
+    "A2_k8_f150_proc065": {
+      "modal_app_id": "ap-0FBaRJBE5ZAEb5XEjmJ5ac",
+      "seed": 43,
+      "steps": 3000,
+      "batch_size": 256,
+      "lr": 0.00015,
+      "k_uniform": 6,
+      "k_same_protein": 2,
+      "elution_neg_focal_gamma": 1.5,
+      "elution_proc_gate_max_scale": 0.65,
+      "ms_response_elution_l2_weight": 0.05,
+      "untyped_mhc_budget": 0.0
+    },
+    "A3_k10_f125_untyped2": {
+      "modal_app_id": "ap-WDVHuqlpobtvhHhKT1Co4q",
+      "status": "failed_cuda_sdpa_grid_65535_at_k10",
+      "seed": 44,
+      "steps": 3000,
+      "batch_size": 256,
+      "lr": 0.00015,
+      "k_uniform": 8,
+      "k_same_protein": 2,
+      "elution_neg_focal_gamma": 1.25,
+      "elution_proc_gate_max_scale": 1.0,
+      "ms_response_elution_l2_weight": 0.05,
+      "untyped_mhc_budget": 0.02
+    },
+    "A3_k8_f150_proc065_untyped2": {
+      "modal_app_id": "ap-v970wlminltYy7Ed7fKbUj",
+      "seed": 44,
+      "steps": 3000,
+      "batch_size": 256,
+      "lr": 0.00015,
+      "k_uniform": 6,
+      "k_same_protein": 2,
+      "elution_neg_focal_gamma": 1.5,
+      "elution_proc_gate_max_scale": 0.65,
+      "ms_response_elution_l2_weight": 0.05,
+      "untyped_mhc_budget": 0.02
+    }
+  }
+}

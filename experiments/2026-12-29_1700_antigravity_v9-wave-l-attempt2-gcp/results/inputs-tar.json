@@ -1,0 +1,7 @@
+{
+  "bucket_uri": "gs://presto-wave-l-357760984037-20261229/shared/inputs.tar",
+  "size_bytes": 1417717760,
+  "sha256": "856b7239e6a1dfc34b0084a232a0c86536b38339cfaddb82a3498930c6ede174",
+  "v16_rel_dir": "2026-12-29_hitlist-v16-rebuilt",
+  "n_files": 23
+}

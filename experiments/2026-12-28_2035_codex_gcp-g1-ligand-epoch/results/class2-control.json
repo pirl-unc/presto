@@ -1,0 +1,11 @@
+{
+  "n": 1170,
+  "spearman": 0.7778640892019014,
+  "original": 0.7778625782202189,
+  "agreement": 0.9999999943806606,
+  "excluded": {
+    "length": 3,
+    "restriction": 48,
+    "modification": 4
+  }
+}

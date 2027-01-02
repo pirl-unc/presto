@@ -1,0 +1,7 @@
+{
+  "zone": "us-central1-a",
+  "gpu": "NVIDIA_H100_80GB",
+  "reason": "stockout",
+  "allocated": false,
+  "queue_minutes": 5
+}

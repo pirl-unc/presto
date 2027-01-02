@@ -1,0 +1,1193 @@
+{
+  "parameter_forensics": {
+    "T1": {
+      "probes": [
+        {
+          "cls": "I",
+          "allele": "HLA-A*02:01",
+          "pep": "GILGFVFTL",
+          "open_p": 0.0,
+          "log10_kd": 0.482,
+          "boltzmann_fe": -1.939,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "I",
+          "allele": "HLA-A*02:01",
+          "pep": "GILGFVFTLAA",
+          "open_p": 0.0,
+          "log10_kd": 1.939,
+          "boltzmann_fe": -0.59,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "I",
+          "allele": "HLA-B*57:01",
+          "pep": "KAFSPEVIPMF",
+          "open_p": 0.0,
+          "log10_kd": 1.348,
+          "boltzmann_fe": -0.869,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "I",
+          "allele": "HLA-A*11:01",
+          "pep": "AVFDRKSDAK",
+          "open_p": 0.0,
+          "log10_kd": 0.661,
+          "boltzmann_fe": -1.137,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "II",
+          "allele": "HLA-DRB1*04:01",
+          "pep": "PKYVKQNTLKLAT",
+          "open_p": 1.0,
+          "log10_kd": 1.407,
+          "boltzmann_fe": -1.163,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "II",
+          "allele": "HLA-DQA1*02:01/DQB1*02:02",
+          "pep": "PKYVKQNTLKLAT",
+          "open_p": 1.0,
+          "log10_kd": 14.038,
+          "boltzmann_fe": 6.398,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "II",
+          "allele": "HLA-DPA1*02:01/DPB1*11:01",
+          "pep": "PKYVKQNTLKLAT",
+          "open_p": 1.0,
+          "log10_kd": 10.759,
+          "boltzmann_fe": 4.16,
+          "reg_norm_ent": null
+        }
+      ],
+      "db_energy_head_w": [
+        -0.029,
+        0.217,
+        -0.061,
+        0.019,
+        -0.018,
+        -0.016,
+        0.039,
+        -0.024,
+        0.117
+      ]
+    },
+    "T2": {
+      "probes": [
+        {
+          "cls": "I",
+          "allele": "HLA-A*02:01",
+          "pep": "GILGFVFTL",
+          "open_p": 1.0,
+          "log10_kd": 2.651,
+          "boltzmann_fe": 4.382,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "I",
+          "allele": "HLA-A*02:01",
+          "pep": "GILGFVFTLAA",
+          "open_p": 1.0,
+          "log10_kd": -0.322,
+          "boltzmann_fe": -0.114,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "I",
+          "allele": "HLA-B*57:01",
+          "pep": "KAFSPEVIPMF",
+          "open_p": 1.0,
+          "log10_kd": 1.018,
+          "boltzmann_fe": 1.643,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "I",
+          "allele": "HLA-A*11:01",
+          "pep": "AVFDRKSDAK",
+          "open_p": 0.5,
+          "log10_kd": 0.758,
+          "boltzmann_fe": 2.474,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "II",
+          "allele": "HLA-DRB1*04:01",
+          "pep": "PKYVKQNTLKLAT",
+          "open_p": 1.0,
+          "log10_kd": 1.027,
+          "boltzmann_fe": -4.358,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "II",
+          "allele": "HLA-DQA1*02:01/DQB1*02:02",
+          "pep": "PKYVKQNTLKLAT",
+          "open_p": 1.0,
+          "log10_kd": 36.442,
+          "boltzmann_fe": 22.202,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "II",
+          "allele": "HLA-DPA1*02:01/DPB1*11:01",
+          "pep": "PKYVKQNTLKLAT",
+          "open_p": 1.0,
+          "log10_kd": 93.116,
+          "boltzmann_fe": 74.194,
+          "reg_norm_ent": null
+        }
+      ],
+      "db_energy_head_w": [
+        0.087,
+        0.183,
+        0.042,
+        0.035,
+        -0.111,
+        0.174,
+        0.05,
+        -0.037,
+        0.028
+      ]
+    },
+    "T3": {
+      "probes": [
+        {
+          "cls": "I",
+          "allele": "HLA-A*02:01",
+          "pep": "GILGFVFTL",
+          "open_p": 0.0,
+          "log10_kd": 1.329,
+          "boltzmann_fe": -0.681,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "I",
+          "allele": "HLA-A*02:01",
+          "pep": "GILGFVFTLAA",
+          "open_p": 0.0,
+          "log10_kd": 2.834,
+          "boltzmann_fe": 0.248,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "I",
+          "allele": "HLA-B*57:01",
+          "pep": "KAFSPEVIPMF",
+          "open_p": 0.0,
+          "log10_kd": 2.431,
+          "boltzmann_fe": -0.076,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "I",
+          "allele": "HLA-A*11:01",
+          "pep": "AVFDRKSDAK",
+          "open_p": 0.0,
+          "log10_kd": 1.192,
+          "boltzmann_fe": -0.834,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "II",
+          "allele": "HLA-DRB1*04:01",
+          "pep": "PKYVKQNTLKLAT",
+          "open_p": 1.0,
+          "log10_kd": 0.159,
+          "boltzmann_fe": -1.332,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "II",
+          "allele": "HLA-DQA1*02:01/DQB1*02:02",
+          "pep": "PKYVKQNTLKLAT",
+          "open_p": 1.0,
+          "log10_kd": 5.677,
+          "boltzmann_fe": 1.844,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "II",
+          "allele": "HLA-DPA1*02:01/DPB1*11:01",
+          "pep": "PKYVKQNTLKLAT",
+          "open_p": 1.0,
+          "log10_kd": 5.301,
+          "boltzmann_fe": 1.659,
+          "reg_norm_ent": null
+        }
+      ],
+      "db_energy_head_w": [
+        0.137,
+        0.107,
+        0.07,
+        -0.146,
+        -0.081,
+        0.072,
+        0.015,
+        -0.075,
+        -0.069
+      ]
+    },
+    "T4": {
+      "probes": [
+        {
+          "cls": "I",
+          "allele": "HLA-A*02:01",
+          "pep": "GILGFVFTL",
+          "open_p": 0.0,
+          "log10_kd": 0.927,
+          "boltzmann_fe": -1.296,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "I",
+          "allele": "HLA-A*02:01",
+          "pep": "GILGFVFTLAA",
+          "open_p": 0.0,
+          "log10_kd": 2.607,
+          "boltzmann_fe": -0.229,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "I",
+          "allele": "HLA-B*57:01",
+          "pep": "KAFSPEVIPMF",
+          "open_p": 0.0,
+          "log10_kd": 2.594,
+          "boltzmann_fe": 0.503,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "I",
+          "allele": "HLA-A*11:01",
+          "pep": "AVFDRKSDAK",
+          "open_p": 0.0,
+          "log10_kd": 1.119,
+          "boltzmann_fe": -0.415,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "II",
+          "allele": "HLA-DRB1*04:01",
+          "pep": "PKYVKQNTLKLAT",
+          "open_p": 1.0,
+          "log10_kd": 0.148,
+          "boltzmann_fe": -2.444,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "II",
+          "allele": "HLA-DQA1*02:01/DQB1*02:02",
+          "pep": "PKYVKQNTLKLAT",
+          "open_p": 1.0,
+          "log10_kd": 7.344,
+          "boltzmann_fe": 2.821,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "II",
+          "allele": "HLA-DPA1*02:01/DPB1*11:01",
+          "pep": "PKYVKQNTLKLAT",
+          "open_p": 1.0,
+          "log10_kd": 6.974,
+          "boltzmann_fe": 2.672,
+          "reg_norm_ent": null
+        }
+      ],
+      "db_energy_head_w": [
+        0.025,
+        -0.128,
+        0.11,
+        0.063,
+        -0.074,
+        -0.008,
+        0.015,
+        0.054,
+        0.074
+      ],
+      "db_energy_head_open_w": [
+        -0.191,
+        -0.019,
+        -0.074,
+        -0.144,
+        -0.021,
+        0.047,
+        -0.024,
+        0.08,
+        -0.147
+      ]
+    },
+    "P1": {
+      "probes": [
+        {
+          "cls": "I",
+          "allele": "HLA-A*02:01",
+          "pep": "GILGFVFTL",
+          "open_p": 0.0,
+          "log10_kd": 0.255,
+          "boltzmann_fe": -2.116,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "I",
+          "allele": "HLA-A*02:01",
+          "pep": "GILGFVFTLAA",
+          "open_p": 0.0,
+          "log10_kd": 2.427,
+          "boltzmann_fe": -0.289,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "I",
+          "allele": "HLA-B*57:01",
+          "pep": "KAFSPEVIPMF",
+          "open_p": 0.0,
+          "log10_kd": 1.295,
+          "boltzmann_fe": -1.158,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "I",
+          "allele": "HLA-A*11:01",
+          "pep": "AVFDRKSDAK",
+          "open_p": 0.0,
+          "log10_kd": 0.761,
+          "boltzmann_fe": -1.674,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "II",
+          "allele": "HLA-DRB1*04:01",
+          "pep": "PKYVKQNTLKLAT",
+          "open_p": 1.0,
+          "log10_kd": 1.836,
+          "boltzmann_fe": -1.677,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "II",
+          "allele": "HLA-DQA1*02:01/DQB1*02:02",
+          "pep": "PKYVKQNTLKLAT",
+          "open_p": 1.0,
+          "log10_kd": 6.704,
+          "boltzmann_fe": 1.786,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "II",
+          "allele": "HLA-DPA1*02:01/DPB1*11:01",
+          "pep": "PKYVKQNTLKLAT",
+          "open_p": 1.0,
+          "log10_kd": 5.973,
+          "boltzmann_fe": 1.514,
+          "reg_norm_ent": null
+        }
+      ],
+      "db_energy_head_w": [
+        -0.102,
+        0.119,
+        -0.034,
+        0.028,
+        -0.063,
+        -0.026,
+        0.089,
+        -0.039,
+        0.065
+      ]
+    },
+    "P3": {
+      "probes": [
+        {
+          "cls": "I",
+          "allele": "HLA-A*02:01",
+          "pep": "GILGFVFTL",
+          "open_p": 0.0,
+          "log10_kd": 0.115,
+          "boltzmann_fe": -2.963,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "I",
+          "allele": "HLA-A*02:01",
+          "pep": "GILGFVFTLAA",
+          "open_p": 0.0,
+          "log10_kd": 1.898,
+          "boltzmann_fe": -1.566,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "I",
+          "allele": "HLA-B*57:01",
+          "pep": "KAFSPEVIPMF",
+          "open_p": 0.0,
+          "log10_kd": 0.756,
+          "boltzmann_fe": -2.261,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "I",
+          "allele": "HLA-A*11:01",
+          "pep": "AVFDRKSDAK",
+          "open_p": 0.0,
+          "log10_kd": 0.514,
+          "boltzmann_fe": -2.067,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "II",
+          "allele": "HLA-DRB1*04:01",
+          "pep": "PKYVKQNTLKLAT",
+          "open_p": 1.0,
+          "log10_kd": 0.618,
+          "boltzmann_fe": -2.477,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "II",
+          "allele": "HLA-DQA1*02:01/DQB1*02:02",
+          "pep": "PKYVKQNTLKLAT",
+          "open_p": 1.0,
+          "log10_kd": 6.943,
+          "boltzmann_fe": 2.035,
+          "reg_norm_ent": null
+        },
+        {
+          "cls": "II",
+          "allele": "HLA-DPA1*02:01/DPB1*11:01",
+          "pep": "PKYVKQNTLKLAT",
+          "open_p": 1.0,
+          "log10_kd": 6.343,
+          "boltzmann_fe": 1.807,
+          "reg_norm_ent": null
+        }
+      ],
+      "db_energy_head_w": [
+        0.018,
+        0.098,
+        0.01,
+        -0.054,
+        0.039,
+        0.045,
+        0.043,
+        0.026,
+        -0.014
+      ]
+    }
+  },
+  "ic50_detailed_500nM": {
+    "T1": {
+      "I": {
+        "n": 169,
+        "spearman": 0.726,
+        "pearson": 0.7523,
+        "rmse_log10_nM": 1.0122,
+        "bias_log10_nM": 0.1442,
+        "acc_500nM": 0.8935,
+        "bal_acc_500nM": 0.8427,
+        "prec_500nM": 0.9562,
+        "rec_500nM": 0.9161,
+        "f1_500nM": 0.9357,
+        "auroc_500nM": 0.919,
+        "auprc_500nM": 0.9825,
+        "pure_binding_spearman": 0.6524,
+        "pure_binding_rmse": 1.1331
+      },
+      "II": {
+        "n": 1170,
+        "spearman": 0.4627,
+        "pearson": 0.4583,
+        "rmse_log10_nM": 1.442,
+        "bias_log10_nM": 0.6996,
+        "acc_500nM": 0.7,
+        "bal_acc_500nM": 0.6619,
+        "prec_500nM": 0.6559,
+        "rec_500nM": 0.488,
+        "f1_500nM": 0.5596,
+        "auroc_500nM": 0.7359,
+        "auprc_500nM": 0.6591,
+        "pure_binding_spearman": 0.4688,
+        "pure_binding_rmse": 1.4533,
+        "cross_allele_delta_spearman": 0.3649,
+        "pure_binding_cross_allele_delta_spearman": 0.367
+      }
+    },
+    "T2": {
+      "I": {
+        "n": 169,
+        "spearman": 0.506,
+        "pearson": 0.5101,
+        "rmse_log10_nM": 2.4716,
+        "bias_log10_nM": 0.0382,
+        "acc_500nM": 0.7337,
+        "bal_acc_500nM": 0.6853,
+        "prec_500nM": 0.9153,
+        "rec_500nM": 0.7552,
+        "f1_500nM": 0.8276,
+        "auroc_500nM": 0.7929,
+        "auprc_500nM": 0.9489,
+        "pure_binding_spearman": 0.5028,
+        "pure_binding_rmse": 2.4924
+      },
+      "II": {
+        "n": 1170,
+        "spearman": 0.3947,
+        "pearson": 0.4088,
+        "rmse_log10_nM": 1.8671,
+        "bias_log10_nM": 0.8974,
+        "acc_500nM": 0.6846,
+        "bal_acc_500nM": 0.643,
+        "prec_500nM": 0.635,
+        "rec_500nM": 0.453,
+        "f1_500nM": 0.5287,
+        "auroc_500nM": 0.6904,
+        "auprc_500nM": 0.6236,
+        "pure_binding_spearman": 0.3972,
+        "pure_binding_rmse": 1.9153,
+        "cross_allele_delta_spearman": 0.316,
+        "pure_binding_cross_allele_delta_spearman": 0.316
+      }
+    },
+    "T3": {
+      "I": {
+        "n": 169,
+        "spearman": 0.7352,
+        "pearson": 0.77,
+        "rmse_log10_nM": 1.2035,
+        "bias_log10_nM": 0.7224,
+        "acc_500nM": 0.8107,
+        "bal_acc_500nM": 0.8094,
+        "prec_500nM": 0.9587,
+        "rec_500nM": 0.8112,
+        "f1_500nM": 0.8788,
+        "auroc_500nM": 0.9217,
+        "auprc_500nM": 0.9829,
+        "pure_binding_spearman": 0.6498,
+        "pure_binding_rmse": 1.2692
+      },
+      "II": {
+        "n": 1170,
+        "spearman": 0.4075,
+        "pearson": 0.4239,
+        "rmse_log10_nM": 1.232,
+        "bias_log10_nM": -0.5387,
+        "acc_500nM": 0.5496,
+        "bal_acc_500nM": 0.5943,
+        "prec_500nM": 0.4562,
+        "rec_500nM": 0.7987,
+        "f1_500nM": 0.5807,
+        "auroc_500nM": 0.6929,
+        "auprc_500nM": 0.6388,
+        "pure_binding_spearman": 0.4064,
+        "pure_binding_rmse": 1.2448,
+        "cross_allele_delta_spearman": 0.2428,
+        "pure_binding_cross_allele_delta_spearman": 0.2446
+      }
+    },
+    "T4": {
+      "I": {
+        "n": 169,
+        "spearman": 0.7801,
+        "pearson": 0.8115,
+        "rmse_log10_nM": 1.1069,
+        "bias_log10_nM": 0.6688,
+        "acc_500nM": 0.7929,
+        "bal_acc_500nM": 0.8304,
+        "prec_500nM": 0.9737,
+        "rec_500nM": 0.7762,
+        "f1_500nM": 0.8638,
+        "auroc_500nM": 0.9392,
+        "auprc_500nM": 0.9868,
+        "pure_binding_spearman": 0.6772,
+        "pure_binding_rmse": 1.2095
+      },
+      "II": {
+        "n": 1170,
+        "spearman": 0.5577,
+        "pearson": 0.5842,
+        "rmse_log10_nM": 0.9417,
+        "bias_log10_nM": -0.0293,
+        "acc_500nM": 0.6889,
+        "bal_acc_500nM": 0.6913,
+        "prec_500nM": 0.5847,
+        "rec_500nM": 0.7024,
+        "f1_500nM": 0.6382,
+        "auroc_500nM": 0.782,
+        "auprc_500nM": 0.7391,
+        "pure_binding_spearman": 0.5633,
+        "pure_binding_rmse": 0.9423,
+        "cross_allele_delta_spearman": 0.4968,
+        "pure_binding_cross_allele_delta_spearman": 0.4982
+      }
+    },
+    "P1": {
+      "I": {
+        "n": 169,
+        "spearman": 0.7495,
+        "pearson": 0.7661,
+        "rmse_log10_nM": 1.0102,
+        "bias_log10_nM": 0.2418,
+        "acc_500nM": 0.8876,
+        "bal_acc_500nM": 0.8549,
+        "prec_500nM": 0.9627,
+        "rec_500nM": 0.9021,
+        "f1_500nM": 0.9314,
+        "auroc_500nM": 0.9392,
+        "auprc_500nM": 0.9883,
+        "pure_binding_spearman": 0.6363,
+        "pure_binding_rmse": 1.1775
+      },
+      "II": {
+        "n": 1170,
+        "spearman": 0.5268,
+        "pearson": 0.5391,
+        "rmse_log10_nM": 1.0409,
+        "bias_log10_nM": 0.412,
+        "acc_500nM": 0.712,
+        "bal_acc_500nM": 0.6828,
+        "prec_500nM": 0.6571,
+        "rec_500nM": 0.5492,
+        "f1_500nM": 0.5983,
+        "auroc_500nM": 0.7687,
+        "auprc_500nM": 0.6865,
+        "pure_binding_spearman": 0.5286,
+        "pure_binding_rmse": 1.029,
+        "cross_allele_delta_spearman": 0.4117,
+        "pure_binding_cross_allele_delta_spearman": 0.4124
+      }
+    },
+    "P3": {
+      "I": {
+        "n": 169,
+        "spearman": 0.7145,
+        "pearson": 0.7519,
+        "rmse_log10_nM": 1.0407,
+        "bias_log10_nM": 0.2729,
+        "acc_500nM": 0.8817,
+        "bal_acc_500nM": 0.8671,
+        "prec_500nM": 0.9695,
+        "rec_500nM": 0.8881,
+        "f1_500nM": 0.927,
+        "auroc_500nM": 0.9473,
+        "auprc_500nM": 0.9899,
+        "pure_binding_spearman": 0.614,
+        "pure_binding_rmse": 1.1686
+      },
+      "II": {
+        "n": 1170,
+        "spearman": 0.5582,
+        "pearson": 0.5789,
+        "rmse_log10_nM": 0.9208,
+        "bias_log10_nM": 0.2711,
+        "acc_500nM": 0.7291,
+        "bal_acc_500nM": 0.7042,
+        "prec_500nM": 0.675,
+        "rec_500nM": 0.5908,
+        "f1_500nM": 0.6301,
+        "auroc_500nM": 0.7859,
+        "auprc_500nM": 0.7262,
+        "pure_binding_spearman": 0.5593,
+        "pure_binding_rmse": 0.9131,
+        "cross_allele_delta_spearman": 0.4488,
+        "pure_binding_cross_allele_delta_spearman": 0.449
+      }
+    },
+    "R5": {
+      "I": {
+        "n": 169,
+        "spearman": 0.7306,
+        "pearson": 0.7485,
+        "rmse_log10_nM": 1.0439,
+        "bias_log10_nM": 0.2641,
+        "acc_500nM": 0.8462,
+        "bal_acc_500nM": 0.8147,
+        "prec_500nM": 0.9535,
+        "rec_500nM": 0.8601,
+        "f1_500nM": 0.9044,
+        "auroc_500nM": 0.9344,
+        "auprc_500nM": 0.9872,
+        "pure_binding_spearman": 0.6526,
+        "pure_binding_rmse": 1.1553
+      },
+      "II": {
+        "n": 1170,
+        "spearman": 0.545,
+        "pearson": 0.5554,
+        "rmse_log10_nM": 1.082,
+        "bias_log10_nM": 0.4549,
+        "acc_500nM": 0.7222,
+        "bal_acc_500nM": 0.6939,
+        "prec_500nM": 0.6719,
+        "rec_500nM": 0.5646,
+        "f1_500nM": 0.6136,
+        "auroc_500nM": 0.7873,
+        "auprc_500nM": 0.7219,
+        "pure_binding_spearman": 0.5526,
+        "pure_binding_rmse": 1.073,
+        "cross_allele_delta_spearman": 0.4427,
+        "pure_binding_cross_allele_delta_spearman": 0.4449
+      }
+    },
+    "R4": {
+      "I": {
+        "n": 169,
+        "spearman": 0.7606,
+        "pearson": 0.7651,
+        "rmse_log10_nM": 1.064,
+        "bias_log10_nM": 0.436,
+        "acc_500nM": 0.8107,
+        "bal_acc_500nM": 0.7622,
+        "prec_500nM": 0.937,
+        "rec_500nM": 0.8322,
+        "f1_500nM": 0.8815,
+        "auroc_500nM": 0.8924,
+        "auprc_500nM": 0.9787,
+        "pure_binding_spearman": 0.6843,
+        "pure_binding_rmse": 1.1675
+      },
+      "II": {
+        "n": 1170,
+        "spearman": 0.5717,
+        "pearson": 0.6002,
+        "rmse_log10_nM": 0.8688,
+        "bias_log10_nM": 0.0104,
+        "acc_500nM": 0.7145,
+        "bal_acc_500nM": 0.7124,
+        "prec_500nM": 0.6185,
+        "rec_500nM": 0.7024,
+        "f1_500nM": 0.6578,
+        "auroc_500nM": 0.7922,
+        "auprc_500nM": 0.7325,
+        "pure_binding_spearman": 0.5835,
+        "pure_binding_rmse": 0.8463,
+        "cross_allele_delta_spearman": 0.472,
+        "pure_binding_cross_allele_delta_spearman": 0.4731
+      }
+    },
+    "B1": {
+      "I": {
+        "n": 169,
+        "spearman": 0.7943,
+        "pearson": 0.8186,
+        "rmse_log10_nM": 0.9402,
+        "bias_log10_nM": 0.352,
+        "acc_500nM": 0.9112,
+        "bal_acc_500nM": 0.8846,
+        "prec_500nM": 0.9706,
+        "rec_500nM": 0.9231,
+        "f1_500nM": 0.9462,
+        "auroc_500nM": 0.9711,
+        "auprc_500nM": 0.9944
+      },
+      "II": {
+        "n": 1170,
+        "spearman": 0.6171,
+        "pearson": 0.6448,
+        "rmse_log10_nM": 0.7583,
+        "bias_log10_nM": -0.1608,
+        "acc_500nM": 0.7179,
+        "bal_acc_500nM": 0.7301,
+        "prec_500nM": 0.6074,
+        "rec_500nM": 0.7856,
+        "f1_500nM": 0.6851,
+        "auroc_500nM": 0.8186,
+        "auprc_500nM": 0.7555,
+        "cross_allele_delta_spearman": 0.5317
+      }
+    }
+  },
+  "half_life_detailed": {
+    "T1": {
+      "I_clean74_rho": 0.2847,
+      "I_fluor_39": 0.4848,
+      "I_radio_35": 0.0617,
+      "II_fluor_28": -0.5276,
+      "II_fluor_28_pearson": -0.6305
+    },
+    "T2": {
+      "I_clean74_rho": 0.3566,
+      "I_fluor_39": 0.6632,
+      "I_radio_35": 0.015,
+      "II_fluor_28": -0.2583,
+      "II_fluor_28_pearson": -0.3155
+    },
+    "T3": {
+      "I_clean74_rho": 0.2837,
+      "I_fluor_39": 0.4272,
+      "I_radio_35": 0.1238,
+      "II_fluor_28": 0.2901,
+      "II_fluor_28_pearson": 0.3744
+    },
+    "T4": {
+      "I_clean74_rho": 0.337,
+      "I_fluor_39": 0.5308,
+      "I_radio_35": 0.121,
+      "II_fluor_28": -0.3508,
+      "II_fluor_28_pearson": -0.4821
+    },
+    "P1": {
+      "I_clean74_rho": 0.3358,
+      "I_fluor_39": 0.585,
+      "I_radio_35": 0.058,
+      "II_fluor_28": 0.0011,
+      "II_fluor_28_pearson": 0.1769
+    },
+    "P3": {
+      "I_clean74_rho": 0.3422,
+      "I_fluor_39": 0.5597,
+      "I_radio_35": 0.1,
+      "II_fluor_28": 0.3076,
+      "II_fluor_28_pearson": 0.5556
+    },
+    "R5": {
+      "I_clean74_rho": 0.4004,
+      "I_fluor_39": 0.6746,
+      "I_radio_35": 0.0949,
+      "II_fluor_28": 0.2014,
+      "II_fluor_28_pearson": 0.2285
+    },
+    "R4": {
+      "I_clean74_rho": 0.3804,
+      "I_fluor_39": 0.6751,
+      "I_radio_35": 0.052,
+      "II_fluor_28": -0.3454,
+      "II_fluor_28_pearson": -0.3636
+    },
+    "B1": {
+      "I_clean74_rho": 0.3452,
+      "I_fluor_39": 0.5853,
+      "I_radio_35": 0.0777,
+      "II_fluor_28": -0.1823,
+      "II_fluor_28_pearson": -0.2071
+    }
+  },
+  "paired_bootstrap_4000": {
+    "T2_minus_T1": {
+      "ic50_I": {
+        "delta": -0.22,
+        "ci95": [
+          -0.3056,
+          -0.1411
+        ],
+        "p_two_sided": 0.0
+      },
+      "ic50_II": {
+        "delta": -0.068,
+        "ci95": [
+          -0.1095,
+          -0.0256
+        ],
+        "p_two_sided": 0.0015
+      },
+      "ppv_1to99_I": {
+        "score_a": 0.4162,
+        "score_b": 0.4398,
+        "delta": -0.0236,
+        "ci95": [
+          -0.062,
+          0.0277
+        ],
+        "p_two_sided": 0.472
+      },
+      "ppv_1to99_II": {
+        "score_a": 0.125,
+        "score_b": 0.1917,
+        "delta": -0.0667,
+        "ci95": [
+          -0.125,
+          -0.0167
+        ],
+        "p_two_sided": 0.0125
+      }
+    },
+    "T3_minus_T2": {
+      "ic50_I": {
+        "delta": 0.2292,
+        "ci95": [
+          0.1476,
+          0.3193
+        ],
+        "p_two_sided": 0.0
+      },
+      "ic50_II": {
+        "delta": 0.0127,
+        "ci95": [
+          -0.0427,
+          0.0676
+        ],
+        "p_two_sided": 0.66
+      },
+      "ppv_1to99_I": {
+        "score_a": 0.4431,
+        "score_b": 0.4162,
+        "delta": 0.027,
+        "ci95": [
+          -0.018,
+          0.0625
+        ],
+        "p_two_sided": 0.32
+      },
+      "ppv_1to99_II": {
+        "score_a": 0.1917,
+        "score_b": 0.125,
+        "delta": 0.0667,
+        "ci95": [
+          0.025,
+          0.1083
+        ],
+        "p_two_sided": 0.0025
+      }
+    },
+    "T4_minus_T3": {
+      "ic50_I": {
+        "delta": 0.0449,
+        "ci95": [
+          0.0106,
+          0.0836
+        ],
+        "p_two_sided": 0.0115
+      },
+      "ic50_II": {
+        "delta": 0.1502,
+        "ci95": [
+          0.1049,
+          0.1942
+        ],
+        "p_two_sided": 0.0
+      },
+      "ppv_1to99_I": {
+        "score_a": 0.4251,
+        "score_b": 0.4431,
+        "delta": -0.018,
+        "ci95": [
+          -0.0567,
+          0.0277
+        ],
+        "p_two_sided": 0.4685
+      },
+      "ppv_1to99_II": {
+        "score_a": 0.2667,
+        "score_b": 0.1917,
+        "delta": 0.075,
+        "ci95": [
+          0.025,
+          0.1333
+        ],
+        "p_two_sided": 0.004
+      }
+    },
+    "T4_minus_T1": {
+      "ic50_I": {
+        "delta": 0.054,
+        "ci95": [
+          0.0162,
+          0.0942
+        ],
+        "p_two_sided": 0.0025
+      },
+      "ic50_II": {
+        "delta": 0.095,
+        "ci95": [
+          0.0552,
+          0.1349
+        ],
+        "p_two_sided": 0.0
+      },
+      "ppv_1to99_I": {
+        "score_a": 0.4251,
+        "score_b": 0.4398,
+        "delta": -0.0147,
+        "ci95": [
+          -0.0505,
+          0.0286
+        ],
+        "p_two_sided": 0.5695
+      },
+      "ppv_1to99_II": {
+        "score_a": 0.2667,
+        "score_b": 0.1917,
+        "delta": 0.075,
+        "ci95": [
+          0.025,
+          0.1333
+        ],
+        "p_two_sided": 0.0065
+      }
+    },
+    "T4_minus_P3": {
+      "ic50_I": {
+        "delta": 0.0656,
+        "ci95": [
+          0.0177,
+          0.118
+        ],
+        "p_two_sided": 0.008
+      },
+      "ic50_II": {
+        "delta": -0.0006,
+        "ci95": [
+          -0.0347,
+          0.0335
+        ],
+        "p_two_sided": 0.977
+      },
+      "ppv_1to99_I": {
+        "score_a": 0.4251,
+        "score_b": 0.4973,
+        "delta": -0.0722,
+        "ci95": [
+          -0.1236,
+          -0.0306
+        ],
+        "p_two_sided": 0.0005
+      },
+      "ppv_1to99_II": {
+        "score_a": 0.2667,
+        "score_b": 0.2583,
+        "delta": 0.0083,
+        "ci95": [
+          -0.0417,
+          0.0667
+        ],
+        "p_two_sided": 0.575
+      }
+    },
+    "T3_minus_P3": {
+      "ic50_I": {
+        "delta": 0.0207,
+        "ci95": [
+          -0.036,
+          0.0804
+        ],
+        "p_two_sided": 0.4715
+      },
+      "ic50_II": {
+        "delta": -0.1508,
+        "ci95": [
+          -0.2005,
+          -0.1016
+        ],
+        "p_two_sided": 0.0
+      },
+      "ppv_1to99_I": {
+        "score_a": 0.4431,
+        "score_b": 0.4973,
+        "delta": -0.0542,
+        "ci95": [
+          -0.1033,
+          -0.0172
+        ],
+        "p_two_sided": 0.0025
+      },
+      "ppv_1to99_II": {
+        "score_a": 0.1917,
+        "score_b": 0.2583,
+        "delta": -0.0667,
+        "ci95": [
+          -0.125,
+          -0.0083
+        ],
+        "p_two_sided": 0.0285
+      }
+    },
+    "T4_minus_R5": {
+      "ic50_I": {
+        "delta": 0.0495,
+        "ci95": [
+          -0.002,
+          0.1046
+        ],
+        "p_two_sided": 0.059
+      },
+      "ic50_II": {
+        "delta": 0.0127,
+        "ci95": [
+          -0.021,
+          0.0461
+        ],
+        "p_two_sided": 0.4655
+      },
+      "ppv_1to99_I": {
+        "score_a": 0.4251,
+        "score_b": 0.5403,
+        "delta": -0.1152,
+        "ci95": [
+          -0.1558,
+          -0.0614
+        ],
+        "p_two_sided": 0.0
+      },
+      "ppv_1to99_II": {
+        "score_a": 0.2667,
+        "score_b": 0.25,
+        "delta": 0.0167,
+        "ci95": [
+          -0.0333,
+          0.075
+        ],
+        "p_two_sided": 0.499
+      }
+    },
+    "T4_minus_R4": {
+      "ic50_I": {
+        "delta": 0.0195,
+        "ci95": [
+          -0.0296,
+          0.0688
+        ],
+        "p_two_sided": 0.43
+      },
+      "ic50_II": {
+        "delta": -0.0141,
+        "ci95": [
+          -0.048,
+          0.0192
+        ],
+        "p_two_sided": 0.403
+      },
+      "ppv_1to99_I": {
+        "score_a": 0.4251,
+        "score_b": 0.5334,
+        "delta": -0.1083,
+        "ci95": [
+          -0.1627,
+          -0.0664
+        ],
+        "p_two_sided": 0.0
+      },
+      "ppv_1to99_II": {
+        "score_a": 0.2667,
+        "score_b": 0.3167,
+        "delta": -0.05,
+        "ci95": [
+          -0.1083,
+          0.0083
+        ],
+        "p_two_sided": 0.0905
+      }
+    },
+    "T4_minus_B1": {
+      "ic50_I": {
+        "delta": -0.0142,
+        "ci95": [
+          -0.0605,
+          0.0324
+        ],
+        "p_two_sided": 0.549
+      },
+      "ic50_II": {
+        "delta": -0.0594,
+        "ci95": [
+          -0.0948,
+          -0.0264
+        ],
+        "p_two_sided": 0.0
+      }
+    }
+  }
+}

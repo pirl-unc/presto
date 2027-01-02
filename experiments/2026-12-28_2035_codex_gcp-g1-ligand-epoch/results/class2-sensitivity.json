@@ -1,0 +1,157 @@
+{
+  "test_accessed": false,
+  "n": 676,
+  "paired": {
+    "n_clusters": 120,
+    "comparisons": {
+      "midpoint": {
+        "delta": 0.06288184822088527,
+        "ci95": [
+          0.018951636709323635,
+          0.10532359373332395
+        ]
+      },
+      "reference": {
+        "delta": 0.17200030009674988,
+        "ci95": [
+          0.09744627274578138,
+          0.24139865817675965
+        ]
+      }
+    }
+  },
+  "leave_one_study_out": [
+    {
+      "excluded_pmid": "11407687",
+      "removed": 3,
+      "spearman": {
+        "assay": 0.504018352276241,
+        "midpoint": 0.4416928242823477,
+        "reference": 0.33888959215550657
+      },
+      "final_minus_midpoint": 0.06232552799389335,
+      "final_minus_reference": 0.16512876012073446
+    },
+    {
+      "excluded_pmid": "14688358",
+      "removed": 8,
+      "spearman": {
+        "assay": 0.510161753920856,
+        "midpoint": 0.4475120357378554,
+        "reference": 0.33526579989121547
+      },
+      "final_minus_midpoint": 0.06264971818300064,
+      "final_minus_reference": 0.1748959540296406
+    },
+    {
+      "excluded_pmid": "16424231",
+      "removed": 5,
+      "spearman": {
+        "assay": 0.49489169304275843,
+        "midpoint": 0.430615813046093,
+        "reference": 0.3228840450756921
+      },
+      "final_minus_midpoint": 0.06427587999666545,
+      "final_minus_reference": 0.1720076479670663
+    },
+    {
+      "excluded_pmid": "1730877",
+      "removed": 16,
+      "spearman": {
+        "assay": 0.4995859383434737,
+        "midpoint": 0.43920460257249155,
+        "reference": 0.3305147121623153
+      },
+      "final_minus_midpoint": 0.06038133577098215,
+      "final_minus_reference": 0.16907122618115838
+    },
+    {
+      "excluded_pmid": "24721533",
+      "removed": 19,
+      "spearman": {
+        "assay": 0.5058879103127684,
+        "midpoint": 0.4419507713338038,
+        "reference": 0.35511556124838106
+      },
+      "final_minus_midpoint": 0.06393713897896458,
+      "final_minus_reference": 0.1507723490643873
+    },
+    {
+      "excluded_pmid": "25911099",
+      "removed": 1,
+      "spearman": {
+        "assay": 0.5020718530645287,
+        "midpoint": 0.4380183979658575,
+        "reference": 0.3287855552558541
+      },
+      "final_minus_midpoint": 0.06405345509867122,
+      "final_minus_reference": 0.1732862978086746
+    },
+    {
+      "excluded_pmid": "28575582",
+      "removed": 89,
+      "spearman": {
+        "assay": 0.531460423564071,
+        "midpoint": 0.481367631529022,
+        "reference": 0.3719108738482781
+      },
+      "final_minus_midpoint": 0.05009279203504896,
+      "final_minus_reference": 0.15954954971579288
+    },
+    {
+      "excluded_pmid": "31951773",
+      "removed": 40,
+      "spearman": {
+        "assay": 0.4948760727710522,
+        "midpoint": 0.42872497716754854,
+        "reference": 0.32920355446595084
+      },
+      "final_minus_midpoint": 0.06615109560350368,
+      "final_minus_reference": 0.16567251830510138
+    },
+    {
+      "excluded_pmid": "34305923",
+      "removed": 338,
+      "spearman": {
+        "assay": 0.5512311235312414,
+        "midpoint": 0.4643070310929558,
+        "reference": 0.27417732412669815
+      },
+      "final_minus_midpoint": 0.08692409243828558,
+      "final_minus_reference": 0.2770537994045432
+    },
+    {
+      "excluded_pmid": "34529740",
+      "removed": 151,
+      "spearman": {
+        "assay": 0.39866749657856204,
+        "midpoint": 0.34051227518233806,
+        "reference": 0.2567220506596593
+      },
+      "final_minus_midpoint": 0.05815522139622398,
+      "final_minus_reference": 0.14194544591890274
+    },
+    {
+      "excluded_pmid": "39476446",
+      "removed": 5,
+      "spearman": {
+        "assay": 0.4963222507277384,
+        "midpoint": 0.4326271073300032,
+        "reference": 0.3221886439611288
+      },
+      "final_minus_midpoint": 0.06369514339773519,
+      "final_minus_reference": 0.1741336067666096
+    },
+    {
+      "excluded_pmid": "8892606",
+      "removed": 1,
+      "spearman": {
+        "assay": 0.5017764029004778,
+        "midpoint": 0.4400349858030956,
+        "reference": 0.3306063273886807
+      },
+      "final_minus_midpoint": 0.06174141709738218,
+      "final_minus_reference": 0.17117007551179708
+    }
+  ]
+}

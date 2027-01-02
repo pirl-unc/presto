@@ -1,0 +1,88 @@
+{
+  "before": {
+    "tests": 1338,
+    "seconds": 414.44,
+    "rss_mib": 9546.12,
+    "median_load": 30.35
+  },
+  "projected": {
+    "tests": 1350,
+    "seconds": 241.46,
+    "rss_mib": 4698.28,
+    "median_load": 10.86
+  },
+  "partitioned": {
+    "tests": 1352,
+    "seconds": 331.35,
+    "rss_mib": 1935.11,
+    "median_load": 26.439999999999998
+  },
+  "new": [
+    "tests/test_cpu_budget.py::test_cpu_slots[1-0-1]",
+    "tests/test_cpu_budget.py::test_cpu_slots[10-0-8]",
+    "tests/test_cpu_budget.py::test_cpu_slots[10-43-1]",
+    "tests/test_cpu_budget.py::test_cpu_slots[10-5.4-2]",
+    "tests/test_cpu_budget.py::test_cpu_slots[10-None-8]",
+    "tests/test_cpu_budget.py::test_cpu_slots[2-0-1]",
+    "tests/test_cpu_budget.py::test_cpu_slots[3-0-2]",
+    "tests/test_cpu_budget.py::test_local_auto_budget_tracks_load_and_preserves_pins",
+    "tests/test_cpu_budget.py::test_prefetch_adapts_locally_and_keeps_explicit_budgets",
+    "tests/test_cpu_budget.py::test_test_launcher_limits_nested_threads[1-extra0-]",
+    "tests/test_cpu_budget.py::test_test_launcher_limits_nested_threads[2-extra1--n 2 ]",
+    "tests/test_cpu_budget.py::test_test_launcher_limits_nested_threads[8-extra2--n 4 ]",
+    "tests/test_cpu_budget.py::test_test_launcher_limits_nested_threads[8-extra3-]",
+    "tests/test_cpu_budget.py::test_unavailable_probe_and_affinity"
+  ],
+  "removed": [],
+  "common": 1338,
+  "timings": {
+    "All repeated tests": {
+      "n": 1338,
+      "baseline": 414.442,
+      "after": 327.34,
+      "speedup": 1.266
+    },
+    "MS v15": {
+      "n": 1,
+      "baseline": 14.351,
+      "after": 10.848,
+      "speedup": 1.323
+    },
+    "MS v16": {
+      "n": 1,
+      "baseline": 28.98,
+      "after": 13.523,
+      "speedup": 2.143
+    },
+    "Resume": {
+      "n": 23,
+      "baseline": 59.281,
+      "after": 34.517,
+      "speedup": 1.717
+    },
+    "Affinity controls": {
+      "n": 43,
+      "baseline": 24.794,
+      "after": 21.633,
+      "speedup": 1.146
+    },
+    "Study selection": {
+      "n": 13,
+      "baseline": 11.507,
+      "after": 2.719,
+      "speedup": 4.232
+    },
+    "Allele selection": {
+      "n": 6,
+      "baseline": 4.747,
+      "after": 3.134,
+      "speedup": 1.515
+    },
+    "Other tests": {
+      "n": 1251,
+      "baseline": 270.782,
+      "after": 240.967,
+      "speedup": 1.124
+    }
+  }
+}

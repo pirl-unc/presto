@@ -1,0 +1,22 @@
+{
+  "2026-12-02_1010_antigravity_v44-ppv-percentile-rank-ms-benchmark/inputs/allele_catalog.json": "55487be5b939679c1c2ae1880eea7395ec4cde76800f5111673487c6e65569ae",
+  "2026-12-02_1010_antigravity_v44-ppv-percentile-rank-ms-benchmark/inputs/part_b_proteome_decoy_suite.json.gz": "24d785144dcef4ff8e868cd532d2fe337130924ef7d69630470901ca363402f7",
+  "2026-12-10_canonical-val-parquet/affinity-validation.parquet": "00de6ca8c87eed3e0643bcac6afb46479121adeb967d51329fd55aa45a33bf54",
+  "2026-12-10_canonical-val-parquet/purified-half_life-validation.parquet": "2f5fb3cfe8af8b78a779c1a2d8103ad0517043ece9e2663855e52bf5a17b8cc7",
+  "2026-12-10_canonical-val-parquet/tcell-val.parquet": "f0d65fe0e6060a1c423e5a0629535a157728742fc4c042baaadf879fa26b24f8",
+  "2026-12-12_wave9b-q1-cleavage-and-species/wave9b_cross_species_val_v2.parquet": "8380bd5a2662ca277d650de52a911873703fa573b4929c9049b9247d59022d3c",
+  "2026-12-28_hitlist-v16-open-release/bulk_ms_peptides.parquet": "d4f3a29a2cb7645e315555581a53e70d1b8e912028deacb11b7d4b7adf483f04",
+  "2026-12-28_hitlist-v16-open-release/expression.parquet": "fc1af54f3971de4ea399b62a7f75efb0b0c5c3472db7a273371616b02c8ae599",
+  "2026-12-28_hitlist-v16-open-release/manifest.json": "b26248bc6db889bd5838160f109083b7fe5eeb89b689ce06423a936ee63414ca",
+  "2026-12-28_hitlist-v16-open-release/mhc.parquet": "abc52cbaeb97dae1bdc93f23ed14afb06698412c053b29dae31456566f35971a",
+  "2026-12-28_hitlist-v16-open-release/mhc_ms_peptides.parquet": "2a7e612838fd8b48b2bb172b8ca7f1498d42093d6d4bd15c7dfb868f88670dda",
+  "2026-12-28_hitlist-v16-open-release/paired_comparisons.parquet": "106ecf6e987e4e1d69987ebf3af762b94f310b84379445db7da7de87eed164b6",
+  "2026-12-28_hitlist-v16-open-release/peptide_mappings.parquet": "3277ff31f59ea7f82b914107f14d6f5e47d04c06fefca3b890ced171f3e4be71",
+  "2026-12-28_hitlist-v16-open-release/pmhc_assays.parquet": "7aea3c9b9982f8f8a700e40f52fc2b6501588a291795c8a0cf6fdd6b11c19702",
+  "2026-12-28_hitlist-v16-open-release/processing_assays.parquet": "d431677c03d7f6ebb58c1d4fea3404edeff7028f9e0654d819ad817edbd2adf6",
+  "2026-12-28_hitlist-v16-open-release/protected_embargo_peptides.json.gz": "e75bb1b36724822f5cf0561abf1b3f2e46f5653bf2be2b91b8b9efef22892025",
+  "2026-12-28_hitlist-v16-open-release/proteins.parquet": "a3a91063ab704698b29c1bf7ff13b232f9ad522cd5d9ef8bcc93b87f9c17813a",
+  "2026-12-28_hitlist-v16-open-release/receptor_assays.parquet": "dc161054c6cc980b141b11b39953825262a7fdd6df8202be6c7091a8d8e7118b",
+  "2026-12-28_hitlist-v16-open-release/samples.parquet": "da3ade54380fe343f8429ed8c544b5580ebd76aa99ecd1cf26f80bd0c17498a2",
+  "2026-12-28_hitlist-v16-open-release/structural_registers.parquet": "1ddc785cc33d0a9980efe48a9efb6c1f388d9c033f04625ec293a58b0b8c0e9b"
+}

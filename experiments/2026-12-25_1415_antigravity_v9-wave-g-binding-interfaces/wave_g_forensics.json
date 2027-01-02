@@ -1,0 +1,479 @@
+{
+  "G0": {
+    "ic50_i": {
+      "n": 169,
+      "pct_sota": 86.1,
+      "pure_kd_pct_sota": 77.1,
+      "spearman": 0.6532,
+      "pearson": 0.6875,
+      "rmse_log10_nm": 1.3625,
+      "bind_500nm_auroc": 0.826,
+      "bind_500nm_auprc": 0.9516,
+      "bind_500nm_accuracy": 0.7456,
+      "bind_500nm_balanced_accuracy": 0.771,
+      "bind_500nm_precision": 0.9545,
+      "bind_500nm_recall": 0.7343,
+      "bind_500nm_f1": 0.83,
+      "radio_rho": 0.6016,
+      "fluor_rho": 0.6667
+    },
+    "ic50_ii": {
+      "n": 1170,
+      "pct_sota": 77.3,
+      "pure_kd_pct_sota": 77.4,
+      "spearman": 0.6013,
+      "pearson": 0.6279,
+      "rmse_log10_nm": 0.8477,
+      "bind_500nm_auroc": 0.8092,
+      "bind_500nm_auprc": 0.7592,
+      "bind_500nm_accuracy": 0.7496,
+      "bind_500nm_balanced_accuracy": 0.7144,
+      "bind_500nm_precision": 0.7398,
+      "bind_500nm_recall": 0.5536,
+      "bind_500nm_f1": 0.6333,
+      "radio_rho": 0.5884,
+      "fluor_rho": 0.8463
+    },
+    "stability": {
+      "hl_I_prim_pct": 120.6,
+      "hl_I_neg_kd_pct": 120.6,
+      "hl_II_clean17_pct": 104.8,
+      "exp_hl_I_pct": 84.6,
+      "jappe_tm_I_pct": 142.6
+    },
+    "tcell": {
+      "cd8_macro_pct": 88.9,
+      "cd4_macro_pct": 93.6
+    }
+  },
+  "G1": {
+    "ic50_i": {
+      "n": 169,
+      "pct_sota": 90.4,
+      "pure_kd_pct_sota": 79.9,
+      "spearman": 0.6854,
+      "pearson": 0.7281,
+      "rmse_log10_nm": 1.295,
+      "bind_500nm_auroc": 0.8523,
+      "bind_500nm_auprc": 0.9599,
+      "bind_500nm_accuracy": 0.7751,
+      "bind_500nm_balanced_accuracy": 0.7885,
+      "bind_500nm_precision": 0.9565,
+      "bind_500nm_recall": 0.7692,
+      "bind_500nm_f1": 0.8527,
+      "radio_rho": 0.6216,
+      "fluor_rho": 0.6689
+    },
+    "ic50_ii": {
+      "n": 1170,
+      "pct_sota": 74.5,
+      "pure_kd_pct_sota": 75.2,
+      "spearman": 0.5797,
+      "pearson": 0.6042,
+      "rmse_log10_nm": 0.8712,
+      "bind_500nm_auroc": 0.8004,
+      "bind_500nm_auprc": 0.7441,
+      "bind_500nm_accuracy": 0.7385,
+      "bind_500nm_balanced_accuracy": 0.6986,
+      "bind_500nm_precision": 0.7352,
+      "bind_500nm_recall": 0.5164,
+      "bind_500nm_f1": 0.6067,
+      "radio_rho": 0.5711,
+      "fluor_rho": 0.7865
+    },
+    "stability": {
+      "hl_I_prim_pct": 123.3,
+      "hl_I_neg_kd_pct": 123.3,
+      "hl_II_clean17_pct": 123.8,
+      "exp_hl_I_pct": 83.7,
+      "jappe_tm_I_pct": 143.6
+    },
+    "tcell": {
+      "cd8_macro_pct": 90.8,
+      "cd4_macro_pct": 97.6
+    }
+  },
+  "G2": {
+    "ic50_i": {
+      "n": 169,
+      "pct_sota": 85.6,
+      "pure_kd_pct_sota": 74.7,
+      "spearman": 0.6495,
+      "pearson": 0.6671,
+      "rmse_log10_nm": 1.3051,
+      "bind_500nm_auroc": 0.8375,
+      "bind_500nm_auprc": 0.9635,
+      "bind_500nm_accuracy": 0.7574,
+      "bind_500nm_balanced_accuracy": 0.7308,
+      "bind_500nm_precision": 0.9322,
+      "bind_500nm_recall": 0.7692,
+      "bind_500nm_f1": 0.8429,
+      "radio_rho": 0.5679,
+      "fluor_rho": 0.6557
+    },
+    "ic50_ii": {
+      "n": 1170,
+      "pct_sota": 72.2,
+      "pure_kd_pct_sota": 72.4,
+      "spearman": 0.5613,
+      "pearson": 0.582,
+      "rmse_log10_nm": 0.889,
+      "bind_500nm_auroc": 0.7822,
+      "bind_500nm_auprc": 0.7098,
+      "bind_500nm_accuracy": 0.7111,
+      "bind_500nm_balanced_accuracy": 0.6777,
+      "bind_500nm_precision": 0.6648,
+      "bind_500nm_recall": 0.5252,
+      "bind_500nm_f1": 0.5868,
+      "radio_rho": 0.5508,
+      "fluor_rho": 0.7542
+    },
+    "stability": {
+      "hl_I_prim_pct": 126.9,
+      "hl_I_neg_kd_pct": 128.2,
+      "hl_II_clean17_pct": 92.6,
+      "exp_hl_I_pct": 86.9,
+      "jappe_tm_I_pct": 139.8
+    },
+    "tcell": {
+      "cd8_macro_pct": 92.6,
+      "cd4_macro_pct": 101.1
+    }
+  },
+  "G3": {
+    "ic50_i": {
+      "n": 169,
+      "pct_sota": 91.6,
+      "pure_kd_pct_sota": 77.0,
+      "spearman": 0.6949,
+      "pearson": 0.7395,
+      "rmse_log10_nm": 1.2903,
+      "bind_500nm_auroc": 0.9182,
+      "bind_500nm_auprc": 0.9832,
+      "bind_500nm_accuracy": 0.7988,
+      "bind_500nm_balanced_accuracy": 0.8182,
+      "bind_500nm_precision": 0.9658,
+      "bind_500nm_recall": 0.7902,
+      "bind_500nm_f1": 0.8692,
+      "radio_rho": 0.5535,
+      "fluor_rho": 0.6705
+    },
+    "ic50_ii": {
+      "n": 1170,
+      "pct_sota": 73.0,
+      "pure_kd_pct_sota": 73.5,
+      "spearman": 0.5677,
+      "pearson": 0.5872,
+      "rmse_log10_nm": 0.8603,
+      "bind_500nm_auroc": 0.7891,
+      "bind_500nm_auprc": 0.7262,
+      "bind_500nm_accuracy": 0.7325,
+      "bind_500nm_balanced_accuracy": 0.709,
+      "bind_500nm_precision": 0.6773,
+      "bind_500nm_recall": 0.6018,
+      "bind_500nm_f1": 0.6373,
+      "radio_rho": 0.5565,
+      "fluor_rho": 0.821
+    },
+    "stability": {
+      "hl_I_prim_pct": 93.7,
+      "hl_I_neg_kd_pct": 108.0,
+      "hl_II_clean17_pct": 138.1,
+      "exp_hl_I_pct": 80.5,
+      "jappe_tm_I_pct": 152.6
+    },
+    "tcell": {
+      "cd8_macro_pct": 91.3,
+      "cd4_macro_pct": 88.8
+    }
+  },
+  "G4": {
+    "ic50_i": {
+      "n": 169,
+      "pct_sota": 99.9,
+      "pure_kd_pct_sota": 83.8,
+      "spearman": 0.7579,
+      "pearson": 0.8104,
+      "rmse_log10_nm": 1.1264,
+      "bind_500nm_auroc": 0.9537,
+      "bind_500nm_auprc": 0.9908,
+      "bind_500nm_accuracy": 0.8462,
+      "bind_500nm_balanced_accuracy": 0.8619,
+      "bind_500nm_precision": 0.9756,
+      "bind_500nm_recall": 0.8392,
+      "bind_500nm_f1": 0.9023,
+      "radio_rho": 0.6275,
+      "fluor_rho": 0.6645
+    },
+    "ic50_ii": {
+      "n": 1170,
+      "pct_sota": 61.4,
+      "pure_kd_pct_sota": 62.7,
+      "spearman": 0.4773,
+      "pearson": 0.483,
+      "rmse_log10_nm": 0.9417,
+      "bind_500nm_auroc": 0.7461,
+      "bind_500nm_auprc": 0.6628,
+      "bind_500nm_accuracy": 0.7094,
+      "bind_500nm_balanced_accuracy": 0.6822,
+      "bind_500nm_precision": 0.6489,
+      "bind_500nm_recall": 0.558,
+      "bind_500nm_f1": 0.6,
+      "radio_rho": 0.4745,
+      "fluor_rho": 0.6714
+    },
+    "stability": {
+      "hl_I_prim_pct": 94.9,
+      "hl_I_neg_kd_pct": 88.0,
+      "hl_II_clean17_pct": 96.8,
+      "exp_hl_I_pct": 74.6,
+      "jappe_tm_I_pct": 153.4
+    },
+    "tcell": {
+      "cd8_macro_pct": 89.6,
+      "cd4_macro_pct": 92.7
+    }
+  },
+  "per_allele_1to99_II": {
+    "HLA-DRB1*01:02": {
+      "G0": {
+        "pres_pct": 61.5,
+        "phys_pct": 15.4
+      },
+      "G1": {
+        "pres_pct": 46.2,
+        "phys_pct": 30.8
+      },
+      "G2": {
+        "pres_pct": 46.2,
+        "phys_pct": 46.2
+      },
+      "G3": {
+        "pres_pct": 46.2,
+        "phys_pct": 61.5
+      },
+      "G4": {
+        "pres_pct": 15.4,
+        "phys_pct": 30.8
+      },
+      "E1": {
+        "pres_pct": 61.5,
+        "phys_pct": 15.4
+      },
+      "E6": {
+        "pres_pct": 61.5,
+        "phys_pct": 15.4
+      }
+    },
+    "HLA-DPA1*02:01/DPB1*11:01": {
+      "G0": {
+        "pres_pct": 184.6,
+        "phys_pct": 138.5
+      },
+      "G1": {
+        "pres_pct": 184.6,
+        "phys_pct": 184.6
+      },
+      "G2": {
+        "pres_pct": 184.6,
+        "phys_pct": 184.6
+      },
+      "G3": {
+        "pres_pct": 169.2,
+        "phys_pct": 123.1
+      },
+      "G4": {
+        "pres_pct": 46.2,
+        "phys_pct": 0.0
+      },
+      "E1": {
+        "pres_pct": 153.9,
+        "phys_pct": 0.0
+      },
+      "E6": {
+        "pres_pct": 184.6,
+        "phys_pct": 169.2
+      }
+    },
+    "HLA-DRB1*12:01": {
+      "G0": {
+        "pres_pct": 30.8,
+        "phys_pct": 15.4
+      },
+      "G1": {
+        "pres_pct": 30.8,
+        "phys_pct": 30.8
+      },
+      "G2": {
+        "pres_pct": 15.4,
+        "phys_pct": 15.4
+      },
+      "G3": {
+        "pres_pct": 46.2,
+        "phys_pct": 15.4
+      },
+      "G4": {
+        "pres_pct": 30.8,
+        "phys_pct": 0.0
+      },
+      "E1": {
+        "pres_pct": 46.2,
+        "phys_pct": 15.4
+      },
+      "E6": {
+        "pres_pct": 30.8,
+        "phys_pct": 15.4
+      }
+    },
+    "HLA-DQA1*02:01/DQB1*02:02": {
+      "G0": {
+        "pres_pct": 15.4,
+        "phys_pct": 30.8
+      },
+      "G1": {
+        "pres_pct": 30.8,
+        "phys_pct": 30.8
+      },
+      "G2": {
+        "pres_pct": 46.2,
+        "phys_pct": 30.8
+      },
+      "G3": {
+        "pres_pct": 15.4,
+        "phys_pct": 30.8
+      },
+      "G4": {
+        "pres_pct": 15.4,
+        "phys_pct": 30.8
+      },
+      "E1": {
+        "pres_pct": 30.8,
+        "phys_pct": 30.8
+      },
+      "E6": {
+        "pres_pct": 61.5,
+        "phys_pct": 30.8
+      }
+    },
+    "HLA-DRB4*01:03": {
+      "G0": {
+        "pres_pct": 76.9,
+        "phys_pct": 92.3
+      },
+      "G1": {
+        "pres_pct": 30.8,
+        "phys_pct": 46.2
+      },
+      "G2": {
+        "pres_pct": 46.2,
+        "phys_pct": 46.2
+      },
+      "G3": {
+        "pres_pct": 92.3,
+        "phys_pct": 76.9
+      },
+      "G4": {
+        "pres_pct": 46.2,
+        "phys_pct": 46.2
+      },
+      "E1": {
+        "pres_pct": 61.5,
+        "phys_pct": 30.8
+      },
+      "E6": {
+        "pres_pct": 46.2,
+        "phys_pct": 30.8
+      }
+    },
+    "HLA-DRB1*04:01": {
+      "G0": {
+        "pres_pct": 123.1,
+        "phys_pct": 123.1
+      },
+      "G1": {
+        "pres_pct": 107.7,
+        "phys_pct": 107.7
+      },
+      "G2": {
+        "pres_pct": 107.7,
+        "phys_pct": 138.5
+      },
+      "G3": {
+        "pres_pct": 123.1,
+        "phys_pct": 123.1
+      },
+      "G4": {
+        "pres_pct": 107.7,
+        "phys_pct": 46.2
+      },
+      "E1": {
+        "pres_pct": 123.1,
+        "phys_pct": 61.5
+      },
+      "E6": {
+        "pres_pct": 138.5,
+        "phys_pct": 76.9
+      }
+    },
+    "HLA-DRB3*02:02": {
+      "G0": {
+        "pres_pct": 184.6,
+        "phys_pct": 153.9
+      },
+      "G1": {
+        "pres_pct": 184.6,
+        "phys_pct": 138.5
+      },
+      "G2": {
+        "pres_pct": 153.9,
+        "phys_pct": 153.9
+      },
+      "G3": {
+        "pres_pct": 184.6,
+        "phys_pct": 153.9
+      },
+      "G4": {
+        "pres_pct": 92.3,
+        "phys_pct": 76.9
+      },
+      "E1": {
+        "pres_pct": 184.6,
+        "phys_pct": 76.9
+      },
+      "E6": {
+        "pres_pct": 200.0,
+        "phys_pct": 153.9
+      }
+    },
+    "HLA-DPA1*02:01/DPB1*01:01": {
+      "G0": {
+        "pres_pct": 0.0,
+        "phys_pct": 0.0
+      },
+      "G1": {
+        "pres_pct": 0.0,
+        "phys_pct": 0.0
+      },
+      "G2": {
+        "pres_pct": 0.0,
+        "phys_pct": 0.0
+      },
+      "G3": {
+        "pres_pct": 15.4,
+        "phys_pct": 15.4
+      },
+      "G4": {
+        "pres_pct": 0.0,
+        "phys_pct": 0.0
+      },
+      "E1": {
+        "pres_pct": 0.0,
+        "phys_pct": 15.4
+      },
+      "E6": {
+        "pres_pct": 15.4,
+        "phys_pct": 0.0
+      }
+    }
+  }
+}

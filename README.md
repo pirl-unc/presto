@@ -1,126 +1,123 @@
 # Presto
 
-Unified immunoinformatics for pMHC presentation and T-cell recognition.
+One shared 6-stage causal observation model (`Presto` / `PrestoConfig`, `model_version="9.0"`) for MHC
+class-I/class-II affinity, stability, processing, presentation, mass-spectrometry
+physics, and TCR/NK recognition, trained directly on a verified Hitlist v2 release.
 
 ## Installation
 
-Install a wheel from this repository's [GitHub releases](https://github.com/pirl-unc/presto/releases).
-The PyPI name `presto` belongs to the unrelated Immcantation repertoire toolkit;
-use a separate environment for these projects. For the 0.1.1 release:
+Presto 0.2.0 requires Python 3.11 or newer. Use the wheel and its SHA-256
+checksum from [GitHub Releases](https://github.com/pirl-unc/presto/releases).
+The PyPI name `presto` belongs to a different project. The wheel includes the
+software and packaged resources. Training data and checkpoint weights are separate.
+For checkpoint reports, supply the pinned validation reference file with
+`--sota-json` to `scripts/eval_v16_disjoint_checkpoints.py`. Averages require
+all reference values for the corresponding panel set.
+
+For development with Hitlist v20+ (schema 12), install from this checkout.
+The requirements file pins the public Hitlist source revision while the required
+version is unavailable on PyPI.
 
 ```bash
-python -m pip install https://github.com/pirl-unc/presto/releases/download/v0.1.1/presto-0.1.1-py3-none-any.whl
+python -m pip install -r requirements-ci.txt -e '.[hitlist,dev]'
+presto --help
+presto train --help
+python -c 'import presto; print(presto.__file__, presto.__version__)'
 ```
 
-Release artifacts are built after CI runs `./lint.sh` and `./test.sh`. CI installs
-the wheel outside the checkout to verify packaged B2M resources and the bulk
-loader's missing-label masks. Publish the wheel and source archive from the
-successful merged-main run, together with their SHA-256 hashes and source commit.
-The source archive builds the tested wheel; no training datasets or model weights
-are included. A software release does not certify the training data or model quality.
+### Upgrading from 0.1.x
 
-CI cancels superseded updates within the same pull request or feature-branch push.
-PR and push checks have separate groups, and both final-head validations gate merge.
-Each main-push and immutable-tag run has its own protected group, so neither running
-nor pending release validation can be displaced by a later update. Distribution
-still requires successful checks on the exact merged-main commit.
+Presto 0.2.0 raises the minimum Python version from 3.9 to 3.11.
+The model API version remains 9.0. The legacy `presto.models.pmhc`,
+`presto.models.heads` and `presto.models.affinity` modules have been removed.
+Review any direct imports before upgrading. The current public interface
+exposes `Presto` and `PrestoConfig` from `presto.models`.
+
+Historical validation summaries preserve the scores originally reported.
+A sealed test split alone cannot establish separation from training. Check
+the underlying observation identities and sample counts before interpreting
+a result as performance on unseen pairs.
+
+### Publishing a release
+
+Bump `__version__` in `__init__.py` on the feature branch. Verify the version,
+lint, tests, and installed wheel. Wait for the pull request and feature push
+checks on the final head before merging. After a successful merged-main CI run,
+publish its exact wheel and source distribution to GitHub Releases. Include
+both SHA-256 checksums and the full merged commit ID in the release notes.
 
 ## Quickstart
 
-```bash
-python -m presto --help
-python -m presto data list
-python -m presto train unified --data-dir ./data --epochs 5 --checkpoint presto.pt
-python -m presto predict presentation --checkpoint presto.pt --peptide SIINFEKL --allele HLA-A*02:01
-```
-
-## Canonical Docs
-
-- Single authoritative input/output design: [model I/O contract](docs/model_io_contract.md)
-- Current architecture guide: [design](docs/design.md)
-- Assay policy summary: [assay modeling](docs/assay_modeling_contract.md)
-- Assay source inventory and supervision map: `docs/assay_learning_scheme.md`
-- Training and batch construction spec: `docs/training_spec.md`
-- CLI usage: `docs/cli.md`
-- Repo inventory and retention guide: [repo inventory](docs/repo_inventory.md)
-- Implementation status audit: `TODO.md`
-
-## Repo At A Glance
-
-What is intentionally committed:
-- source code, tests, and canonical docs
-- compact reusable reference data under `data/`
-- experiment history under `experiments/`
-
-What is intentionally local-only and ignored:
-- `artifacts/`
-- `modal_runs/`
-- large regenerable derived datasets such as `data/merged_deduped.tsv`
-- transient launch logs and caches
-
-## Canonical Assay Rule
-
-Presto uses sequence-only encoding with scoped downstream biological context.
-APC state, interventions and cytokines are allowed biological inputs. Presenting
-MHC and repertoire-selection MHC, and APC/MHC/TCR/repertoire/antigen species,
-are distinct roles. Assay identity only selects fixed output tracks and losses.
-
-The full role-specific schema is not implemented yet. The
-[I/O contract](docs/model_io_contract.md) separates target design, actual outputs
-and remaining gaps; [issue #46](https://github.com/pirl-unc/presto/issues/46)
-tracks implementation. Receptor evidence is currently pMHC-only, not matching
-against a supplied TCR.
-
-## Mouse MHC Overlay (IMGT + UniProt, Provenance Tracked)
-
-Build a mouse MHC sequence overlay into `data/ipd_mhc/`:
+Point Presto at a local Hitlist v20+ release directory (`manifest.json` + star-schema
+Parquet tables, keeping canonical `TEST` sealed), run local preflight verification
+first (zero compute launched), then train with one of the size presets
+(`XS`, `S`, `M`, `L`, `XL`):
 
 ```bash
-python -m presto data mhc-index mouse-overlay --datadir ./data
-python -m presto data mhc-index refresh --datadir ./data
+# 1. Verify Hitlist release checksums, split protection, and resolved config locally
+presto train \
+  --hitlist-export-dir /path/to/hitlist/v20 \
+  --size-preset M \
+  --steps 1000 \
+  --comparison-panels none \
+  --preflight
+
+# 2. Train in-process (--backend local) or via Modal/runplz (--backend remote)
+presto train \
+  --hitlist-export-dir /path/to/hitlist/v20 \
+  --run-name my_v20_run \
+  --size-preset M \
+  --steps 1000 \
+  --seed 42 \
+  --comparison-panels none \
+  --backend local
 ```
 
-Outputs:
-- `data/ipd_mhc/mouse_uniprot_overlay.csv`: per-protein provenance catalog
-- `data/ipd_mhc/mouse_uniprot_overlay.fasta`: selected allele-sequence overlay
+Optional external historical comparison bundles (Part B proteome decoys, isolated
+affinity/half-life/T-cell validation Parquets, cross-species panels) are separated
+from the standalone Hitlist v20 contract via `--comparison-panels {none,auto,historical}`
+(or a comma-separated subset). Checkpoints save the fully resolved `PrestoConfig`,
+`TrainConfig`, continuation fingerprint, optimizer/EMA/scaler state, and exact
+sampler state. Use `--resume-from /path/to/last.pt` to continue the same run
+with the original `--steps` budget. The budget determines the training schedule
+and run ID. To change it, use `--warm-start-from /path/to/last.pt` to start a
+new schedule with the saved weights and a fresh optimizer and EMA.
 
-The catalog includes explicit source columns per emitted protein:
-- `imgt_source_url`
-- `uniprot_gene_query`
-- `uniprot_accession`
-- `uniprot_record_url`
-- `allele_derivation_rule`
+### Python API (training config & inference)
 
-## Synthetic Negatives (Default: Enabled)
+Inference and programmatic configuration are Python-only APIs:
 
-Canonical unified training defaults enable all synthetic-negative categories.
+```python
+from presto.models import Presto, PrestoConfig
+from presto.training.train_config import TrainConfig
+from presto.inference import PrestoPredictor
 
-These are synthetic hypotheses, not measured negatives. In particular,
-`no_mhc_beta` currently deletes the second groove segment (class-I alpha2),
-not beta2m. Its assembly interpretation and missing-sequence priors are known
-design drift tracked in #46, not scientifically validated defaults.
+cfg = TrainConfig.preset("M", hitlist_export_dir="/path/to/hitlist/v20", steps=1000)
+model = Presto(cfg.model)
+predictor = PrestoPredictor.from_checkpoint("/path/to/last.pt")
+```
 
-| Category | Modes | Default control (unified) | Primary target effect |
-|---|---|---|---|
-| pMHC negatives | `peptide_scramble`, `peptide_random`, `mhc_scramble`, `mhc_random`, `no_mhc_alpha`, `no_mhc_beta` | `--synthetic-pmhc-negative-ratio 1.0` and `--synthetic-class-i-no-mhc-beta-negative-ratio 0.25` | Drive weak/non-binder supervision (`binding`/`affinity`) and low downstream presentation |
-| Elution negatives | `peptide_random_mhc_real`, `peptide_real_mhc_random`, `peptide_random_mhc_random`, plus data-conditional hard-pair negatives | Derived from `--synthetic-pmhc-negative-ratio` (`0.5x` scale) | Drive low elution/presentation for implausible peptide:MHC pairs |
-| Processing negatives | `flank_shuffle`, `peptide_scramble` | `--synthetic-processing-negative-ratio 0.5` | Drive low processing probability for corrupted cleavage/context inputs |
-| Cascade negatives | binding->elution, binding->tcell projection | Derived from `--synthetic-pmhc-negative-ratio` (`0.5x` each for elution/tcell) | Enforce biological cascade consistency across tasks |
+## Architecture and documentation
 
-Semantics:
-- `random` = de novo generation/sampling.
-- `scramble` = permutation of existing sequence content.
+- [Current workflow and interfaces](docs/current_workflow.md)
+- [CLI reference](docs/cli.md)
+- [Model and observation schema](docs/modular_model.md)
+- [Assay modeling contract](docs/assay_modeling_contract.md)
+- [Experiment workflow](experiments/EXPERIMENT_WORKFLOW.md)
 
-Reference: [training guide](docs/training_spec.md).
+Historical pre-V8 design notes and earlier corpus generations are retained under
+`docs/` and `experiments/` for provenance and explicitly labeled as archival.
 
 ## Development
 
 ```bash
-./develop.sh
-./lint.sh          # ruff check + ruff format --check
-ruff format .      # apply formatting (lint.sh only *checks* it)
+./lint.sh
 ./test.sh
+python -m build
+python scripts/check_wheel.py dist/*.whl
+mkdocs build --strict
 ```
 
-Verified bulk proteomics: see [scoped inputs](docs/scoped_proteomics.md) for the
-PXD013455 Python adapter, frozen source hashes, evidence classes and limitations.
+Active runtime code belongs in `models/`, `data/`, `training/`, `inference/`,
+`cli/`, and `scripts/`. Keep raw datasets, checkpoints, local build outputs, and
+caches out of source commits.

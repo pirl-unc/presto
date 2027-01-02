@@ -1,0 +1,55 @@
+{
+  "experiment_id": "2026-12-16_1120_antigravity_presto-v85e-progressive-wave11-colab",
+  "date": "2026-12-16",
+  "agent": "antigravity",
+  "planning_issue": "https://github.com/pirl-unc/presto/issues/218",
+  "upstream_hitlist_issue": "https://github.com/pirl-unc/hitlist/issues/1183",
+  "branch": "feat/v6-unified-causal-presto",
+  "test_accessed": false,
+  "use_thymic_tolerance": false,
+  "backend": "colab",
+  "requested_gpu": "T4",
+  "colab_high_mem": true,
+  "amp_mode": "fp16+GradScaler on T4; bf16 on L4/A100/H100",
+  "model": {
+    "arch_variant": "v8_poly_grid_geom_attn__add_proj",
+    "size_preset": "M_5.3M",
+    "params_approx": 11900000,
+    "zero_sidecars": true,
+    "q5_4way_coreceptor_and_localized_tcr": true
+  },
+  "arms": {
+    "progressive": {
+      "run_name": "V85e_progressive_wave11_s42",
+      "progressive_curriculum": true,
+      "stage1b_mhc_weight": 0.0,
+      "stage_fracs": [0.05, 0.17, 0.54, 0.12, 0.12],
+      "q14_anchor_lr_scale_stage3_plus": 0.2
+    },
+    "joint": {
+      "run_name": "V85d_joint_wave11_s42",
+      "progressive_curriculum": false
+    }
+  },
+  "data_contract": {
+    "corpus_base": "hitlist281_plus_bulk4enz_plus_quantapc2109_plus_wave9b_q1",
+    "wave10_shards": true,
+    "wave11_dia_dda_shards": true,
+    "wave11_volume_dir": "2026-12-16_wave11-dia-dda-intensity",
+    "stability_quarantine": "1014192/1014194 rank-only",
+    "crystal_registers": "151 PDB crystal registers (core_align_weight=0.12)",
+    "otf_decoys": "85% parent-length-matched, k_hard 0->8 (hard_pool_size=64)"
+  },
+  "training": {
+    "steps": 3000,
+    "batch_size": 256,
+    "lr": 0.0003,
+    "warmup_steps": 200,
+    "eval_every_steps": 500,
+    "seed": 42,
+    "protected_core_famo": true,
+    "allele_swap_weight": 0.12,
+    "coreceptor_swap_weight": 0.08,
+    "tcr_infonce_weight": 0.15
+  }
+}

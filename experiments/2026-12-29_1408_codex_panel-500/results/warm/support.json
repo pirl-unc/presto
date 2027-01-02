@@ -1,0 +1,20 @@
+{
+  "II_bounds_or_unspecified": 14226,
+  "II_exact": 2798,
+  "II_limits_or_ineligible": 2997,
+  "II_other_mhc": 143,
+  "II_panel_cells": 1555,
+  "II_panels": 480,
+  "II_studies": 14,
+  "I_bounds_or_unspecified": 3311,
+  "I_exact": 8891,
+  "I_limits_or_ineligible": 1523,
+  "I_other_mhc": 868,
+  "I_panel_cells": 6445,
+  "I_panels": 46,
+  "I_repeated_cells": 154,
+  "I_studies": 5,
+  "array_discordant": 4338,
+  "array_pairs": 6,
+  "nonclassical_bounds_or_unspecified": 82
+}

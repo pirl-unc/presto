@@ -1,0 +1,44 @@
+{
+  "experiment_id": "2026-12-14_1625_antigravity_presto-v8-fullscale-wave10",
+  "agent": "antigravity",
+  "branch": "feat/v6-unified-causal-presto",
+  "backend": "modal",
+  "mode": "detached",
+  "requested_gpu": "H100!",
+  "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+  "env_overrides": {
+    "PRESTO_BACKEND": "modal",
+    "PRESTO_GPU": "H100!",
+    "PRESTO_MODAL_GPU": "H100!",
+    "PRESTO_MOUNT_VOLUME": "1",
+    "MODAL_IMAGE_BUILDER_VERSION": "2025.06"
+  },
+  "arms": {
+    "v8_add_proj": {
+      "run_name": "V8_add_proj_wave10_M",
+      "arch_variant": "v8_add_proj",
+      "size_preset": "M_5.3M",
+      "steps": 3000,
+      "lr": 0.00035,
+      "batch_size": 256,
+      "seed": 42,
+      "modal_app_id": "ap-e7NtZpam17uX28WBmw02qa",
+      "modal_call_id": "fc-01M9VMJW1P8XCCMSCWZZHJ7TN6",
+      "outputs_dir": "modal_runs/2026-12-14_presto-v8_add_proj_M_3k_h100"
+    },
+    "v8_hadamard_proj": {
+      "run_name": "V8_hadamard_proj_wave10_M",
+      "arch_variant": "v8_hadamard_proj",
+      "size_preset": "M_5.3M",
+      "steps": 3000,
+      "lr": 0.00035,
+      "batch_size": 256,
+      "seed": 42,
+      "modal_app_id": "ap-TWOLz5owH6AkIVBwiTS2wJ",
+      "modal_call_id": "fc-01M9VMJV2HX6H99AC1S9NXPH3Z",
+      "outputs_dir": "modal_runs/2026-12-14_presto-v8_hadamard_proj_M_3k_h100"
+    }
+  },
+  "test_accessed": false,
+  "use_thymic_tolerance": false
+}

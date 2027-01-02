@@ -1,0 +1,66 @@
+{
+  "step0_within_class_i_allele_probe": {
+    "pocket_extractor": {"kd_al_std": 0.005, "kd_pep_std": 0.2772, "z_al_std": 0.005, "z_pep_std": 0.1394, "allele_to_pep_ratio": 0.036},
+    "direct_xattn": {"kd_al_std": 0.0222, "kd_pep_std": 0.3705, "z_al_std": 0.0042, "z_pep_std": 0.1258, "allele_to_pep_ratio": 0.034},
+    "pair_contact": {"kd_al_std": 0.0044, "kd_pep_std": 0.4531, "z_al_std": 0.0021, "z_pep_std": 0.1267, "allele_to_pep_ratio": 0.016},
+    "poly_grid": {"kd_al_std": 0.0991, "kd_pep_std": 0.6885, "z_al_std": 0.0357, "z_pep_std": 0.1717, "allele_to_pep_ratio": 0.208}
+  },
+  "sota_denominators": {
+    "ic50_i": 0.7794,
+    "ic50_ii": 0.7779,
+    "hl74_bigmhc": 0.41,
+    "hl74_nmpstab": 0.2903,
+    "ppv_i_99": 0.555,
+    "ppv_ii_99": 0.4333
+  },
+  "local_mps_100step_falsification": {
+    "G_poly_grid_v84_clean": {
+      "params": 1893885,
+      "ms_per_step": 3586.4,
+      "loss_elut_end": 0.6858,
+      "ic50_i_rad_sp": 0.2516,
+      "ic50_i_rad_pct": 32.3,
+      "ic50_ii_sp": 0.1799,
+      "ic50_ii_pct": 23.1,
+      "hl74_sp": 0.3773,
+      "hl74_pct_bigmhc": 92.0,
+      "hl74_pct_nmpstab": 130.0,
+      "part_b_i": {"phys": 0.0253, "pres": 0.0378, "ms": 0.0228},
+      "part_b_i_pres_pct": 6.8,
+      "part_b_ii": {"phys": 0.0, "pres": 0.0, "ms": 0.025},
+      "part_b_ii_pres_pct": 0.0
+    },
+    "G_poly_grid_v84_with_term_gate_and_core_conv": {
+      "params": 1934590,
+      "ms_per_step": 4109.6,
+      "loss_elut_end": 0.7854,
+      "ic50_i_rad_sp": 0.1997,
+      "ic50_i_rad_pct": 25.6,
+      "ic50_ii_sp": 0.241,
+      "ic50_ii_pct": 31.0,
+      "hl74_sp": 0.308,
+      "hl74_pct_bigmhc": 75.1,
+      "hl74_pct_nmpstab": 106.1,
+      "part_b_i": {"phys": 0.0203, "pres": 0.0219, "ms": 0.0153},
+      "part_b_i_pres_pct": 3.9,
+      "part_b_ii": {"phys": 0.0083, "pres": 0.0167, "ms": 0.0},
+      "part_b_ii_pres_pct": 3.9
+    },
+    "REF_v6_pocket_imgt58": {
+      "params": 1192325,
+      "ms_per_step": 4315.0,
+      "loss_elut_end": 0.8398,
+      "ic50_i_rad_sp": 0.1949,
+      "ic50_i_rad_pct": 25.0,
+      "ic50_ii_sp": 0.3432,
+      "ic50_ii_pct": 44.1,
+      "hl74_sp": 0.2779,
+      "hl74_pct_bigmhc": 67.8,
+      "hl74_pct_nmpstab": 95.7,
+      "part_b_i": {"phys": 0.0, "pres": 0.0, "ms": 0.0053},
+      "part_b_i_pres_pct": 0.0,
+      "part_b_ii": {"phys": 0.0, "pres": 0.0, "ms": 0.0167},
+      "part_b_ii_pres_pct": 0.0
+    }
+  }
+}

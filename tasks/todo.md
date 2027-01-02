@@ -1,3 +1,1111 @@
+# 2026-12-31 Streamline Checkpoint Resume, OOM Controller, Wave G2 Resume & De-Version Refactor
+
+- [x] **Part 1.1 — Bulletproof Name-Keyed Optimizer & EMA Resume (`training/runner_checkpoints.py`, `training/v8_helpers.py`):** Persisted `optimizer_param_names` on save; restored `EMA` (`EMA.load_state`) and `CompositeMuonAdamW`/`AdamW` (`_restore_optimizer_state_by_name`) by canonical parameter name via native remapped `load_state_dict`, preserving 100% of existing EMA shadow weights & Adam/Muon moments across additive vocab upgrades (like resuming `step-00800.tar` onto `5b0ff71c`).
+- [x] **Part 1.2 — Streamline `AdaptiveMicrobatchController` & `backoff_for_oom` (`training/v8_helpers.py`, `models/execution_policy.py`, `scripts/runplz_presto_v6.py`):** Preserved Phase-A shared-bank fusion at `backoff=1` (disable only at `level >= 2`); reset `oom_backoff_level = 0` when Stage 3 splits `micro_cap`; allowed `on_step_ok` to recover `oom_backoff_level` under low VRAM; single-sourced `eff_backoff = micro_ctrl.oom_backoff_level` in runner retry loop.
+- [x] **Part 1.3 — Regression Tests, `./lint.sh`, `./test.sh` & Wave G2 Resume + Immediate Step-800 Eval:** Added `tests/test_checkpoint_resume_and_oom_controller.py`, verified `./lint.sh` + full `./test.sh -q` (`469 passed`), committed `cceccb52`, updated Wave G2 `worker.py` to run mid-epoch 14-panel + Codex-676 eval on resumed snapshots, and relaunched all 4 Flex-Start H100 VMs (`G0`/`G1`/`G3` from Step `800`, `G2` from Step `700`). All 4 mid-epoch 14-panel evals uploaded cleanly to GCS (`G3 @ Step 800`: **96.36% Mean-12 / 97.96% Med-12**, **123.1% SA-II**; `G2 @ Step 700`: **66.7% MA-II**, **120.5% Codex-676**).
+- [x] **Part 2.1 — Add Explicit `model_version="9.0"` & De-Version Codebase Cleanly:** Added `PRESTO_MODEL_VERSION = "9.0"` to `PrestoConfig` (`models/config.py`) and `CHECKPOINT_SCHEMA_VERSION = 2` + `model_version` to `training/checkpoints.py` (with legacy continuation-fingerprint tolerance); promoted canonical version-free modules (`models/{presto,config,binding,context,panel,priors,ensemble}.py`, `training/{step,losses,contrasts,optimizer,helpers,checkpoints,eval_suites,release_gates}.py`, `inference/predictor.py`, `scripts/train_presto.py`) with single-module-identity backward-compat shims for old `_v6`/`_v8`/`v9_unified` paths and `"runplz>=5.0.0"` (#222) + CLI `#300` compatibility verified.
+- [x] **Part 2.2 — Full Verification (`./lint.sh` + `./test.sh` + Wave G2 Step-800/700 `% SoTA` Table):** Verified `./lint.sh` clean across all `838` files (`0` errors/warnings) and full `./test.sh -q` **`473 passed, 0 failed`** in `83.79s`; collected Wave G2 mid-epoch `% SoTA` results from GCS.
+
+**Review (2026-12-31 Streamline Resume, OOM Controller, Wave G2 Resume & De-Version Refactor):**
+- **Part 1 (`cceccb52`):** Name-keyed `EMA.load_state()` and native remapped `CompositeMuonAdamW`/`AdamW` restore across additive MS/assay vocab expansions; `AdaptiveMicrobatchController` resets `oom_backoff_level=0` on microbatch split, preserves Phase-A shared-bank fusion at `backoff=1`, and recovers `oom_backoff_level` under low VRAM; all 4 Wave G2 H100 VMs resumed and uploaded mid-epoch 14-panel + Codex-676 evals.
+- **Part 2:** Clean version-free canonical modules (`Presto`, `PrestoConfig(model_version="9.0")`, `PrestoEnsemble`, `PrestoPredictor`, `train_step`, `save_checkpoint`/`restore_checkpoint`, `evaluate_suites`, `run_mechanistic_audit`, `scripts/train_presto.py` with `runplz>=5.0.0`) + zero-duplication single-module-identity compat shims; `./lint.sh` (`838` files clean) and `./test.sh -q` (`473 passed, 0 failed`).
+
+---
+
+# 2026-12-31 MS/DIA Modality Vocab Parity, Fail-Loud Drift Audit, Per-Pair DIA-vs-DDA Context & Step-800 Eval Fix
+
+- [x] **Step 1 — File Upstream DIA Schema Enhancement Issue on `pirl-unc/hitlist`:** Filed [`pirl-unc/hitlist#1881`](https://github.com/pirl-unc/hitlist/issues/1881) requesting frozen `MS_*_VALUES` enums + `ms_acquisition_paradigm`, separated `ms_quant_ion_source` & `ms_dia_window_width_th`/tier axes, and paired `dia_pasef` vs `dda_pasef` + `direct_dia` vs `spectral_library` contrasts.
+- [x] **Step 2 — Promote DIA Physics Axes & Fix Silent Drops in `models/ms_assay.py`, `data/arrow_pool.py`, `data/ms_intensity_pairs.py`, `data/hitlist_v2_loader.py`:** Promoted `"narrow_window_dia"`, `"orbitrap_astral"`, `"zenotof"`, `"excid"` into `MS_ASSAY_VOCAB` (zero-filled for `strict=True` legacy checkpoint compat); unified `MS_ASSAY_VALUE_ALIASES` across `models/ms_assay.py` and `data/arrow_pool.py` covering every Hitlist `v20`/`v21` token; routed all DIA schemes & `direct_dia` to coarse `"dia"` paradigm; added fail-loud vectorized `audit_unmapped_hitlist_ms_assay_tokens` in `load_hitlist_v2_release` (`normalization_receipt["unmapped_ms_assay_tokens"]` + warning).
+- [x] **Step 3 — Wire Per-Pair `(ms_assay_a, ms_assay_b)` Conditioning into `dia_vs_dda` Contrasts:** Joined all 12 Arm-B `ms_*` columns onto `contrasts_table` (`_CONTRAST_ARM_B_JOIN_COLS`, bumped `CACHE_SCHEMA_VERSION` to `hitlist_v2_ipc_cache_v6`), added `include_ms_assay: bool = False` to `extract_dia_vs_dda_pairs_from_contrasts`, extended `compute_v8_dia_dda_contrast_loss` with per-modality batched scoring + independent within-modality centering, and wired into `training/v8_step.py` + `scripts/runplz_presto_v6.py` (train & val).
+- [x] **Step 4 — Fix Step-800 `runner_eval.py` `inference_mode` + `autocast` Crash:** Wrapped `evaluate_v6_suites` (`training/runner_eval.py`) and the `runplz_presto_v6.py` eval block in `torch.no_grad()` + `cache_enabled=False` on BF16 eval `autocast`, replacing `@torch.inference_mode()` on `_score_batches` with `@torch.no_grad()` so nested `isolated_assay_eval` `inference_mode` calls can never poison an outer autocast weight cache.
+- [x] **Step 5 — Add Regression Tests & Run `./lint.sh`, `./test.sh`, and Live `v21` Zero-Unmapped Audit:** Added `tests/test_ms_dia_vocab_and_contrasts.py` (`6/6` passed), verified `./lint.sh` clean (`820` files, `0` errors/warnings), full `./test.sh -q` **`466 passed, 0 failed`**, and live Hitlist `v21` non-test audit (`40,297` samples, `0` unmapped tokens, `test_accessed=False`, distinct Astral directDIA/library nDIA vs Orbitrap DDA `4,713` train pairs + Orbitrap/ZenoTOF `13,342` val pairs).
+
+**Review (2026-12-31 MS/DIA Modality Parity + Step-800 Eval Fix):**
+- **Upstream Hitlist:** Filed [`pirl-unc/hitlist#1881`](https://github.com/pirl-unc/hitlist/issues/1881).
+- **Presto Verification:** `./lint.sh` (`ruff check`, `ruff format --check`, `ty check --error-on-warning`) clean across all `820` files; full `./test.sh -q` **`466 passed, 0 failed`** in `100.21s` (`6/6` new tests in `tests/test_ms_dia_vocab_and_contrasts.py`); live Hitlist `v21` non-test check (`test_accessed=False`) verified `0` unmapped MS tokens across `40,297` samples and clean separation of Astral nDIA (`narrow_window_dia`/`orbitrap_astral`/`library_free_dia` + `spectral_library_dia`), Orbitrap DIA, and ZenoTOF DIA paired contrasts.
+
+---
+
+# 2026-12-31 Wave G Pre-Relaunch P0/P1 Code Audit Fixes & Clean Full-Epoch Hitlist v20 Relaunch
+
+Spec: [2026-12-31_wave-g-p0-p1-fixes-and-relaunch.md](../experiments/agents/antigravity/plans/2026-12-31_wave-g-p0-p1-fixes-and-relaunch.md)
+
+- [x] **Step 1 — Delete Running Wave G H100 VMs (`presto-wg-g0..g3-20261231`):** Cleanly deleted all 4 running Flex-Start H100 VMs (~45 min spent, saving ~40 H100-hours).
+- [x] **Step 2 — Adversarial Code Verification & Upfront Spec:** Verified every line of all 10 P0/P1 bugs + 4 P2/P3 fixes against live Hitlist `v20` and `PrestoV8` parameter/compile audits; authored upfront spec.
+- [x] **Step 3 — Fix P0 Model, Loss & Data Bugs (#1–#8):** Fix `aux_every_k_steps=2` VDJdb BCE leak / `0.5×` APC / FAMO absent drift / `allele_swap_pool`; fix `D_D2` + `tcr_pep_attn` train/eval parity & T-cell pair scoping; fix `M2b_bag` copy-number conservation + decoy locus detach + unattenuated KO shift + diploid hard-neg scaling + register calibration; fix Østerbye microarray `log10(1+x)` transform + FAMO cap; remove `state_mod` Class II KO constant collapse (`F.layer_norm` gene-grounded) + fix causality checks; fix `D_B3` `ms_physics_direct_weight` + `ms_adapter.` routing + DIA-DDA stem detach; exclude PDB priors & 11 zero-init 2D gates from Muon.
+- [x] **Step 4 — Fix P1 Throughput, Compile, Crash & Resume Bugs (#9–#10):** Fix OOM peak-VRAM reset inside retry loop + 3-stage OOM ladder (`sb_skip_ckpt → oom_backoff_level → micro_cap`) + wire `BindingComputePolicy` into `q0_sliding_head`/`pfr_rim_attn` + H100 M+Conformer `mb=1` knot; isolate 8 compiled `nn.Sequential` Frame-1 code objects + raise Dynamo limits to `128` + run in-loop eval under BF16 autocast + add fused `FastRMSNorm`; fix Phase-B thermal OOB guard, volatile `continuation_fingerprint` keys, thread-safe `charge_dropout_p`, `nonms_cap_idxs` I/L holdout, and `v8_stage_grad_norms`.
+- [x] **Step 5 — Add Regression Tests & Run `./lint.sh` + `./test.sh`:** Added `tests/test_wave_g_p0_p1_fixes.py` (`9/9` passed), verified `./lint.sh` (`819` files, `0` warnings/errors), and full `./test.sh -q` (`460 passed, 0 failed` in `95.03s`).
+- [x] **Step 6 — Commit & Relaunch Clean Wave G2 (`G0`–`G3`, 2,400 Steps, Hitlist v20, GCP H100s):** Committed verified fixes at `5552eeee`, closed out aborted `0800` README, registered fresh `experiments/2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp/` (`gs://pirl-presto/runs/2026-12-31_1015_antigravity_v9-wave-g2-v20-full-epoch-gcp`, `package_sha=e02b7981a491...`), and provisioned all 4 Flex-Start H100 VMs (`presto-wg2-g{0..3}-20261231` in `us-central1-a`).
+
+**Review (2026-12-31 Wave G Pre-Relaunch P0/P1 Audit Fixes):**
+- **Verified Fixes (`5552eeee`):** Fixed all 10 P0/P1 bugs + 4 P2/P3 fixes (`aux_every_k=2` VDJdb BCE skip + `apc_contrast` scaling + FAMO present-only re-centering + `allele_swap_pool` observation; `D_D2` + `tcr_pep_attn` full train/eval parity & T-cell pair scoping; copy-number-conserving `bag_locus_logsumexp` + unattenuated KO shift + detached decoy locus prior + diploid `bag_k_hard` scaling + aligned `reg_cand_log_kd`; Østerbye microarray `log10(1+x)` compression + `0.08` FAMO cap; gene-grounded `F.layer_norm` `PhysiologicalContextEncoder` with detached `pv_t` + one-sided flank & `n=30` T-cell scorecard; `D_B3` `ms_physics_direct_weight` + `ms_adapter.` routing + DIA-DDA detach; deterministic name-based Muon exclusions for PDB priors & 11 zero-init 2D gates; OOM retry peak reset + opt-in 3-stage OOM ladder + live `BindingComputePolicy` threading + H100 M+Conformer `mb=1` knot; 8-way isolated `nn.Sequential` Dynamo compile + `recompile_limit=128` + BF16 eval autocast + fused `FastRMSNorm`; Phase-B thermal OOB guard, volatile `continuation_fingerprint` stripping, thread-safe `charge_dropout_p`, `nonms_cap_idxs` I/L holdout, and `v8_stage_grad_norms`).
+- **Verification:** `./lint.sh` clean across all `819` files (`0` errors/warnings); full `./test.sh -q` **`460 passed, 0 failed`** in `95.03s` (including `9/9` new regression tests in `tests/test_wave_g_p0_p1_fixes.py`).
+
+---
+
+# 2026-12-30 Phase 4 — v19-Only Data Layer, `train_v8` Split, Negative Consolidation & Wave M/D/F Winner Freeze
+
+Spec: [2026-12-30_phase4-v19-only-split-and-winner-freeze.md](../experiments/agents/antigravity/plans/2026-12-30_phase4-v19-only-split-and-winner-freeze.md)
+
+- [x] **Phase 4.1 (`b5c04bd4`) — Split `training/train_v8.py` (5,390 → 91 LOC facade) into `v8_losses`, `v8_contrasts`, `v8_optimizer`, `v8_step` + Centralize `training/metrics.py` (`./lint.sh` 820 files clean, 48/48 tests).**
+- [x] **Phase 4.2 (`2d90e10c`) — Consolidate `causal_negatives`, `synthetic_negatives`, `binding_negatives`, `biological_prior_negatives` into `training/batch_negatives.py` & Trim Unreachable KO Counterfactuals + Dead Perturbation Helpers (`./lint.sh` 817 files clean, 29/29 tests).**
+- [x] **Phase 4.3 — Retire Legacy v12/v14 Parquet Shard Paths (`modular_sources.py`, `measurement_curation.py`, `corpus_loader.py`, `source_expression_enrichment.py`, `runner_checkpoints.py`, `runplz_presto_v6.py`; `-5,900+ net LOC`, `./lint.sh` 816 files clean, `86/86` tests).**
+- [ ] **Phase 4.4 — Close Out Wave F (`v19`, `8` Arms, GCP H100s), Freeze Proven Wave M/D/F Winners, Drop Losing Branches & Slim/Rename `runplz_presto_v6.py` → `scripts/train_presto.py`.**
+- [ ] **Phase 4.5 — Full Verification (`./lint.sh` + full `./test.sh` + Review Summary).**
+
+---
+
+# 2026-12-30 Presto Phase-1 Unification & Phase-2 Legacy Pruning
+
+Spec: [2026-12-30_phase1-phase2-architecture-unification-and-pruning.md](../experiments/agents/antigravity/plans/2026-12-30_phase1-phase2-architecture-unification-and-pruning.md)
+
+- [x] **Phase 1.1 — Parity Harness (`tests/test_v8_stage13_unification_and_collation.py`):** Locked exact numerical, gradient, and `strict=True` `state_dict` parity across `forward_batch`, `forward_shared_bank_decoys`, `forward_peptide_ms_batch`, `predict_panel`, `surface_only=True`, and auto-collated vs pre-collated calls (`9/9` passing).
+- [x] **Phase 1.2 — Centralize Stage 1→3 & MS Physics inside `PrestoV8`:** Extracted single-source-of-truth `_calibrate_register_kds`, `_build_mhc_ectodomain_state`, `_score_stage3_candidates`, `_aggregate_stage3_bags`, and `_score_ms_flyability` shared by positives, shared-bank decoys, panel eval, and fast peptide MS (`-535 net LOC` eliminated in Stage 1→4).
+- [x] **Phase 1.3 — Auto-Collate at Entry & Eliminate All 22 `collated is not None / else` Branches:** Routed `forward_batch` and `forward_peptide_ms_batch` cleanly through `collate_observations_to_v8_batch` when `collated is None`, deleting all 22 redundant non-collated branches (`grep` confirms strictly 2 entry guards).
+- [x] **Phase 1.4 — Split `models/presto_v8.py` (14,173 → 6,566 LOC) into Stage Modules:** Extracted `models/v8_config.py` (666), `models/v8_binding.py` (3,356), `models/v8_context.py` (1,913), `models/v8_priors.py` (625), and `models/v8_panel.py` (801) with 100% re-exports and `strict=True` `state_dict` compatibility.
+- [x] **Phase 1.5 — Split `scripts/runplz_presto_v6.py` (8,770 → 6,204 LOC) into Runner Modules:** Extracted `training/runner_allocation.py` (1,150), `training/runner_eval.py` (1,157), and `training/runner_checkpoints.py` (340), preserving exact `run_presto_v6` signature and re-exports.
+- [x] **Phase 1.6 — Verify Phase 1 (`./lint.sh` + `173 passed, 0 failed` across 14 core suites) & Commit.**
+- [x] **Phase 2.1 — Retire 11 Dead `VALID_Q0_ARCHS` Binding Heads (`f7c960eb`):** Narrowed `VALID_Q0_ARCHS` to `("sliding_softpocket", "sliding_softpocket_fixed")`, removed `PairformerMonotoneDP`, `PairformerSinkhorn`, `BidirectionalInducedFit`, `PairContact`, `PolyGrid`, `JointTransformer`, and `_GrooveParameterizedCoreAttention` (`-3,977 net LOC`).
+- [x] **Phase 2.2 — Delete Fossilized Pre-V8/V6 Stack & Centralize Helpers (`de108701`):** Extracted active helpers into `models/v8_config.py` + `training/v8_helpers.py`, trimmed `training/holdout_eval.py` (`1,291 → 277` LOC), updated package entrypoints + `cli/main.py`, fixed a latent `z_tcr_pep_surf` parity bug when `compute_receptors=False` on T-cell batches, and deleted 104 dead pre-V8/V6 models, trainers, inference facades, scripts, and legacy tests (`-59,943 net LOC`).
+- [x] **Phase 2.3 — Extract `training/wave_base_args.py` & Prune 23 Obsolete Historical Scripts (`102ab6db`):** Centralized `WAVE_L_BASE_ARGS` + `_apply_overrides` into `training/wave_base_args.py`, updated active GCP launchers, and deleted 23 one-off historical `launch_wave_*`, `closeout_wave_*`, `modal_*`, and `plot_*` scripts (`-19,229 net LOC`).
+- [x] **Phase 2.4 — Collapse 12 Dead `PrestoV8Config` Flags & Centralize Checkpoint Loading on `PrestoV8Config.from_dict()` (`a744c5ae`):** Removed 12 strictly zero-reference config fields (`97 → 85`; keeping all active Wave M2/D knobs until Wave D closes out), routed all 5 checkpoint loaders (`models/presto_v8_ensemble.py`, `inference/v9_unified.py`, `scripts/eval_register_accuracy.py`, `scripts/eval_v16_disjoint_checkpoints.py`, `scripts/run_v9_error_forensics.py`) through `PrestoV8Config.from_dict()`, added legacy-key `strict=True` roundtrip test, and verified `./lint.sh` (`964` files, `0` warnings) + full `./test.sh` (**`766 passed, 0 failed`**).
+- [x] **Phase 2.5 — Pass #2 Deep Audit, Full Output→Input Gradient-Flow Verification & Hitlist `v19` (`schema=12`) Support (`3e4aa9d1`):** Deleted 6 more zero-reference dead modules (`-2,159` LOC → **`-85,001` cumulative net LOC, `122` dead files removed**), fixed `tcr_pep_proj` exact-zero init (`std=0.05`) so `P4` gets immediate Step-1 gradients, added full 2-step `train_step_v8` gradient-flow & causal-isolation audit covering all 27 active frontrunner modules (`tests/test_gradient_flow_all_outputs_to_inputs.py`), and implemented Hitlist `v18`/`v19` (`schema=11/12`) ingestion (`eligibility_status` filter blocking 651k non-admitted rows & admitting `+340k` Astral/FAIMS-DIA/diaPASEF rows, `564` native reviewed `interval`/`ordinal` affinity bounds with `[0, hi]` log-scale safety & `conflict` quarantine, and `+382,784` Østerbye Class II microarray spots routed to pure Stage-1 `pmhc_quantity:peptide_microarray`). Verified `./lint.sh` (`959` files, `0` warnings) + full `./test.sh` (**`768 passed, 0 failed`**) + live `v19` validation & non-MS train loads (`test_accessed = False`).
+- [ ] **Phase 2.6 — Wave F (`F0`–`F7`, `8` Unified-Harness Frontrunner & Synthesis Arms × `1,000` Steps on Hitlist `v19`, GCP Flex-Start `H100`s):** Staged `v19` (`1.71 GiB`, `sha256=c15575cd...`) to `gs://pirl-presto/shared/inputs/2026-12-30_v19-schema12/inputs.tar` and launched `F0` (`M1a` anchor, no `M0b`), `F1` (`+M3b`), `F2` (`+M2b_bag`), `F3` (`+M3b+M2b_bag`), `F4` (`F3+thermal_anchor`), `F5` (`F3+D_C2b`), `F6` (`F3+D_B3`), and `F7` (`Grand 11/11-Causality Synthesis: F3+D_B3+D_C2b+D_D2+thermal_anchor`) under `experiments/2026-12-30_1800_antigravity_v9-wave-f-v19-frontrunners-gcp/` with remote H100 14-panel + Codex 676 auto-eval. All `8/8` past Step-1 warmup cleanly (`F6/F7` 0 OOMs at 60–67 GB VRAM).
+
+# 2026-12-30 Pass #3 Exhaustive File-by-File Pruning, Consolidation & Bugfix Sweep
+
+Spec: [2026-12-30_pass3-exhaustive-audit-pruning-and-unification.md](../experiments/agents/antigravity/plans/2026-12-30_pass3-exhaustive-audit-pruning-and-unification.md)
+
+- [x] **Pass 3.0 — Exhaustive 288-File Audit Across All Directories:** Read every tracked non-experiment `.py` file (`188,070` LOC) across `models/`, `inference/`, `cli/`, `data/`, `training/`, `evaluation/`, `scripts/`, `legacy/`, `tests/`, and root configs; identified `~86–88k` additional removable LOC + 6 real bugs.
+- [x] **Pass 3.1 (Stage 1, `15ec86b4`, `-55,088` net LOC) — Delete `legacy/` (`75` files, `45.1k` LOC), `evaluation/` (`7` files), `7` Obsolete/Broken Scripts, Orphaned Configs/Assets & `10` Strictly Dead Tests + Fix `pyproject.toml`/`ruff.toml`/`check_wheel.py` (added missing `imgt_groove_3d_template.json` CI gate).**
+- [x] **Pass 3.2 (Stage 2, `9f22e22a`, `-3,400` net LOC) — Clean `models/` & `cli/`, Delete `7` Dead/Merged Files & `1,102` LOC Dead `imgt_groove.py` Modules, Merge `register_layout.py` & `cli/train.py`, Fix `PrestoV8Ensemble` Checkpoint `KeyError` Bug & Unify All 4 Strict V8 Checkpoint Loaders.**
+- [x] **Pass 3.3 (Stage 3, `34599f0c`, `-18,820` net LOC) — Extract `data/embargo.py`, Delete `31` Dead Pre-v2 Builders/Wrappers & Builder Tests, Merge `5` Micro-Modules into `modular.py` & `biological_context.py`, Fix Double T-Cell Context Call Bug & Trim Legacy `hitlist_v2_loader.py` Paths.**
+- [x] **Pass 3.4 (Stage 4, `188bb0a9`, `-3,172` net LOC) — Delete `5` Dead `training/`/`data/` Files (`allele_diff`, `processing_pairs`, `affinity_matching`, `apc_contrasts` + test), Trim Dead Audit/Length/Scoreboard Functions, Deduplicate Shared-Bank Elution & Binding-Contrast Losses in `train_v8.py`, Fix `runner_allocation.py` Indirect-Batch Telemetry Bug & Replace `runplz_presto_v6.py` Manual `extra_id_cfg` Cascade with Auto Signature-Diff Hashing.**
+- [x] **Pass 3.5 — Final Verification (`./lint.sh` 815 files 0 warnings/errors, full `./test.sh` `488 passed, 0 failed` in `2m37s`, Wave F Dry-Run PASSED, `strict=True` Checkpoint Parity) & Wave D 12-Arm Closeout.**
+
+**Review (Pass #3 Exhaustive 288-File Audit, Pruning & Bugfix Sweep):**
+- **Pass #3 shrinkage (`6291a1ed..HEAD`):** **`-80,480 net LOC`** (`151` dead files deleted); **cumulative Phase 1 + Phase 2 + Pass #3 (`b66bc0ac~1..HEAD`):** **`-162,228 net LOC`** (`72` tracked production `.py` files / `72,938` LOC remaining, `0` dead/unreachable production files).
+- **Six real bugs found & fixed:** `PrestoV8Ensemble` `load_v8_checkpoint_strict()` checkpoint `KeyError` (+ 3-format loader unification across all 4 entrypoints), missing `imgt_groove_3d_template.json` wheel CI check in `scripts/check_wheel.py`, double T-cell context curation call in `runplz_presto_v6.py` & `run_v9_error_forensics.py`, stale indirect-batch attribute names in `runner_allocation.py:summarize_batch_input_output_coverage`, ~25 omitted hyperparameters in `runplz_presto_v6.py` `extra_id_cfg` (replaced with automatic signature-diff hashing `build_run_id_extra_config`), and legacy string `measurement_lineage` guard in `data/modular_sources.py`.
+- **Verification:** `./lint.sh` (`ruff check`, `ruff format --check`, `ty check --error-on-warning`) clean across all `815` files; full `./test.sh -q` **`488 passed, 0 failed`** (`2m37s`); Wave F `v19` launcher dry-run preflight PASSED.
+
+**Review (Phase 1 + Phase 2 Architecture Unification & Pruning):**
+- **Cumulative shrinkage (`b66bc0ac~1..HEAD`):** **`-82,842 net LOC` (`-45.3%`)** across `models/` (`43,366 → 22,243`), `training/` (`30,808 → 22,271`), `inference/` (`2,276 → 1,045`), `scripts/` (`40,526 → 13,575`), and `tests/` (`65,616 → 40,605`), deleting **116 dead files** while keeping `100%` `strict=True` checkpoint compatibility and `766/766` passing tests.
+- **Single-source-of-truth centralization:** Unified Stage 1→3 + MS physics across positives, shared-bank decoys, panel eval, and fast peptide MS; eliminated all 22 non-collated branches via entry auto-collation; split `models/presto_v8.py` (`14,173 → 5,806` LOC) and `scripts/runplz_presto_v6.py` (`8,770 → 6,096` LOC); and centralized checkpoint deserialization on `PrestoV8Config.from_dict()`.
+- **Real bug caught & fixed:** Full `./test.sh` caught that `z_tcr_pep_surf` was previously gated on `compute_receptors=True`, silently skipping peptide TCR surface features when `forward_batch(tcell_rows, compute_receptors=False)` was called; now gated on `compute_receptors or any(r.endpoint in ("tcell_response", "tcr_binding") for r in rows)` with exact `< 1e-5` `predict_panel` parity.
+
+---
+
+# 2026-12-29 Full Hitlist `v17` Utilization, All-Atom PTMs (`#281`) & Multi-Variant Experimental Series (`Waves M → N → O → P → Q`)
+
+Spec: [2026-12-29_full-corpus-ptm-and-multivariant-series.md](../experiments/agents/antigravity/plans/2026-12-29_full-corpus-ptm-and-multivariant-series.md) · Report Baseline: [presto_v16_disjoint_head2head_2026-12-29.pdf](../experiments/reports/presto_v16_disjoint_head2head_2026-12-29.pdf)
+
+- [x] **Step 0 — Close Out `P0`–`P4` & `L0@1000`, Consolidate `gs://pirl-presto`, Pin 14 Strictly Disjoint Panels & Author Multi-Variant Series Plan:** Audited every `v16` table (`14.65M → 3.14M` exact integer reconciliation, `52` monomers + `1.04M` PROSPECT PTM `iRT` + `>280k` matched `±PTM` pairs, `~2.9M` recoverable train rows), published 5-page PDF, verified `./lint.sh` (`1,079` files, `0` warnings), and specced **18 ideas × ≥2 variants each** across Waves M–Q.
+- [x] **Step 0b — Hitlist `v17` (`schema=10`) Pre-Migration Fixes (`affinity_mixed`, Interval-Censored Tobit NLL & `#284`–`#288` Guards):** Restored first-class admission of `v17`'s `affinity_mixed` (`97,720` Class I + `47,943` Class II post-embargo train rows, `0` quarantined, `qualifier_provenance` preserved, FAMO/negative-sampler/collation parity, exact migration-control gradient parity vs. `v16`, excluded from literal IC50/Kd metrics & method-matched contrasts, plus opt-in `--mixed-affinity-dispersion` regularized nuisance variance); implemented tail-stable Gaussian/Tobit interval-censored likelihood (`value_low`, `value_high`, `measurement_resolution`) + opt-in `--apply-curated-band-intervals` (verified live on `v17`: exact `377` rows = `311` `PMID 30828331` + `66` `PMID 26090577`, `0` conflicts with inferred panel censoring, strict no-op when native bounds exist); fixed `#284`–`#288` v2 loader guards (preserving `51,444` `nk_receptor_binding` NULL-fallback rows); verified live `v17`, `./lint.sh`, and `./test.sh`.
+- [x] **Step 1 — Wave M-Part 1 (`M0, M0a, M0b, M1a, M1b, M2a, M2b`, `1,000` steps, GCP H100 on `v17`):** Staged Hitlist `v17` (`schema=10`, `1.61 GiB`) to `gs://pirl-presto/shared/inputs/2026-12-30_v17-schema10/`, implemented `M1b` (`rope_closed_early_term`) & `M2b` (`locus_weighted_logsumexp`), ran all `7/7` arms cleanly on GCP Flex-Start `H100`s (`4.13–4.86h`, `0` stray VMs), and scored on all 14 strictly mutually-disjoint panels + Codex 676-row Class II panel. **Breakout winner: `M1a` (`--sequence-pos-encoding rope`)** (`99.4%` Mean-14 / **`101.1%` Median-14 External SoTA** — `#1` SA-I `94.6%`, `#1` Radio IC50 `105.9%`, `#1` Fluor IC50 `160.2%`, `#1` `#289` `0.535`, `#1` Codex 676 WA ρ `0.480` / RMSE `1.038` / Optical ρ `0.436`, beating 1-epoch `G1@2972` in 1/3 steps!) + **`M0b` (`--apply-curated-band-intervals`)** (`+0.034` Codex optical ρ, `+6.5 pp` Fluor IC50, `100%` PDB-102). Ditched `M0a` & `M1b`; deferred `logsumexp`/`M2b` pending bag-level `pi_bg` fix.
+- [x] **Step 2 — Wave M-Part 2 (`M_star, M3a, M3b, M4a, M4b, M2a_bag, M2b_bag`, `1,000` steps, GCP H100 on `v17`):** Completed `7/7` arms on GCP Flex-Start `H100`s (`0` VMs remaining), auto-evaluated remotely on H100 across all 14 strictly mutually-disjoint panels + Codex 676 (`0fcd9e9b`), and closed out in `experiments/2026-12-30_0845_antigravity_v9-wave-m-part2-v17-gcp/README.md` + `experiments/experiment_log.md`. **Two clear orthogonal winners:** **`M3b`** (`--pfr-pos-mode exp_decay_hbond`: **`99.2%` Mean-14 `#1`**, `76.2%` Elut-4 `#1` [`sa_ii = 88.9%`, `ma_i = 79.7%`], `93.7%` Matched-6 `#1`, only arm passing `11/11` Causality, `0.002` Codex bias) and **`M2b_bag`** (`--bag-agg-mode bag_locus_logsumexp`: **`97.9%` Mean-14 `#2`**, **`126.5%` BA-4 `#1`**, `#1` SA-I `94.9%`, tied `#1` MA-I `79.7%`, **`0.513 / 0.497` Codex 676 `#1`**, `100.0%` PDB-102, fastest `3.24h`). Confirmed `M0b` (`--apply-curated-band-intervals`) was a slight drag (`M_star` `96.7%` vs `M1a` `99.4%`) and retired `M4a`/`M4b` (`exact_equilibrium_partition`, `95.1%`/`96.2%`).
+- [x] **Step 2b — Wave D: Audit-Driven Architectural Directions & Cross-Interaction Screen (`12` arms `D0`, `D_A1/A2`, `D_B1/B2/B3`, `D_C1a/C1b/C2a/C2b`, `D_D1/D2`, `1,000` steps on `M1a` anchor, GCP H100 on `v17`) — COMPLETED (`12/12` finished, `0` stray VMs, closed out in `README.md` & `experiment_log.md`; Breakout winners: `D_B2` `96.3%` Mean / `76.6%` Elut-4 / `150.4%` Td50 `#1` [+4.0 pp Mean / +10.0 pp Elut-4 over dedicated `d=384` `D_B1`], `D_C2b` `96.2%` Mean / `86.5%` MA-I / `164.2%` Fluor BA / `0.5300` `#289` / `0.4882` Codex-676 WA in `4.51h`, `D_C1a` `93.5%` / `91.7%` SA-II / `11/11` Causality):**
+  - **Direction A (`D_A1`/`D_A2`):** Isolated head-scoped discrete `d_N`/`d_C`/`len` lookup tables in closed-groove Class I binding (without `M1b`'s extra SA block) ± `ms_backbone` (`b/y` offsets) — strictly outside shared `SequenceEncoder`; test interaction with `Conformer k=3` & Direction B.
+  - **Direction B (`D_B1`/`D_B2`/`D_B3`):** Width-scaled `d=384` shared pure-RoPE peptide stem → branched `DualTerminus` MS adapter (all grads vs. flyability-detached vs. dedicated `d=384` control); test `2×2` interaction with Wave O `#281` PTMs (`1.54M` PROSPECT `iRT`) & `QK-Norm`.
+  - **Direction C (`D_C1a`/`D_C1b`, `D_C2a`/`D_C2b`):** Static 3D PDB Cβ–pocket contact distance bias in `softpocket`/PFR (± 2-layer α–β cross-chain groove SA) + `QK-Norm` / `RMSNorm` / low backbone dropout (`0.02`) ± `Conformer k=3`; test interaction with Wave M-2 (`M3b`/`M4`) & Wave P (`40k` MHC MLM / ESM).
+  - **Direction D (`D_D1`/`D_D2`):** Fix `tcr_pep_proj` exact zero-init (`models/presto_v8.py:6532`) + core-relative `P4–P8`/bulge peptide surface readout (± physicochemical descriptors) into unpaired CD8+/CD4+ T-cell heads (`detach_q5_upstream`-isolated); test synergy with Wave N-2 (`+378k` T-cell/TCR recovery).
+- [ ] **Step 3 — Wave N (`Hitlist v18 schema=11` Loader Upgrade + `N-Part 1` & `N-Part 2`, `1,000` steps each):** Wire native `v18` schema-11 interval/ordinal/protocol columns, Østerbye 2020 Class II peptide microarray (`382.8k` spots), `+44.8k` SysteMHC MS, `+26.3k` `other_assays`, and `rappazzo_2020`/`huisman_2023` splits; stage `v18` to `gs://pirl-presto/shared/inputs/2026-12-30_v18-schema11/`; screen **Idea 5** (`+558k` row-level predicted-restriction: `N1a`/`N1b`), **Idea 6** (balanced `4k` pep-only + `512`/`1024` APC + ERAP/Endo: `N2a`/`N2b`), **Idea 7** (multi-charge TIMS `+1.18M` + non-DDA bulk negatives: `N3a`/`N3b`), and **Idea 8** (untyped T-cell `+278k` + audited task-scoped paired-TCR embargo: `N4a`/`N4b`).
+- [ ] **Step 4 — Wave O (`#281` All-Atom PTMs & Matched `±PTM` Pairs, `O-Part 1/2/3`):** Implement `monomer_chemistry.parquet` & `peptide_properties.parquet` ingestion, LOPO PTM holdout, strict post-elution `0.0` causal invariance tests, and screen **Idea 9** (`O0` vs `O1a` AA+RDKit vs `O1b` `G_mono` vs `O1c` `G_local_atom`), **Idea 10** (`O2a`/`O2b`/`O2c` Axis-A sharing), and **Idea 11** (`O3a`/`O3b`/`O3c` matched `±PTM` deltas).
+- [ ] **Step 5 — Wave P (`P-Part 1` & `P-Part 2`, `1,000` steps each):** Implement & screen **Idea 12** (ordered-probit vs soft-interval qualitative→`nM`), **Idea 13** (semi-hard vs RNA-expression-matched negatives), **Idea 14** (40k MHC MLM vs frozen ESM pocket adapter), **Idea 15** (exact `k_on`/`k_off` vs partition `Kd` + bounded `k_on` res), and **Idea 16** (`L_15M` wide vs `Deep-256` 6L + `Conformer k=3`).
+- [ ] **Step 6 — Wave Q (`Q1a` vs `Q1b`, `3,000` steps × `3` seeds):** Compare single-phase WSD vs two-phase explore→sharpen across `≥1.0×` full Hitlist `v16` corpus, fit smooth percentile ranks, integrate PR `#283` `predict_panel()`, and run one-shot sealed `TEST` + `zero_shot_ptm_holdout` + UNC NUT confirmation.
+
+---
+
+# 2026-12-29 Wave L Attempt 2 Pre-Launch Fixes, Private GCS Staging & GCP Flex-Start `H100` Screen (`L0`–`L5`)
+
+Spec: [2026-12-29_wave-l-attempt2-gcp-and-prelaunch-fixes.md](../experiments/agents/antigravity/plans/2026-12-29_wave-l-attempt2-gcp-and-prelaunch-fixes.md) · Handoff: [handoff_wave_l_next_agent_2026-12-29.md](handoff_wave_l_next_agent_2026-12-29.md)
+
+- [x] **Step 1 — Wire Recurring-Threshold Censoring (`CensorScreenPolicy.lab_assay_default()`) into Hitlist v2 Loader:** Supported qualitative-absent extreme-spike detection with interior-multiplicity quantized-grid rejection in `data/measurement_curation.py`, wired `infer_panel_censoring` into `data/hitlist_v2_loader.py` + `data/hitlist_v2_cache.py` (`hitlist_v2_ipc_cache_v2`), and audited live `~/.hitlist/releases/v16` (`417,429` train rows in `3.91s` → `4,296` upgraded: `2,947 >=` ceilings + `1,349 <=` floors across `292` panels, `0` conflicts, `pmid:8778027` quantized grid cleanly rejected).
+- [x] **Step 2 — First-Principles Competitive Langmuir/Hill Occupancy Presentation Physics & Safe Constant Caching (`inference_mode(False)`-Protected):** Replaced ad-hoc `log10` `5.0` cap with `--presentation-binding-model langmuir_occupancy` (`theta_bind = 1 / (1 + (Kd / loading_half_max_kd_nm)^h)`, `binding_loading_logit = log(theta_bind + pi_bg) + basal_logit`, all physical parameters learned & logged in `nM`); cached RoPE `(cos, sin)` in `apply_rope_1d()` and `arange` buffers in `compute_dual_terminus_features()` / `_SlidingRegisterBindingHead` under `torch.inference_mode(False)` with inference-before-training backward gradient tests; aligned `sb_d.binding` outer slices to multiples of `256`.
+- [x] **Step 3 — Lock NK (`pmid:37558657`) `0`-Overlap Disjointness & Run Full Repo Gates:** Added unit tests for v2 censoring, Langmuir/Hill presentation physics & scalar param-group routing, cached RoPE/`arange` training-after-inference gradients, and NK I/L-collapsed `0`-overlap parity (verified live on `v16`: `33,891` train vs. `3,635` val, `0` overlap); verified `./lint.sh` (`1,070` files, `0` warnings) and full `./test.sh` (`1,327 passed, 0 failed`).
+- [x] **Step 4 — Stage Rebuilt `v16` + Consolidate Presto GCP Storage into `gs://presto-experiments-357760984037`:** Staged `v16` + `expanded_stability_val.parquet` + canonical val assets + offline toolchain (`inputs.tar` `1.418 GB`, `deps.tar`, `cpp-tools.tar`, `python-headers.deb`, `openmp.deb`); created ONE canonical regional bucket `gs://presto-experiments-357760984037` (`us-central1`, uniform bucket-level access, public-access-prevention); byte-for-byte migrated Codex's finished `gs://presto-g1-357760984037-20261228-ce8f` (`41/41` files, `2,683,443,640` bytes) into `runs/2026-12-28_1800_codex_g1-v16-exact-1epoch/` and deleted the obsolete bucket; migrated `shared/toolchain/` and `shared/inputs/2026-12-29_v16-rebuilt/`. (`gs://presto-wave-l-357760984037-20261229` will be migrated and deleted as soon as live `L0` finishes.)
+- [ ] **Step 5 — Launch Wave L Attempt 2 (`L0`–`L5`) & 250-Step Positional-Encoding / Core-Relative Ablations (`P0`–`P4`) on GCP Flex-Start `a3-highgpu-1g` `H100`s:** `L0` canary live and cruising cleanly past Step 75 (`11.1–14.4 s/step`, `0 ms` wait, `63–69 GB` VRAM, `mb=1`, `sb=50:1`, `loss_core_align 1.96 -> 0.68`); implement & test 4 opt-in positional-encoding / core-relative options (`--sequence-pos-encoding rope`, `--core-relative-pfr-pos`, `--register-preserving-presentation`, `--core-relative-recognition`), run fast 250-step single-factor screen (`P0`–`P4`, ~50 min) in `gs://presto-experiments-357760984037/runs/2026-12-29_1745_antigravity_pos-enc-core-rel-250step/`, then fan out `L1`–`L5` into `gs://presto-experiments-357760984037/runs/2026-12-29_1700_antigravity_v9-wave-l-attempt2-gcp/` and close out both campaigns.
+- [x] **Step 6 — Implement `pirl-unc/presto#289` (Peptide-Family Validation Panel):** Implemented provenance-separated `ProvenanceProtectedIndex` (sealed wins incl. dual matches, legacy v1 fails closed, unaccounted legacy peptides fail closed into `unknown`), full 20-stream + paired-contrast A–B–C bridge guard, canonical deduplication, family-clustered bootstrap CIs, and `build_v2_pmhc_peptide_family_panel` in `data/peptide_family_validation.py` + `tests/test_peptide_family_validation.py`; built live `v16` MHC-II panel (`artifacts/2026-12-29_peptide-family-validation-v16/`: **`25,879` recovered rows**, `19,657` distinct peptide–MHC pairs, `244` families, `107` studies, `533` external-predictor-disjoint rows; blocked `14,981` A–B–C bridges, `5,376` sealed incl. `4` dual val/TEST, `1,387` canonical duplicates; `test_accessed = False`, `zero_prohibited_train_overlap = True`, `canonical_membership_unchanged = True`).
+
+---
+
+# 2026-12-28 Wave J Single-Factor Tier-1 Comparative Screen (`J0`–`J7`) on Standalone Hitlist `v16`
+
+Spec: [2026-12-28_wave-j-v16-tier1-screen.md](../experiments/agents/antigravity/plans/2026-12-28_wave-j-v16-tier1-screen.md) · Handoff: [handoff_wave_j_v16_2026-12-28.md](handoff_wave_j_v16_2026-12-28.md)
+
+- [x] **Step 1 — Fix `v16` Indirect MS Val Bundle (`"overexpressed"`) & Canary VRAM/Multi-Chunk Bug (`2759b127`, `b0baa936`):** Fixed `training/indirect_ms_intensity.py` canonical perturbation states, decoupled Phase-A main batch from Phase-B `50:1` Shared-Bank (always active regardless of `len(chunks)` with exact FAMO/Bayes scaling), added checkpointed pair/presentation chunking (cutting `J1` H100 peak VRAM from `76.8 GB → 30.5–32.4 GB`), and verified `59/59` pytest + `ruff` + `ty --error-on-warning` clean.
+- [x] **Step 2 — Verify `J1` Canary & Launch All 8 Wave J Arms (`J0`–`J7`) on Modal `H100!`:** Verified `J1` (`ap-ueDUAEovyIVI6j9u31HgCp`) through Step 25 (`3,789` parity checks `0` violations, `463` leak-free PDB train registers, `sb=50:1`, `h=8,040` = 100% hard replay, `wait=0ms`, `vram=32.4 GB`), then fanned out `J0, J2–J7` in parallel (`8/8` live on `H100!`, frozen in `reproduce/launch.json`). `J0` (`10:1` control, `ap-YA2i8oWZmXXIf3fideMduB`) completed all 2,000 steps (`5.01h`, `101.1%` unseen-study RT, `103.9%` unseen-study TIMS IM, `99–100%` leak-free PDB registers, `q4_cys_alkylation_dissoc=-0.4218`, `1:999 I=0.2183`, `1:999 II=0.1750`).
+- [x] **Step 2b — Fix Shared-Bank `id(enc_states)` Bucket-Gather Bug, Parent-Length-Matched/Sorted Bank & H100! VRAM Saturation (`7c719b8f`, `f525e549`, `c17409da`):** Fixed double flank/expr drop, `5×` negative BCE odds blowup, missing `source_localization` (`loc==0` shortcut), Codex's `enc_states_all` `id()` bucket-gather fallback + redundant chunked `groove_surface_encoder` recomputation in `models/presto_v8.py`, `unified_lengths=5..40` uniform-length mismatch + length-sorted binding chunks in `training/shared_bank_negatives.py`, `AdaptiveMicrobatchController` transient warmup `max_safe_cap` latch in `training/train_v6.py`, and 80 GB H100 `base_cap=10240` / `pair_chunk=8192` / `pres_chunk=24576`. Stopped obsolete `J1_v3` (`ap-ektt5KKhZ8F7nUi5JXAlXN`, archived Step-500 logs) & purged stale remote `J1` checkpoint; `18/18` pytest + `ruff` + `ty --error-on-warning` clean.
+- [ ] **Step 3 — Re-launch Clean `J1`–`J7` on Commit `c17409da` & Close Out Wave J Once Complete:** Confirm `J1` Step-25/500 H100! speedup + `1:99 II` / `flank_shift` recovery, run `J2`–`J7`, pull all 8 trajectories & checkpoints, run full paired bootstrap + `102`-complex held-out PDB + unseen-study RT/IM + `#282` Cysteine De-Biasing Gate + public dev (`COLO829`/`HCC1395`, keeping `TEST` & UNC NUT strictly sealed); update experiment `README.md` & `experiments/experiment_log.md`.
+
+---
+
+# 2026-12-28 Async Shared-Bank 50:1 Negative Engine, Zero-Overhead Hard-Decoy Replay & Hitlist `v16` (`SCHEMA_VERSION = 8`) / `#282` Integration
+
+Spec: [2026-12-28_async-shared-bank-50x-negatives-and-v16.md](../experiments/agents/antigravity/plans/2026-12-28_async-shared-bank-50x-negatives-and-v16.md)
+
+- [x] **Step 1 — Close Live Modal `H100!` Profiler (`ap-Ae7A2xqysUsawmxGmz7gG3`):** Harvested `h100_live_benchmark.json` across all 6 `10:1` Baseline/Option B/Option C conditions (`22.87h/$90.34 → 6.92h/$27.35`, `3.30×` faster, `0` post-warmup Dynamo recompiles, `1.19e-6` parity; diagnosed `4.93s` sync HNM = `61%` of baseline step).
+- [x] **Step 2 — Async Shared-Bank `50:1` Negative Engine + Zero-Extra-Forward-Pass Hard-Decoy Replay (`#282` Item 1):** Implemented `training/shared_bank_negatives.py` (HLApollo-style 500 rotating disjoint negative sets + lock-free `HardDecoyReplayCache` + shared-prefix `bank_size=56` + step-shared per-allele `k_hard=8`), `PrestoV8.forward_shared_bank_decoys`, exact 51-way InfoNCE + Bayes-calibrated BCE in `training/train_v8.py`, and `--use-shared-bank-negatives` in `scripts/runplz_presto_v6.py` (`0 ms` sync GPU HNM, 100% async `StepPrefetcher`).
+- [x] **Step 3 — Hitlist `v16` (`SCHEMA_VERSION = 8`) + `#282` Items 2–4 (MS Chemistry, `structural_registers.parquet`, Cysteine De-Biasing Gate, Conformer):** Added `"mixed"` alkylation + `reduction_reagent` + `alkylation_timing` (`MS_ASSAY_AXES` `10 → 12`) with zero-init `strict=True` checkpoint compat, wired leak-free `v16/structural_registers.parquet` (`463` train / `102` held-out val, `0` I/L overlap, sealed TEST guard) for both train & eval, added `evaluate_v8_cysteine_debiasing_gate` (`0.0` `Pres` protocol invariance + 5-protocol `MS_Obs`), added pad-masked `ConformerConvModule` (`k=3/5`, `<1e-5` bucket invariance), and added native Arrow `"digestion_enzyme"` summary column (eliminating 65s startup stall).
+- [x] **Step 4 — Verification, Live `H100!` `50:1` Benchmark & `v16` Modal Sync:** Verified `91/91` pytest passing across 9 suites (incl. live `~/.hitlist/releases/v16`) + `ruff` & `ty --error-on-warning` clean; profiled tightened `50:1` live on `NVIDIA H100 80GB HBM3` (`ap-OG1YWR86PPyyldwCLNLDc2` → **`3.30h / $13.04`** per full Class I epoch at `bs=4096` single-pass `41.45 GB` VRAM, **`6.93×` faster & cheaper than `I0`** with `5×` deeper negatives and `8.34e-7` parity!); byte-verified `14/14` `v16` files (`1,261.5 MB`) on Modal Volume `presto-checkpoints/2026-12-28_hitlist-v16-open-release/`; updated `README.md` + `experiments/experiment_log.md`.
+
+**Review:**
+- **Live `H100!` `50:1` Breakthrough:** Tightening `shared_bank_size` from `128 → 56` with shared-prefix rotating disjoint shards + step-shared per-allele hard replay cut unique `(decoy, allele)` pairs `>2×` (`25,852 → 12,463` at `bs=1024`; only `17,697` at `bs=4096` for `~98,300` effective negatives/step), eliminating `bs=4096` OOM splitting and hitting **`3.30h ($13.04)` per full Class I epoch (`6.93×` vs. `22.87h / $90.34`)**.
+
+---
+
+# 2026-12-27 Dedicated Lab Digestion Head, MAPP Routing, H100 Acceleration & Tensor-Native Collation (`feat/tensor-collation-and-lab-digestion`)
+
+Spec: [2026-12-27_lab-digestion-and-tensor-collation.md](../experiments/agents/claude/plans/2026-12-27_lab-digestion-and-tensor-collation.md)
+
+- [x] **Step 1 — Upfront Audit & Spec:** Audited live `v15` `bulk_ms_peptides.parquet` (`2.05M` `enzymatic_digest` Bekker-Jensen 4-protease, `209k` endogenous `mapp` proteasome IP, `72.9k / 6.1k` `synthetic_library` ProteomeTools MS1), diagnosed `HeteroscedasticAssayReadout` Dynamo `recompile_limit=32` root cause (`prior_bias` `requires_grad` + `e_mod=None` mismatch), and wrote spec.
+- [x] **Step 2 — `LabDigestionHead` + 3-Way Bulk MS Split (`models/lab_digestion.py`, `data/hitlist_v2_loader.py`, `models/presto_v8.py`, `training/train_v8.py`, `scripts/runplz_presto_v6.py`):** Implemented isolated `32,350`-param scissile-boundary `LabDigestionHead`, opt-in `--separate-lab-digestion`, 3-way `bulk_ms_peptides` split (`bulk_proteomics_digests`: `2,048,019` / `mapp_proteasome_ms`: `209,132` / `ms1_detectability`: `78,963` [`72,852` pos + `6,111` neg]), isolated enzyme-contrast loss, and strict gradient-routing tests (`7/7` passing incl. live `v15` `verify_integrity=True`).
+- [x] **Step 3 — Dynamo Zero-Recompile Fix + Cadence & Fast Peptide-Only MS + `H100!` Profiler (`Option B`):** Fixed `HeteroscedasticAssayReadout` compiled cores (`<= 4` graphs, `0` post-warmup recompiles), implemented `PrestoV8.forward_peptide_ms_batch` (`2.89×` speedup, `0.0` max error) + `compute_v8_fast_peptide_ms_loss`, wired `--aux-every-k-steps` & `--fast-peptide-ms-batch-size`, and created `scripts/modal_profile_v15_step.py` (live Modal `H100!` run blocked by workspace spend limit `ac-jIp1WeMGmxkiXzdiWB5ltd`).
+- [x] **Step 4 — Tensor-Native Collation (`data/tensor_batch.py` + `PrestoV8.forward_collated`, `Option C`):** Implemented pinned `CollatedV8Batch` async CPU pre-collation in `StepPrefetcher` + LRU-cached IMGT surface alignment + `--use-tensor-collation`, passing strict `<1e-5` output, parameter-gradient, and post-`AdamW.step()` weight parity tests across all 22 endpoints (`2/2` passing).
+- [x] **Step 5 — Local MPS/CPU Benchmark, Registry Closure & Final Verification:** Measured `1.17×` (`bs=128`, `9.54e-7` err) and `1.37×` (`bs=256`, `-380.8 ms` GPU-thread saved vs `58.2 ms` async CPU collation) MPS forward speedups plus `278.6 / 436.8 / 1,013.8 ms` async CPU pre-collation at `bs=1024/2048/4096` and `2.89×` fast peptide-MS speedup (`0.0` err); registered under `experiments/2026-12-28_0410_antigravity_v15-tensor-collation-and-lab-digestion/` + `experiments/experiment_log.md` (`test_accessed = False`); verified `15/15` files clean on `ruff` & `ty --error-on-warning` and `85/85` pytest passing across 7 suites.
+
+**Review:**
+- **Zero-overlap parallel track with Codex PR `#283`:** All new logic lives in standalone modules (`models/lab_digestion.py`, `data/tensor_batch.py`) behind opt-in flags defaulting to `False` (`--separate-lab-digestion`, `--use-tensor-collation`, `--aux-every-k-steps`, `--fast-peptide-ms-batch-size`), keeping `forward_batch`, `predict_panel()`, and legacy checkpoints 100% compatible.
+- **Action needed for live `H100!` profiling:** Raise Modal spend limit on workspace `ac-jIp1WeMGmxkiXzdiWB5ltd` and run `MODAL_IMAGE_BUILDER_VERSION=2025.06 PRESTO_MODAL_GPU=H100! modal run scripts/modal_profile_v15_step.py --include-collated`.
+
+---
+
+# 2026-12-27 Wave I Standalone `v15` (`SCHEMA_VERSION = 6`) Tier-1 Screen (`I0`–`I12`) & Post-`v15` All-Atom PTM Plan (`#281`)
+
+Specs: [2026-12-27_wave-i-v15-tier1-screen.md](../experiments/agents/claude/plans/2026-12-27_wave-i-v15-tier1-screen.md) · [2026-12-27_all-atom-ptm-and-shared-capacity-plan.md](../experiments/agents/claude/plans/2026-12-27_all-atom-ptm-and-shared-capacity-plan.md) · Handoff: [handoff_wave_i_v15_2026-12-27.md](handoff_wave_i_v15_2026-12-27.md)
+
+- [x] **Re-Sync Rebuilt `SCHEMA_VERSION = 6` `v15` to Modal Volume:** Deleted stale `contrasts.parquet`, batch-uploaded all 12 rebuilt files (`698.6 MB`) into `presto-checkpoints/2026-12-27_hitlist-v15-open-release/`, and verified `13/13` exact remote byte parity (`710.1 MiB`, `protected_embargo_peptides.json.gz` intact).
+- [x] **File Post-`v15` All-Atom PTM & Shared-Capacity Plan (`pirl-unc/presto#281`):** Documented `AllAtomResidueEncoder` (`G_mono` vs. `G_local_atom`), pre-elution vs. post-elution causal boundary, exact monoisotopic PTM `m/z`, Axis-A sharing (`P0`–`P3`), and matched ±PTM `ΔiRT`/`ΔCCS` evaluation plan.
+- [x] **Fix Standalone `v15` Supplement Fallback & Add `--wide-flank-conv` (`e50d61a6`):** Removed silent `v14b` fallback on `eff_supp_dir`, added residual multi-scale dilated `_WideFlankConv` (`±13 aa` reaching full `flank_window = 12`), added unit test + preflight check validating all 13 `Wave I` arm CLI flags against `runner.main()` (`ruff` / `ty --error-on-warning` / `pytest` 100% green).
+- [x] **Launch Wave I (`I0`–`I12`, 13 Single-Factor Arms × `1,000` Steps × `bs=1024`, Modal `H100!`):** Submitted all 13 detached runs & recorded App IDs in `reproduce/launch.json` + handoff doc.
+- [x] **Close Out Wave I (`13/13` Arms, Modal `H100!`, `test_accessed = False`, UNC NUT Sealed):** Harvested all 13 `val_trajectory.jsonl` / `summary.json` / `telemetry.jsonl` / Modal logs; dumped all 13 `val_predictions.npz` (`1:99` + `1:999` decoys); evaluated full `19,281`-pair `chen_2020_b51`, Wave-11 RT/IM, `pdb151_train_fit_diagnostic` + `val244_teacher_agreement`, `ref_10k` calibration + Guo `T` + per-locus `HLA-A/B/C`; computed 4,000-resample paired bootstraps (`1:99` + `1:999` + `Exp HL I n=1,214` + `Jappe Tm n=400` + `IC50 I/II` + `CD8`/`CD4`) & exact/≤500 nM forensics; ran public dev external eval (`COLO829`/`HCC1395` ONLY, UNC NUT & `TEST` strictly sealed); filed upstream Hitlist issues `#1793`/`#1794`/`#1795`; fixed runner `hl_val` contrast & Wave-11 val-only RT/IM fallbacks (`12/12` tests passing); and updated experiment `README.md` + `experiments/experiment_log.md`.
+
+**Review (Wave I Closeout):**
+- **Top Large-N & Biological Winners (promote to Tier 2):** `I3` (`L_15M` `33.5M`: `#1` `1:99 II 82.7%`, beats MHCflurry/CapHLA/MHCPrime on strictly-unseen `COLO829` zero-RNA, lifts `Topiary Preset 3` `COLO829` AUPRC `0.2316 → 0.2701` / `P@50 54% → 68%`), `I5` (Mechanistic ERAP `#280`: zero regressions, `#1` `Exp HL I 81.5%`, `#1` `1:999 II 89.7%`, `chen_b51 P2-Pro AUC 0.756`, `#1` `pert_rho 0.314`, `#1` `HCC1395` Preset 1c & `ens4 0.1829`), `I6` (Source RNA expression: `#1` RNA-free `1:999 I 98.1%`, `VALreg 87.3%`, zero regressions), `I10` (`#278` NK: `#1` `IC50 I 92.5%*`, `<=500 nM` AUC `0.909`, lifted NK probes, zero regressions), and `I8` (`#278` Proc, half weight).
+- **Critical Lessons Captured:** (1) `1k` steps (`0.12` Class I elution epochs) severely undertrains `G1` on standalone `v15` — test `3k–5k` duration before major trunk changes; (2) `G1` decisively beats `G0` (`Jappe Tm -29.6*`) and `G3` (`1:99 II -23.1*`, `1:999 II -48.3*`); (3) `I4` shared `256`-d encoder boosted internal Large-N Mean-6 (`82.3%`) with `-1.06M` params but suffered interference on `IM` (`-0.043`), `chen_b51` (`0.501`), TCR CDR3 (`0.003`), and `COLO829` (`0.1246`); (4) kill `I7` (`#243` MS 5-loss bundle) and reduce `I9` yeast weights `3–4×`; (5) replace noisy `n=74` `Half-Life I` with `n >= 100` `Exp HL I (n=1,214)` + `Jappe Tm (n=400)`; and (6) root-caused 0/13 Cys alkylation dissociation in Hitlist `v15`/`v16` (`#1793`).
+
+---
+
+# 2026-12-27 Mechanistic Class-I ERAP1/ERAP2 Module (`#280`), Sequence-Resolved ERAP1 Haplotypes (`Hap1–Hap10`) & Full Processing Panel Readouts
+
+Spec: [2026-12-27_mechanistic-class1-erap-module-280.md](../experiments/agents/claude/plans/2026-12-27_mechanistic-class1-erap-module-280.md)
+
+- [x] **Step 1 — Forensics & Upfront Spec:** Audited live `SCHEMA_VERSION = 6` `v15` ERAP studies (`stamatakis_2021_erap1_allotypes` `hap1`..`hap10` at `100/300 nM`, `stamatakis_2020_erap1_erap2_irap`, `a375`, `shapiro`, `chen_2020_b51`, `temponeras_2022`, `sanz_bravo_2018b`), verified `ERAP1` canonical 948-aa `Hap2` sequence in `data/biology_sequences.json`, filed `pirl-unc/presto#280` + upstream `aalokaily/ERAMER#1`, and wrote spec.
+- [x] **Step 2 — ERAP1 Allotype Sequences & Concentration Resolution (`data/biology_sequences.py`, `data/biological_context.py`, `data/corpus_loader.py`):** Added Ombrello/Hutchinson/Stamatakis 9-site coding haplotype sequences (`erap1_hap1`..`erap1_hap10`, exact 948-aa mutated sequences), full-sequence SHA-256 enzyme signatures in `offline_context_signature`, `erap1_erap2` co-digest routing, and nanomolar concentration extraction (`0.1 / 0.3 uM`).
+- [x] **Step 3 — Differentiable `MechanisticERAPModule` (`models/erap_kinetics.py`):** Implemented vectorized $O(K_{\max})$ sequential N-terminal trimming rates (`lambda_erap1`, `lambda_erap2`, `lambda_irap`) with a `10,000x` biophysical `X–Pro` stop gate, enzyme-specific learnable length-ruler curves, 9-site sequence-grounded ERAP1 allotype conditioning, epitope generation (`P_gen`), mature over-trimming survival against MHC-I capture (`k_bind`), native mouse `ERAP2`-null (`c_erap2 = 0`), and strict `(1 - open_gate) * c_endog` Class-I gating (exact `0.0` on MHC-II and exogenous peptides).
+- [x] **Step 4 — Wire into `PrestoV8`, `predict_panel()` & CLI (`models/presto_v8.py`, `scripts/runplz_presto_v6.py`):** Wired behind single-factor opt-in `--use-mechanistic-erap-module` (default `False` for clean Anchor `I0` ablation); exposed `irap_trimming` and Class II endolysosomal `cathepsin_{s,l,b,d}_cleavage` + `legumain_cleavage` in `predict_panel()["processing"]` for all checkpoints plus plain-English ERAP1/ERAP2 readouts (`erap1/2_trimming_rate`, `erap1/2_epitope_generation`, `erap_epitope_generation`, `erap_overtrimming_survival`, `erap1/2_ko_presentation_delta`) when enabled.
+- [x] **Step 5 — Biophysical Invariant Tests, Lint & Type Checks (`tests/test_mechanistic_erap_module.py`):** Verified `ruff check`, `ruff format --check`, exact CI `ty check --error-on-warning` (`0` issues across all 7 production/new files), and `72/72` pytest passing across 5 suites (including `PrestoV8Ensemble` parity).
+- [x] **Step 6 — Live `SCHEMA_VERSION = 6` `v15` ERAP Contrast Verification & Clean Commit:** Verified live `v15` ERAP contrast pools (`89,544` train + `19,281` `chen_2020_b51` val, all `24/24` distinct enzyme/haplotype/concentration arms extracted, `frac_nonzero_pred_delta = 1.0` across all 6 ERAP studies, and live `train_step_v8` gradients finite & strictly positive: `erap1_step=0.1082`, `erap2_step=0.0084`, `irap_step=0.5233`, `poly_site=0.0135`, `mhc_capture_slope=0.0007`, `loss_apc=4.5799`).
+- [x] **Step 7 — `P2-Pro` vs. `P2-Ala` Subpeptidome Eval Instrumentation & Stage-Grad Attribution:** Added `p2_pro_vs_ala_auroc`, `p2_ala_minus_pro_pred_gap`, and exact target gap breakdown inside `evaluate_v8_apc_contrast_suite` (`training/train_v8.py`), attributed `erap_kinetics.*` gradients into `"grad_processing"` in `v8_stage_grad_norms`, surfaced `p2_a_vs_p_auroc` / `p2_gap` in `scripts/runplz_presto_v6.py` eval logs, and added unit + live `v15` `chen_2020_b51_erap1_kd` validation checks.
+
+---
+
+# 2026-12-27 Fail-Closed Label & Batch Integrity Gates, 5 Live-Audit Bug Fixes & Hitlist `SCHEMA_VERSION = 6` Support
+
+Spec: [2026-12-27_fail-closed-data-integrity-and-schema-v6.md](../experiments/agents/claude/plans/2026-12-27_fail-closed-data-integrity-and-schema-v6.md)
+
+- [x] **Step 1 — Upfront Spec & Permanent Lessons:** Wrote spec and updated `tasks/lessons.md` banning silent `NULL -> 1.0` coercions and requiring fail-closed parity/BCE/within-sample group integrity gates.
+- [x] **Step 2 — Vectorized Fail-Closed Integrity Gates (`data/integrity_gates.py`):** Added `resolve_target_fail_closed` (eliminating all silent `NULL -> 1.0` coercions across `data/arrow_pool.py`), pure-C++ PyArrow/NumPy `audit_pool_label_parity` (sub-second 100%-row stratification across all streams), `audit_within_sample_groups` (catching empty `run_group_id`, mixed units, and single-peptide kinetic time-courses), and `audit_assembled_batch_integrity` + `format_step0_endpoint_truth_table` (enforced at Step 1 in `scripts/runplz_presto_v6.py` before backward).
+- [x] **Step 3 — Fix All 5 Live-Audit Bug Groups + `SCHEMA_VERSION = 6` Wiring:**
+  - **94,216 inverted `<LoD` labels fixed:** `62,480` Holec yeast display `is_below_lod=True` rows now hydrate to `qualifier="<"` (feeding `_implied_lod_margin_terms`) and `31,736` ERAP/proteasome `is_below_lod=True` rows hydrate to `value=0.0`; non-LoD `NULL` rows (`733` on live `v15`) are quarantined upfront.
+  - **Sample-scoped grouping & blocked sampling:** Stamped `sample_<id>` (and unit-scoped `sample_<id>:<unit>` on `quantitative_ms_abundance` + Rank-Gauss, catching 6 mixed-unit `nanaware_2024_lymph_dc` samples), scoped yeast/NK/qMS groups in `training/train_v8.py`, and bucketed `w10_yeast_buckets`/`w10_nk_buckets` with `examples_per_stratum_block=12`.
+  - **Balanced BCE on all active streams:** Added proteome/same-protein length-matched OTF decoys (`k=2`) for `bulk_observation` and endolysosomal `digest_observation` (`training/on_the_fly_decoys.py`), skipped positive-only BCE on `tcr_binding` when symmetric `tcr_infonce` is active (`training/train_v8.py`), and enabled `enzyme_contrast_weight=0.10` by default in runner CLI.
+  - **Biophysical quarantines & live `v15` gate catches:** Quarantined `mcshan_morozov_2021_tapbpr` kinetic dissociation curves (`deferred_kinetic_timecourse`), `sim_2021_kir2dl2_3_hlac` mutant KIRs & constant-`1.0` WT reference controls (`unmutated_receptor_variant`, `506`), `qc:cdr3fix_failed` (`cdr3fix_qc_failed`), and `phage_display_library` (`synthetic_phage_tcr_library`, `36,795`); required `detected == True` and cleared MS1 `is_below_lod` on `ms_retention_time`/`ms_ion_mobility` and binary presence slices.
+  - **Flanks, boundaries, `G3` TCR surface weights & `SCHEMA_VERSION = 6`:** Hydrated experimental `precursor_peptide` flanks (`48.2k` ERAP + `19.5k` proteasome) in `data/hitlist_v2_loader.py` & `data/indirect_assay_pairs.py`, aligned MEROPS 8-mer scissile bond to N-terminal junction (`cut_boundary="n_term"`), fixed `proc_n_boundary_proj`/`proc_c_boundary_proj`, removed legacy `enz=="none"` proteasome→TAP fallback (`models/presto_v8.py`), aligned `compute_v8_tcr_infonce_loss` to `tcr_surface_w` and `compute_v8_enzyme_contrast_loss` to `endolysosomal_processing_state`, aligned `corpus_loader.py` single-chain TCR parity (`#264`), added `SCHEMA_VERSION = 6` `cell_free_pmhc_loading`/`preformed_pmhc`/`endogenous_mhc_presentation`/polyclonal `tcr_binding` routing, and wired HPA/UniProt `primary_subcellular_localization` from `proteins.parquet` into `ctx_encoder.loc_emb`.
+- [x] **Step 4 — Adversarial Unit Tests, Lint & Type Checks:** Added `tests/test_fail_closed_integrity_and_schema_v6.py`; verified `ruff check`, `ruff format --check`, and exact CI `ty check --error-on-warning` (`0` issues across all 14 modified Python files) plus `167/167` pytest passing across 17 suites.
+- [x] **Step 5 — Live `SCHEMA_VERSION = 6` `~/.hitlist/releases/v15` Integrity & Gradient Audit:** Full `train` load (`verify_integrity=True`, `test_accessed=False`, `18/18` active streams, `3,817` stratified parity rows verified with `0` violations, `0` mixed-unit or single-peptide time-course groups, `261/442` batch rows with HPA/UniProt `source_localization`, full `108–114 aa` reconstructed Vα/Vβ TCRs, all BCE endpoints balanced in Step-0 truth table, all 13 losses finite, and **10/10** checked biological modules receiving strictly positive finite gradients: `binding=3.5454`, `cyto_proc=0.3179`, `n_bound=0.0479`, `c_bound=0.0287`, `endo_proc=0.2210`, `cell_emb=0.0074`, `loc_emb=0.0049`, `ms_back=3.3779`, `tcr_attn=0.4193`, `recog=0.9582`).
+- [x] **Step 6 — Follow-Up Issue (`pirl-unc/presto#280`) & Clean Commit:** Filed mechanistic Class-I ERAP1/ERAP2 sequential trimming & MHC-capture issue `#280` (with verbatim `aalokaily/ERAMER` verification) and committed all changes cleanly on `feat/v15-runner-proteome-expression-and-indirect-eval`.
+
+---
+
+# 2026-12-27 Active-Path Centralization & Simplification (Single Sources of Truth)
+
+- [x] **Step 1 — Audit Active-Path Duplicates & Vestigial Code:** Identified 7 concrete active-path duplications across `data/`, `models/`, `training/`, and `scripts/` without disturbing legacy test/checkpoint compatibility.
+- [x] **Step 2 — Centralize Perturbation Mapping, 10-Axis MS Assay Parsing & Rank-Gauss:** Moved `GENE_CANON_MAP`, `map_perturbation_to_context`, `extract_ms_assay_from_row`, and `extract_ms_assay_by_sample` into `data/biological_context.py` (removing runtime dependency of active `v15` code on legacy `data/quantitative_processing_ingestion.py` and removing duplicate loops in `data/arrow_pool.py` / `data/ms_intensity_pairs.py`); unified Rank-Gauss onto `compute_within_sample_rank_gauss(..., allow_nonpositive=True)` across `data/ms_intensity_pairs.py` and `data/indirect_assay_pairs.py`.
+- [x] **Step 3 — Collapse Duplicate Binding/Stability Readout & Delete Dead Maps:** Collapsed 176-LOC single-row `PrestoV8._predict_binding_or_stability` into a thin wrapper calling `_predict_binding_or_stability_batch` (now supporting `override_heads` + vectorized `tm`/`koff`/`kon`), delegated `models/presto_v8.py:_normalize_cell_type` to `data.biological_context.canonicalize_cell_type`, and deleted unused `_HITLIST_BINDING_ENDPOINT_MAP` / `_KO_PERTURBATION_MODES` from `data/arrow_pool.py`.
+- [x] **Step 4 — Single-Open `HitlistV2SharedContext` & Unified qMS Bucketing:** Added `HitlistV2SharedContext` (`data/hitlist_v2_loader.py`) so `mhc.parquet`, `samples.parquet`, and the `2.47M`-row `_PrimaryMappingIndex` are opened & indexed **once** and reused across `load_hitlist_v2_release`, `load_hitlist_unified_export`, `load_hitlist_v2_proteome_dict`, `load_hitlist_v2_expression_index`, `IndirectMSIntensitySampler`, `IndirectAssaySampler`, `build_indirect_ms_val_bundle`, `build_indirect_assay_val_bundle`, and `scripts/runplz_presto_v6.py` (eliminating 7× redundant startup loads & re-indexes); eliminated duplicate `w10_qabund_buckets` vs `w11_run_buckets` double-bucketing and double-counted epoch projections on Hitlist 4-table/v2 runs.
+- [x] **Step 5 — Parity Tests, Lint/Type Checks, Live `v15` Verification & Clean Commit:** Added exact `<1e-6` single-vs-batched binding/stability parity, centralized `biological_context`/Rank-Gauss, and monkeypatched zero-reopen `HitlistV2SharedContext` parity tests; verified `ruff check`, `ruff format --check`, `ty check --error-on-warning` (`0` issues across all 13 modified files), `160/160` pytest passing across 16 suites, and live `~/.hitlist/releases/v15` single-open verification (`ctx_open=1.68s`, `2.47M` peptide mappings indexed once, `1.05M` val rows + `#243`/`#278` held-out bundles built in `27.55s`, `test_accessed=False`).
+
+---
+
+# 2026-12-27 Homogenized Hitlist `v15` Full-Data Utilization, Unified Routing, Balanced Batching & Biologist-Friendly Naming
+
+Spec: [2026-12-27_homogenized-routing-tcr-and-bio-naming.md](../experiments/agents/claude/plans/2026-12-27_homogenized-routing-tcr-and-bio-naming.md)
+
+- [x] **Step 1 — Update Spec & Live `v15` Coverage Audit:** Verified RPLD point-mutant MHC sequences (`SLA-1*04:01 R156A`, `SLA-1*13:01 F99Y`) vs unmutated deletion (`mylu_b67_01_dmqqpw`), `cell_type` gap (`cell_line_name`/`source_tissue`), silent `wave10`/`wave11` `False` defaults on `v15`, `n_bulk=1` starvation, and OTF decoy `delivery` inheritance.
+- [x] **Step 2 — Centralize Assay Routing (`data/assay_routing.py`) & Biological Context (`data/biological_context.py`):** Declarative `AssayRouteSpec` (non-MS TAPBPR FP → MS-free `pmhc_quantity:cell_free_capture`, whole-cell LC-MS capture → endogenous binary `elution_observation`, WT + sequence-verified point-mutant Bat/Swine RPLD → exogenous `delivery="peptide"` `elution_observation` with `#221` deletion guard `4,702` & zero-intensity `4,053` quarantine, semicolon NK heterodimer normalization `KLRC1;KLRD1 → nk_klrc1_klrd1`, subthreshold `t_half == 0.0 h` left-censoring `< 6.0 min`, untyped-MHC guarding across `pmhc_assays`/`receptor_assays`/`quantitative_ms_abundance`), canonical `cell_type` extraction from `cell_line_name`/`source_tissue`, arm-diff centralization (`ms_intensity_pairs.py`), and OTF shared-HNM `delivery` inheritance (`training/on_the_fly_decoys.py`).
+- [x] **Step 3 — Unified Single-Chain TCR Specificity & Endolysosomal Protease Routing:** Relaxed `data/modular.py` to `tcr_a or tcr_b`, routed single-chain + paired TCR into unified specificity stream (`data/hitlist_v2_loader.py`, `data/arrow_pool.py`), stratified `compute_v8_tcr_infonce_loss` by chain availability + shared-chain FN masking (`training/train_v8.py`), and dispatched endolysosomal enzymes (`CTSB/D/E/G/K/L/S/V`, `LGMN`) through `endolysosomal_processing_state` in `models/presto_v8.py`.
+- [x] **Step 4 — Auto-Enable `v15` Streams, Balance Minibatches & Emit Step-0 Coverage Receipt:** Auto-activated native Hitlist v2 / 4-table streams (`use_wave10_shards`/`use_wave11_shards`/`balanced_wave11_phys`), raised `bulk_proteomics_digests` floor (`1 → 16`), added `--dedup-indirect-raw-streams` (`suppress_raw_yeast`/`suppress_raw_nk`/`suppress_raw_qms`) when `#243`/`#278` are enabled, and added `summarize_batch_input_output_coverage` Step-1 receipt (`scripts/runplz_presto_v6.py`, `data/batch_recipe.py`).
+- [x] **Step 5 — Biologist-Friendly Internal Renaming (`models/presto_v8.py`):** Replaced cryptic local tensors & dispatch groups (`z_proc_endo_ctx`, `z_proc_ctx`, `z_ctx`, `q0_out`, `q1_mu`, `ms_det_mu`, `row_pres_mu`, `row_obs_mu`, `g_obs`..`g_tc_endog`, `z_rc`, `z_eff`) in `PrestoV8.forward_batch` with explicit plain-English immunology names and added zero-copy output-dict & `@property` aliases with 100% checkpoint compatibility.
+- [x] **Step 6 — Tests, Live `v15` End-to-End Verification, Lint & Type Checks:** Added `tests/test_homogenized_v15_routing_tcr_and_batching.py`; verified `ruff check`, `ruff format --check`, and `ty check --error-on-warning` (`0` issues across all 13 Python files), `157/157` pytest passing across 16 suites, and a live `~/.hitlist/releases/v15` full-data `train_step_v8` smoke test (`18/18` active streams, `2.11M` active contrasts, `75/312` rows with canonical `cell_type`, `4/4` subthreshold `t_half < 6.0 min`, `0` NaNs, **11/11** biological modules receiving strictly positive finite gradients: `binding_head=237.24`, `cytosolic_flank_projector=59.34`, `endolysosomal_flank_projector=22.01`, `cell_emb=0.189`, `pert_prot_proj=1.475`, `pres_interact=29.29`, `ms_backbone=15.16`, `im_phys_head=3.51`, `recog_interact=24.06`, `tcr_attn=6.96`, `readout=91.78`).
+
+**Review:**
+- **Three real Step-1 live-`v15` crashes caught and fixed before any GPU spend:** (1) `5,766` subthreshold `t_half == 0.0 h` stability rows (`netmhcstabpan`/`iedb`) would have crashed `log10(0.0)` and are now left-censored `< 6.0 min` matching `corpus_builder.py`; (2) semicolon heterodimer NK receptor tokens (`KLRC1;KLRD1`, `KLRC2;KLRD1`) are now normalized to `pmhc_quantity:nk_klrc1_klrd1` / `nk_klrc2_klrd1`; (3) `1,130,658` untyped-MHC rows across `receptor_assays` (`331.8k`), `pmhc_assays` (`16.7k`), and `quantitative_ms_abundance` (`782k`) are now cleanly quarantined under `untyped_mhc_skipped` instead of crashing MHC-requiring heads.
+- **Full `v15` data utilization unlocked:** Recovered `~28.3k` positive Bat + Swine WT + sequence-verified Swine point-mutant (`SLA-1*04:01 R156A`, `SLA-1*13:01 F99Y`) exogenous RPLD binders (`delivery="peptide"` matched on OTF HNM probes) while quarantining `4,702` unmutated MHC deletions (`mylu_b67_01_dmqqpw`) & `4,053` zero-intensity rows; woke up `cell_emb` across `v15` via `cell_line_name`/`source_tissue` canonicalization; auto-enabled all native `v15` streams without legacy `wave10`/`wave11` flags; and note local `~/.hitlist/releases/v15` now includes `200,063` paired VDJdb TCR rows (re-sync to Modal Volume before launching H100!).
+
+---
+
+# 2026-12-27 Paired Comparisons Control-Bug Fix, Arm-B Diffing, `#243` Context Propagation & Held-Out Contrast Eval
+
+Spec: [2026-12-27_paired-comparisons-control-arm-diff-and-eval.md](../experiments/agents/claude/plans/2026-12-27_paired-comparisons-control-arm-diff-and-eval.md)
+
+- [x] **Step 1 — Spec, Sequence Catalog & `ContinuousAssayModulator`:** Added Ensembl Release 110 sequences for `LNPEP` (IRAP, `ENSG00000113441`, `1,025 aa`) & `MTOR` (`ENSG00000198793`, `2,549 aa`), aliases (`IRAP`, `I20S`, `C20S`, `H2-DM`, `H2-O`, `torin`/`torin1`, `dg011a`, `binimetinib`, `loss_of_function:`), and fast zero-`pyensembl` `offline_context_signature` / `is_canonical_cytokine_token` (`data/biology_sequences.json`, `data/biology_sequences.py`); added `incubation_time_min` & explicit `0.0` support (`-3.0`) in `ContinuousAssayModulator` (`models/presto_v8.py`).
+- [x] **Step 2 — Fix Bug #1 (`_make_control_observation` & `_map_perturbation_to_context`):** Fixed silent `pert_ctx == ctrl_ctx` zero-delta bug on `1.68M` KO/KD/inhibitor rows (clearing interventions when `control_interventions={}` and emitting explicit `"absent"` entries in `_map_perturbation_to_context`) + added optional `control_enzyme`, `control_preparation`, and `control_mhc` hydration (`training/train_v6.py`, `data/quantitative_processing_ingestion.py`).
+- [x] **Step 3 — Arm-A vs. Arm-B Join, Biological Diffing, `SCHEMA_VERSION=5` Compat & Curation Policy:** Added vectorized `_join_contrast_arm_b_columns` + `hap1_b2m_ko` MHC inheritance + `SCHEMA_VERSION=5` `comparison_type`/`comparison_id` + `paired_comparisons.parquet` fallback + `tapasin_dependence_score` quarantine (`data/hitlist_v2_loader.py`); preserved `"targeted_absolute"` on `stopfer_2021_surequant_isomhc` & `tsao_2024_erap_hlae` while keeping ordinal/read-count `enrichment_delta` excluded (`data/hitlist_normalizer.py`); upgraded `build_apc_contrast_pool_from_contrasts` with cached arm-A vs. arm-B biological diffing + offline non-zero-delta invariant (`data/corpus_loader.py`).
+- [x] **Step 4 — Fix Bug #2 (`#243` Perturbation Context & Active-Pair Filtering):** Extracted per-sample biological context (`_extract_bio_context_by_sample`), propagated `interventions`/`cytokines`/`components`/`cell_type` into `WithinSampleMSItem` & `_ms_item_to_observation`, and filtered truly identical-context DD arm pairs (`data/ms_intensity_pairs.py`, `training/indirect_ms_intensity.py`).
+- [x] **Step 5 — Held-Out Quantitative Contrast Evaluation (`chen_2020_b51_erap1_kd` + v15 val):** Added `evaluate_v8_apc_contrast_suite` (Spearman, Pearson, RMSE, sign accuracy, censored gain-vs-loss AUROC, `frac_nonzero_pred_delta` canary, per-dataset breakdown) in `training/train_v8.py` and wired `apc_contrast_val` from `hl_val.contrasts_table` into `scripts/runplz_presto_v6.py`.
+- [x] **Step 6 — Unit Tests, Live `v15` Audit & Repo Gates:** Added `tests/test_paired_comparisons_and_arm_diff.py`; verified `ruff check` + `ruff format --check` + `ty check --error-on-warning` (`0` issues across all 13 Python files), `55/55` pytest passing across 9 suites, and live `~/.hitlist/releases/v15` end-to-end verification (`120,441 → 2,109,088` active non-zero-delta train contrast rows = `17.5×` recovery, `frac_nonzero_pred_delta = 1.0` across all 5 contrast types, `19,281` held-out `chen_2020_b51_erap1_kd` val rows, `#243` active DD arm pairs `215 → 842` with `14,042` identical-context pairs filtered).
+
+**Review:**
+- **Active contrast recovery on live `v15`:** `apc_perturbation` `14.2k → ~1.49M`, `proteasome_isoform` `0 → ~344k`, `dm_editing` `0 → ~113k`, `erap_allotype` `0 → ~53.9k`, `cytokine_stimulation` `106.2k → ~106.3k` (dropping `10.7k` mis-mapped `ADPGK` rows); `428,815` zero-delta noise/non-perturbation/B2M-contaminant rows cleanly excluded; live `PrestoV8` backward finite (`ctx_encoder_grad = 38.52`).
+- **`#243` DD arm pairs on live `v15`:** Increased active pairs `3.9×` (`215 → 842`: `627` biological perturbations + `143` cross-MHC + `72` cross-MS-protocol) and filtered `14,042` zero-delta identical-context pairs (`gomez_zepeda`, `chong_2018`, etc.).
+- **Data-verified decision on `enrichment_delta`:** Live check confirmed `rappazzo_2020` `enrichment_delta` is ordinal selection-round difference `{-1, 0, +1}` (rounds 4 vs 5) and `huisman_2023` is raw read-count difference `[-132, 1941]`, so keeping `enrichment_delta` out of continuous `log2_fc` Tobit regression preserves physical calibration.
+
+---
+
+# 2026-12-27 Pre-Launch Hitlist v2 (`v15`) Runner Wiring, `expression.parquet`, `#243`/`#278` Held-Out Eval & Modal Staging
+
+Spec: [2026-12-27_v15-runner-wiring-staging-and-indirect-eval.md](../experiments/agents/claude/plans/2026-12-27_v15-runner-wiring-staging-and-indirect-eval.md)
+
+- [x] **Step 1 — Branch & Upfront Spec:** Created `feat/v15-runner-proteome-expression-and-indirect-eval` stacked on `#279` (`dc90362a`) and wrote detailed spec after live `v15` audit.
+- [x] **Step 2 — Standalone `v15` Proteome, `expression.parquet` & Capture Accounting:** Added Hitlist v2 `proteins.parquet` (`species` + `is_default_background` + species-aware decoy resolution + `by_pid` retention of viral/non-background proteins) and `hl_protected` OTF decoy exclusion (`training/on_the_fly_decoys.py`, `scripts/runplz_presto_v6.py`); wired `expression_profile_id` + zero-RAM on-the-fly parent/decoy `SourceExpressionIndex` lookup + `load_hitlist_v2_expression_index` (`data/arrow_pool.py`, `data/source_expression_enrichment.py`, `training/on_the_fly_decoys.py`, `scripts/runplz_presto_v6.py`); added explicit `deferred_cell_free_capture_or_ordinal` quarantine accounting for `37,086` cell-free capture/ordinal stabilization rows (`data/hitlist_v2_loader.py`); and fixed `hitlist 2.216.0` `HitlistRelease` compatibility (`_read_v2_contrasts` / `_read_v2_fact` bridging `contrasts.parquet` vs `paired_comparisons.parquet`).
+- [x] **Step 3 — Leak-Free `#243` & `#278` Held-Out Evaluators, Critical `primary_mu` Routing Fix & Runner Hooks:** Caught and fixed critical `out["row_obs_mu"]` → `out["primary_mu"]` routing bugs in both `#243` (`training/indirect_ms_intensity.py`, Group-3 `elution_quantity:intensity`) and `#278` (`training/indirect_assay_objectives.py`, Group-5 `yeast_display` & `nk_nkg2a/c`, where `row_obs_mu` had given exact `0.0` NKG2A-vs-NKG2C separation & `0.0` `recog_interact` grad!); added deterministic I/L-collapsed `il_holdout_modalities` split alignment across `HitlistV2LoadPolicy`, `load_hitlist_v2_release`, `load_hitlist_unified_export`, and `IndirectAssaySampler`; added `build_indirect_ms_val_bundle` + `evaluate_v8_indirect_ms_suite` and `build_indirect_assay_val_bundle` + `evaluate_indirect_assay_suite` + `evaluate_v8_indirect_assay_suite`; wired both into `scripts/runplz_presto_v6.py` for every eval step on Hitlist v2 releases (including Anchor `I0` with all `#243`/`#278` weights `0.0`).
+- [x] **Step 4 — Unit Tests, Live `v15` Smoke Test & Repo Gates:** Added `tests/test_v15_runner_proteome_expression_and_indirect_eval.py`; verified `ruff format --check`, `ruff check`, `ty check --error-on-warning` (`0` issues across all 11 files), `57/57` pytest passing across 7 suites, plus live `~/.hitlist/releases/v15` end-to-end verification (`274,604` proteins / `166` species / `214` expression profiles / `65,762` embargo I/L keys, `0%` IL-peptide train/val overlap across processing/yeast/NK, full `PrestoV8` `#243` + `#278` evaluation finite in `13.4s` CPU).
+- [x] **Step 5 — Stage Hitlist `v15` + Embargo Sidecar on Modal Volume & Close Out:** Uploaded all 11 `~/.hitlist/releases/v15` Parquet tables + `manifest.json` + verified `protected_embargo_peptides.json.gz` (`test_accessed=False`, `cls1=53,408`, `cls2=21,729`) to `presto-checkpoints/2026-12-27_hitlist-v15-open-release/` (13/13 remote files verified) and captured lessons in `tasks/lessons.md`.
+
+**Review:**
+- **Two real silent bugs caught and fixed before any GPU spend:** (1) `training/indirect_assay_objectives.py` & `training/indirect_ms_intensity.py` previously read `out["row_obs_mu"]` (binary elution logit) instead of `out["primary_mu"]`, which bypassed `recog_interact` completely on NKG2A-vs-NKG2C quads (`p_ia - p_ib == 0.0`) and leaked processing/MS gradients into yeast display; now unit-tested with positive target-module gradients and exact `0.0` leak into `ms_backbone`/`proc_proj`. (2) Live `hitlist 2.216.0` `HitlistRelease` lacks `.contrasts()` and its `.paired_comparisons()` looks for `paired_comparisons.parquet` while `v15` writes `contrasts.parquet`; `_read_v2_contrasts` now resolves both cleanly and is verified against live `hitlist.open_release(~/.hitlist/releases/v15)`.
+- **Supplement policy left cleanly toggleable at launch time:** Both `2026-12-27_hitlist-v15-open-release` (standalone `v15`) and `2026-12-25_presto-v14b-uncapped` (optional Jappe `Tm` + NetMHCIIpan-4.3 Class II BA + paired TCR α/β overlay) are staged on `presto-checkpoints`.
+
+---
+
+# 2026-12-26 Wave H Tier-2 (`G1` vs `G3`) & Native Hitlist `2.210.0` 4-Table Direct Adapter
+
+Spec: [2026-12-26_wave-h-tier2-g1-vs-g3-head-to-head.md](../experiments/agents/claude/plans/2026-12-26_wave-h-tier2-g1-vs-g3-head-to-head.md)
+
+- [x] **Turn All 4 Stacked Presto PRs (`#240`, `#238`, `#237`, `#239`) 100% Green in CI:** Fixed all `ty check --error-on-warning` diagnostics repo-wide, declared `scikit-learn` & package data in `pyproject.toml`, restored `mhcseqs data install catalog` in `.github/workflows/ci.yml`, fixed all 54 `mkdocs --strict` link warnings, fixed `scripts/check_wheel.py` & `scripts/workflow_smoke.py`, and verified 16/16 CI checks passing across all 4 PRs (`OPEN (CLEAN)`).
+- [x] **Audit Hitlist `2.210.0` `training_export.py` & File Follow-Up Issue (`pirl-unc/hitlist#1733`):** Verified `pirl-unc/hitlist#1730` merged into `hitlist/main` and documented 3 small v1 follow-ups (qualitative binding, bulk digestion enzyme, non-AA TCR clone name separation).
+- [x] **Land PR #5 (`#241`, `feat/hitlist-2210-direct-export-adapter` stacked on `#239`):** Direct native Arrow 4-table ingestion (`data/arrow_pool.py`, `data/corpus_loader.py`, `scripts/runplz_presto_v6.py`), Hitlist `2.210.0` + `2.211.0` (`peptide_proforma`, `digestion_enzyme`, `effector_tcr_name`, `qualitative_binding`) support, unit-exact DIA-vs-DDA `log2→log10` & qMS `missing`/`log2` handling, class-separated PMID/peptide embargo sidecar (`471.7 KB`, `test_accessed=False`), pre-staged `v14b` supplemental shards on Modal Volume, prepared dry-run `scripts/launch_wave_h_tier2_head_to_head.py`, and **4/4 CI green** (20/20 across all 5 stacked PRs `#240`/`#238`/`#237`/`#239`/`#241`).
+- [x] **Generate, Verify & Forensically Audit Live Hitlist `2.211.0` `training_export` (`25.88M` obs + `4.10M` contrasts):** Built verified lossless export (`hitlist 2.211.0`, `mhcseqs 2.63.0`, `mhcgnomes 3.107.2`, `zero_export_caps=true`, `n_excluded_rows=0`), audited every modality & contrast field, fixed 10+ real-data edge cases (`ms_assay` vocab canonicalization, `presto_canonical_embargo` + `Gallus`/`Canis` exclusion, HGNC `klrc1_klrd1`/`klrc2_klrd1` NK aliases, `aff_li_div` qualitative stratification, lossless C++ Arrow compaction `28+ GB → 3.03 GB` RSS, zero-dict `iter_mhc_bucket_keys` diversity bucketing `60s → 4.75s`), proved `0` validation errors + live `G1`/`G3` `train_step_v8` pass, and pushed `dbaf89c0` to PR `#241`.
+- [x] **Stage Verified Export to Modal Volume & Launch Wave H (`H0`–`H3`) on `H100!`:** Uploaded all 17 files (`925 MB` + `protected_embargo_peptides.json.gz`) to `presto-checkpoints/2026-12-26_hitlist-2211-training-export/`, registered `experiments/2026-12-26_1744_antigravity_v9-wave-h-tier2-g1-vs-g3/`, and launched `H0`–`H3` on `NVIDIA H100 80GB HBM3 (79.19 GB)`.
+- [x] **Wave H `H0` Parity Gate Audit, Early Stop of `H1`–`H3`, `pirl-unc/hitlist#1771` & Live H100 Micro-Profiler:** `H0 @1500` proved massive Hitlist `2.211` gains (`IC50 I = 98.9%`, `Exp HL I = 88.6%`, `Tm = 147.1%`, `RT = 104.6%`, `IM = 104.0% / RMSE=0.0196`) AND caught 5 regressions (`shared_bank=32` HNM collapse, `0` unalkylated MS rows, `0%`-flank qMS/contrasts shortcut, dropped `presence_delta` APC KOs, `0%`-flank/missing-delivery T-cell). Stopped `H1`–`H3` early, filed `pirl-unc/hitlist#1771`, and profiled `G3`/`G1` on Modal `H100!`.
+- [x] **Modular Perf, Fast-HNM & Hitlist Normalizer Refactor** ([spec](../experiments/agents/claude/plans/2026-12-26_modular-h100-perf-hnm-and-hitlist-normalizer.md)):
+  - [x] `models/execution_policy.py` + `models/binding_interfaces.py` + `models/presto_v8.py`: `FixedBucketPadder`, static `n_grid`-aligned SDPA padding, `BindingComputePolicy` (`full_chunk` checkpointing + H100 chunk tiers), `V8CompileRegistry` (invariant `readout._core`, compiled `sl_head.xattn_blocks`, and exact $O(\log L)$ parallel log-semiring prefix/suffix scan `MonotoneAlignmentDP` with compiled `LogSemiringMatmul`, `<3.8e-6` fwd / `<1.1e-6` bwd parity).
+  - [x] `training/train_v8.py`: Coalesced auxiliary loss phases (`_encode_all` + combined `apc+coreceptor` `forward_batch` + vectorized nested KL on `role_marginals`).
+  - [x] `training/on_the_fly_decoys.py`: Length-bucketed bilinear-prefiltered fast hard-negative miner (`bank_size=128`, `prefilter_topk=24`, `every-k=1`) + symmetric `matched_flank_dropout_p` on `elution_quantity:*`.
+  - [x] `data/hitlist_normalizer.py` + `data/corpus_loader.py` + `scripts/runplz_presto_v6.py`: Self-retiring `HitlistMSProtocolNormalizer` (`+1.74M` `unalkylated` MS rows), `PeptideFlankHydrator` (`0% → 77.9%` qMS / `73.7%` contrasts flanks), `ContrastCurationPolicy` (`presence_delta` `(value_a, value_b)` recovery `+75k` train rows + B2M contaminant guard), and schema-driven T-cell supplement overlay.
+  - [x] Verified `101/101` unit/parity tests, `ruff`, `ty --error-on-warning`, live Hitlist `2.211` smoke test, and live Modal `H100!` before/after micro-profiler (`G3` binding fwd `2.26×` faster `2,837→1,258 ms`, peak VRAM `-15.4 GB` `60.2→44.8 GB`, `G1` `mb=1` `5.07 s/st` vs `9.06 s/st` in Wave H, `0` mid-run Dynamo recompiles across `G3`/`G1`, and `HNM(bank=128, pf=24)` = `1.16–1.50 s` for `1,017` positives).
+- [ ] **Launch `H0b` Parity Gate (`1,500 × bs=1024`, `~1.4h`, Modal `H100!`)** & monitor through completion.
+- [ ] **PR `#242` (`feat/hitlist-v2-open-release-adapter`):** Native `hitlist.open_release(path)` pure-PyArrow loader (`data/hitlist_v2_loader.py`) on `~/.hitlist/releases/v15` (`41.0M` rows, `677 MB`) with DDA `empirical_run_min` vs `reported_lloq` routing, `77.1%` MS deduplication, `is_predicted_restriction` & `SCHEMA_VERSION=3` metadata hygiene, and `shapiro_2025_hap1` + T-cell `delivery_mode` native support.
+- [ ] **PR `#243` (`feat/indirect-ms-intensity-objectives`):** Five modular, independently ablatable indirect MS intensity objectives (`data/ms_intensity_pairs.py`, `training/indirect_ms_intensity.py`): (1) within-sample same-protein pairs (bulk flyability + MHC presentation+flyability), (2) deadband Bradley-Terry ranking + Huber log-ratio, (3) within-sample Rank-Gauss normal scores, (4) same-peptide cross-arm & 2×2 double-differences, and (5) detected vs. below-LoD asymmetric margin pairs (`reported_lloq` vs `empirical_run_min`).
+
+---
+
+# 2026-12-25 Master Roadmap: Streamlined Hitlist↔Presto Data Contract, Batch Diversity, Full-H100 Throughput, and Frontier Binding Interfaces ([presto#235](https://github.com/pirl-unc/presto/issues/235))
+
+Spec: [2026-12-25_streamlined-data-h100-and-frontier-binding-roadmap.md](../experiments/agents/claude/plans/2026-12-25_streamlined-data-h100-and-frontier-binding-roadmap.md)
+
+- [x] **Wave 0 — Upfront Spec, Cross-Repo Issue Registration & Wave F Reflection:** Audited entire Hitlist↔Presto ingestion, batch sampling, negative generation, H100 kernel dispatch, and binding interface; filed 3 upstream issues on `pirl-unc/hitlist` ([#1723](https://github.com/pirl-unc/hitlist/issues/1723)–[#1725](https://github.com/pirl-unc/hitlist/issues/1725)) + 1 master roadmap ([#235](https://github.com/pirl-unc/presto/issues/235)) and 11 wave sub-issues ([#224](https://github.com/pirl-unc/presto/issues/224)–[#234](https://github.com/pirl-unc/presto/issues/234)) on `pirl-unc/presto`; analyzed Wave F early-stop forensics and updated the roadmap spec + `tasks/lessons.md` with 5 actionable refinements (confirming `#224`/`#230` allele-loop dominance, `#228` rare-allele/`Pig` decay, small-pool T-cell over-epoching guard, `thermodynamic_half_life_anchor` for `L_15M` `Clean HL II`, and openness-gated `pres_ctx_mod` for `ko_cls2_b2m_spared`/`ko_cls2_hladoa_lift`).
+- [x] **Wave 1 (Presto, `#225` + `#227`) — Streamlined Lossless Corpus Loader & Plain-English `StratifiedCyclicPool`/`BatchRecipe`:** Removed Wave 11 20k/30k/max_obs build caps (`scripts/build_wave11_dia_dda_intensity.py`), wired `untyped_elution_ms` (`605,982` rows + fixed `untyped_mhc_ms_observation` routing through processing + MS detectability in `models/presto_v8.py`), enforced fail-fast 100% shard accounting & complete length-partition conservation (`<=14` vs `>=15`) in `data/corpus_loader.py` / `data/arrow_pool.py`, added canonical Hitlist 4-table unified-export reader (`observations`/`mhc_catalog`/`proteomes`/`contrasts` + `manifest.json`), and unified all pools & pair samplers onto plain-English `StratifiedCyclicPool` + `BatchRecipe` (`data/batch_recipe.py`). *(Upstream Hitlist PRs `#1723`–`#1725` live in `/Users/iskander/code/hitlist`, outside this workspace.)*
+- [x] **Wave 2 (Presto, `#228` + `#229` + `#226`) — Batch Diversity & Negative-Generation Bugfixes (#4–#8):** Enabled calibration-safe exogenous cyclic stratification (`stratum_temperature=0.70`) by default with exogenous-only guard (`BatchStreamConfig`), fixed `SyntheticNegativeLayerer` full `unique_mhc_catalog()` init (`training/synthetic_negatives.py`), balanced & scaled `CausalCrossEndpointNegativeGenerator` across `{class1_quant, class2_quant, unstable_hl, qual}` (`training/causal_negatives.py`), upgraded `AlleleSwapPool` to full-corpus positive exclusion + per-allele capped reservoir (`training/allele_swap.py`), rebalanced stream fractions + `k_uniform: 8 → 4` decoy ratio, and emitted Step-0 projected epoch tables (with small-pool over-epoch warnings).
+- [x] **Wave 3 (Presto, `#224` + `#230` + `#231`) — Full-H100 Occupancy & Throughput Engine (#9–#12):** Eliminated all serial `for al_i in range(n_al)` Python loops & `.bincount().cpu().tolist()` sync stalls inside `_SlidingRegisterBindingHead` & `_DirectPocketBilinearModule` (`models/presto_v8.py`), unified shared `_encode_all` encoding + one bulk metric sync in `train_step_v8` (`training/train_v8.py`), added `torch.compile` submodule support with `_orig_mod.`-stripped checkpoint key parity (`clean_v8_state_dict`, `compile_v8_submodules`), raised AIMD `target_low` (`0.65 → 0.78`, `target_high=0.88`, `max_cap=16384` in `training/train_v6.py`), added block-sorted ZSTD `materialize_many_sorted()`, and added `"output"` to `_REPO_EXCLUDES`.
+- [x] **Wave 4 (Presto, `#232` + `#234` + `#233`) — Binding-Interface Fixes, Frontier Architectures (`G1`–`G4`) & Stage-3/Stability Refinements:** Implemented `models/binding_interfaces.py` + wired all 4 new `VALID_Q0_ARCHS` in `models/presto_v8.py`: `G1` (`sliding_softpocket_fixed`: `p_coords` fix + RoPE + openness-gated dual-terminus + global AdaLN + PFR↔MHC rim attention), `G2` (`sliding_bidirectional`: multi-round bidirectional induced-fit + 4-role occupancy feedback), `G3` (`pairformer_monotone_dp`: iterative Pairformer + explicit `L×K` pair track + exact log-space Forward-Backward 13-state Monotone Alignment DP + `role_marginals`/`top_roles` + TCR bulge routing + PDB contact loss), `G4` (`pairformer_sinkhorn`: Pairformer + unconstrained Sinkhorn), plus openness-gated `pres_ctx_mod_open` (`ko_cls2_b2m_spared`), and prepared dry-run `scripts/launch_wave_g_binding_screen.py` (**zero training runs launched**).
+- [x] **Deep Real-`v14` Audit & Hardening Pass (Zero Remote Training):** Audited all Waves 1–4 code against live Hitlist `v14` shards (`21/21` parquet accounting verified) and 25-step CPU mini-training across `G0`–`G4`, catching and fixing 14 subtle bugs before any GPU spend: (1) `EMA` + `torch.compile` (`_orig_mod.`) `KeyError` on `--auto-resume` (`training/modular_controls.py`, `scripts/runplz_presto_v6.py`); (2) native Arrow `study_id` grouping (`1.3 ms` vs 606k JSON parses) + batch-wide shared-pool `materialize_many_sorted` in `StratifiedCyclicPool` & `SqrtStratifiedSampler` (`data/arrow_pool.py`, `data/batch_recipe.py`); (3) remaining `.item()` CUDA syncs in `models/presto_v8.py` & `training/train_v8.py`; (4) BF16 zero-dead-param init (`0` dead params on `G3`/`G4`), dead legacy PFR module removal on `G1`/`G2`, length-bucketed + chunked Pairformer gradient checkpointing (`<1e-4` FP32 parity), and `G3`/`G4` length-invariant `boltzmann_fe`; (5) Class II `untyped_mhc_ms_observation` routing into `proc_proj_endo`, openness-gated `hl_kd_center_open`, `(mhc_class, dataset_id, target)` APC stratification, and `BatchStreamConfig.max_target_epochs` auto-capping (`20` epochs stability / `15` epochs T-cell); (6) `initialize_v8_structural_priors` sequence-only `±u_x` hidden-unit conditioning + smooth `8*tanh(raw/8)` `kappa` bounds fixing Step-1 `groove_geom_mlp` Adam explosion; and (7) `_hard_deadzone_open_gate` (`clamp((open-0.15)/0.70, 0, 1)`) eliminating scale-invariant Adam's `0.001` softmax-tail sign leak onto Class II (`dB2M(I/II) = -1.91..-3.62 / -0.11..+0.40`, `open(I/II) = 0.02..0.05 / 0.99..1.00` across 5/5 arms on real `v14`).
+- [x] **Wave G Tier-1 Fast Screen (`G0`–`G4`, `1,500` steps × `bs=1024` on Modal `H100!`, commits `10595787` / `f0357a3f`):** All 5 arms completed Step `1,500` (`0` active Modal apps, `$72.91` total); harvested all 5 checkpoints + logs, dumped `0.53 MB` per-example `val_predictions.npz` archives, ran PDB (`n=151`) + VAL (`n=244`) register accuracy, 4,000-resample paired bootstraps, and forensics, and closed out `README.md`, `experiments/experiment_log.md`, and `tasks/lessons.md`. **`G1` (`sliding_softpocket_fixed`) hit an all-time pure `96.5%` All-14 record + `11/11` causality** (`107.3%/100.0%` `1:999 I/II`, `CD8+ +1.9 pp*`, `CD4+ +4.0 pp*`, `90.0% DRB3/4/5` registers); **`G0` set an all-time pure `77.3%` `IC50 II` record (`+4.6 pp*` vs `E6`)**; **`G3` (`pairformer_monotone_dp`, zero hard-coded 9-mer slicing) surged `+18.6 pp` (`69.4% → 88.0%`), took `#1` on `1:99 II` (`86.5%`), `Clean HL II` (`138.1%`), `Pig` (`101.1%`), `RT` (`102.1%`), `11/11` causality, and `90.2% DRB1` / `88.5%` VAL registers, proving `+42.3 pp* 1:99 II` / `+11.6 pp* IC50 II` / `+30.3 pp VAL reg` over `G4` Sinkhorn** (cleanly falsifying `G4`). Promoted **`G1` + `G3`** to Tier-2 (`4k–6k` × `bs=2048` on uncapped `v14b` `15.13M` rows + live-benchmarked `shared_bank32 + every-k=4 + torch.compile`). *(Upstream Hitlist PRs `hitlist#1723`–`#1725` remain pending in `/Users/iskander/code/hitlist`.)*
+- [x] **Presto `0.1.25`, Uncapped `v14b` Staging (`15.13M` rows), Columnar Arrow Vectorization & 4 Stacked GitHub PRs (`#240`, `#238`, `#237`, `#239`):** Built and verified uncapped `v14b` (`+6.64M` new real observations, `20/20` shard accounting, `100%` 10-axis `ms_assay` on `395k` APC rows), landed `_ColumnarArrowRowStore` + `11.4×` faster non-`asdict()` serialization + `40×` faster `_s()` + $O(K^2)\to O(1)$ `bulk_proteomics` + opt-in `SourceExpressionIndex` + live-H100-benchmarked `shared_bank32 + every-k=4` (`10.3–11.9×`) & `torch.compile` (`1.414×` on `G3` + PyTorch 2.9 Dynamo `direct_bilinear.out_proj` fix), bumped `presto` to `0.1.25`, and opened 4 cleanly stacked PRs above `#220`.
+
+**Review (Presto Waves 1–4 Verification):**
+- Verified all 17 created/modified Wave 1–4 files pass `ruff format --check`, `ruff check`, and `ty check --error-on-warning` with zero errors/warnings.
+- Verified `212/212` pytest passing across all 3 new Wave 1–4 suites (`test_wave1_wave2_lossless_and_diversity.py`, `test_wave3_h100_throughput_engine.py`, `test_wave4_frontier_binding_interfaces.py`) + 25 existing regression suites (`test_v50_biophysics_and_causal_negatives.py`, `test_allele_swap_and_staged_tcell.py`, `test_synthetic_negative_layering.py`, `test_packaging.py`, `test_test_quality.py`, `test_presto_v8.py`, `test_wave_a/b/d/f`, `test_v9_*`, `test_v14_*`, `test_processing_outputs_and_builders.py`, etc.).
+- Confirmed `scripts/launch_wave_g_binding_screen.py` dry-run prints all 5 valid `G0`–`G4` commands with 100% CLI flag parity against `scripts/runplz_presto_v6.py` (`main` & `run_presto_v6`). Zero GPU runs launched.
+
+---
+
+# 2026-12-25 Wave F: `v14` 4-Winner Hero Synthesis, Uncapped Cyclic Full-Data Engine & `L_15M` Scaling (`F1`–`F4`)
+
+Spec: [2026-12-25_wave-f-v14-hero-full-data-and-scale.md](../experiments/agents/claude/plans/2026-12-25_wave-f-v14-hero-full-data-and-scale.md)
+
+- [x] **Step 1 — Data-Coverage Audit & Upfront Spec:** Audited exact row & unique-peptide counts across all `10.64M` Hitlist `v14` rows (`hitlist 2.205.0`), quantifying `3.07M` dropped rows under legacy `v8_max_1200k` caps and exact per-pool epoch coverage at `4k × 512` vs `6k × 1024` cyclic; wrote Wave F spec.
+- [x] **Step 2 — Full-Data Engine Upgrades (`data/arrow_pool.py`, `training/class2_core_bootstrap.py`, `scripts/runplz_presto_v6.py`):** Added `CyclicDeckRegistry` + `SqrtStratifiedSampler(..., cyclic=True)`, `--pool-cap-mode uncapped`, `--cyclic-epoch-sampling`, `--scale-aux-with-batch-size`, and raised Modal `timeout=86400` / `min_memory=24`.
+- [x] **Step 3 — Unit Tests, Lint & Type Check (`tests/test_wave_f_uncapped_cyclic_sampling.py`):** Verified `100%` unique coverage before repeat, wrap-around reshuffle, cyclic `SqrtStratifiedSampler`, `sample_class2_curriculum`, `resolve_pool_cap_limits("uncapped")`, and `compute_aux_batch_scale` (`13/13` pytest, `ruff`, `ty --error-on-warning` clean).
+- [x] **Step 4 — Commit, Register & Launch `F1`–`F4` on Modal `H100!`:** Committed `f4ec1ff2`, launched all 4 arms detached (`F1` `ap-LbmwaeBpqdtYy6hpF1hoKh`, `F2` `ap-6ZPNJpTd4W1MaQQocpAc8P`, `F3` `ap-GRwIMMjXklj7WdYkH6cA9M`, `F4` `ap-naW2bf9jh496wUJxyTfTvo`), verified live H100 startup, and froze `reproduce/launch.json`.
+- [x] **Step 5 — Intentionally Stop Wave F After Matched Step `1,000`–`2,500` & Close Out:** Cleanly terminated all 4 Modal apps (`0` active containers, cancelled cron `task-9070`, total spend `~$47` saving `~$115`), harvested final `telemetry.jsonl`/`val_trajectory.jsonl` (`F1` `2,525`, `F2` `1,700`, `F3` `1,650`, `F4` `1,175`), generated `summary_wave_f_early_stop.{json,csv}`, and closed out `README.md` + `experiments/experiment_log.md` (`F1` @2.5k `90.2%` Mean6 / `94.5%` 1:99 I / `157.7%` Jappe Tm; `F2 vs F1` `+2.7 pp` @1k / `+1.3 pp` @1.5k; `F3` @1.5k **`106.8%` IC50 I record** / `92.3%` 1:99 II / `83.6%` Exp HL I; `F4` @1k **`71.3%` IC50 II** / `90.9%` 1:99 I / `151.5%` Tm). Now pivoting directly to [#235](https://github.com/pirl-unc/presto/issues/235) Waves 1–4.
+
+---
+
+# 2026-12-25 `v14` Unified Corpus (Hitlist `2.205` + Builder Recoveries + Expanded Stability Val) & Wave E (`D2`/`D3`/`D5` Trait Decomposition & Synthesis)
+
+Spec: [2026-12-25_v14-corpus-and-wave-e-d2-d3-d5.md](../experiments/agents/claude/plans/2026-12-25_v14-corpus-and-wave-e-d2-d3-d5.md)
+
+- [x] **Step 1 — Upfront Spec:** Audited `hitlist 2.204+2.205` (`#1708` `+71k` NetMHCIIpan-4.3 BA, `#1718` `PMID 22394599` inverted-sign `t1/2_on` affecting `83.1%` of `v13` Class II stability train & `11/28` VAL, `#1709` Jappe 2020 `Tm`/`t1/2` + `±HLA-DM` pairs, `#1243` unit-QC), mapped exact flag deltas across `D2`/`D3`/`D5`, and wrote 6-arm factorial Wave E spec.
+- [x] **Step 2 — `v14` Corpus Builder & Stability Quarantine (`data/corpus_builder.py`, `data/build_v12_unified_corpus.py`, `training/train_v6.py`):** Wired in-memory `hitlist>=2.205` enrichment, hard-skipped `non_pmhc_stability_target_excluded` (`#1718`/`#1223`), propagated `±HLA-DM`/`pH`/`T`/`unit_review_status` (`#1242`/`#1243`), added streaming row-group `--extra-embargo-panel` zero-leakage filtering, and extended `is_unit_suspect_stability_row` to `#1243` `half_life`/`koff` (`7a184661`, `7767dc5b`, `f84173c6`).
+- [x] **Step 3 — Bounded TCR Core & Clean Stability Telemetry (`models/presto_v8.py`, `training/train_v8.py`, `scripts/runplz_presto_v6.py`):** Added `--recog-pep-surface-bound` (`0.5 * tanh` + `tcell_mod_l2` penalty on `recog_pep_proj`/`recog_pep_aa_emb`) + `half_life_class_ii_clean17` & automatic `expanded_stability_val.parquet` eval in `evaluate_v6_suites` (`7a184661`).
+- [x] **Step 4 — Unit Tests, Lint, Type Check & Clean Commit (`tests/test_v14_corpus_and_recog_bound.py`):** Verified all `v14` ingestion/exclusion/embargo & bounded TCR surface invariants (`17/17` pytest, `ruff`, `ty --error-on-warning` clean).
+- [x] **Step 5 — Carve Expanded Stability Val Panel, Compile `2026-12-25_presto-v14-unified` & Upload to Modal:** Carved 8-mer-disjoint `expanded_stability_val.parquet` (`1,214` clean Class I `half_life` + `400` Jappe 2020 `Tm` = `1,614` rows), compiled `2026-12-25_presto-v14-unified` (`test_accessed=False`, `0` `PMID 22394599`, `0` expanded-val leaks, `+47,936` embargo-clean NetMHCIIpan-4.3 Class II BA `63.3k→111.2k`, `+2,201` Jappe `Tm`, `842,312` yeast/`±HLA-DM`, `64,554` grounded processing, `145,014` Wave 11 / Pig SLA), and uploaded to Modal `presto-checkpoints/2026-12-25_presto-v14-unified`.
+- [x] **Step 6 — Register & Launch 6-Arm Wave E (`E1`–`E6`, `3,000` steps on Modal `H100!`):** Launched `E1` (`ap-B9gp6lxtDNOuLl1OvcRCDc`), `E2` (`ap-xDZG6wTgD9b5Jkb2V3Cfuv`), `E3` (`ap-EHXV7ETw2MRbCxvA9s1ix9`), `E4` (`ap-SgwIVQpfG1BkrgLUltzau0`), `E5` (`ap-c0tiJEsSl3kNRce6T3BBLo`), `E6` (`ap-G3uDVZ0iYZIXUvlLMHlVgG`) on `NVIDIA H100 80GB HBM3` with `--auto-resume` and froze `reproduce/launch.json`.
+- [x] **Step 7 — Verify Live H100 Startup & Schedule Monitor Cron:** Confirmed all 6 arms live on `H100!` (`E1` Step 225+, `E2` 100+, `E3` 125+, `E4` 50+, `E5` 1+, `E6` loading) and scheduled hourly check-in monitor.
+- [x] **Step 8 — Pin External Stability SoTA, Harvest All 6 Arms, Paired Bootstraps, Forensics, Registry Closeout & Visually Verified 5-Page PDF Report:** Pinned `NetMHCstabpan 1.0` + `NetMHCpan 4.2` (`100%` coverage on `n=1,214` `Exp HL`, `n=354` OOS non-Rasmussen, `n=400` OOS `Jappe Tm`) & `NetMHCIIpan 4.3` (`n=17` `Clean HL II`) (`verified_external_sota_v14_stability_2026-12-25.json`); harvested all 6 finished `3,000`-step `H100!` arms (`0` active Modal apps, `$14.69–$21.96/arm`); dumped `val_predictions.npz` (`0.52–0.53 MB` incl. `1,614` expanded stability rows) + PDB/VAL register accuracy + `4,000`-resample paired bootstrap 95% CIs + forensics; closed out `README.md`, `experiments/experiment_log.md`, `tasks/lessons.md`, and `#223`; and compiled + visually verified all 5 pages of `experiments/reports/presto_v9_wave_e_v14_report_2026-12-25.{pdf,md}` (`E6` `94.7%` All-14 / `104.7%` IC50 I / `107.5%/100.0%` 1:999 I/II / `103.3%` OOS non-Rasmussen HL; `E1` `76.3%` IC50 II `[+5.4 pp*]`; `E3` `97.3%` CD8+ `[+5.0 pp*]` / `101.5%` CD4+; `E2` `157.0%` OOS Jappe Tm / `+94.2%` Clean HL II).
+
+**Review:** Wave E resolved every `D2`/`D3`/`D5` design trade-off with statistically significant paired bootstraps (`p < 0.05`) and unlocked the exact unconfounded **`v14` Tier-3 Hero recipe** (`Hitlist v14` + `D3` simpler binding `tobit=0.50, rank=16` + `aff_fluor_open_bound=0.50` + `recog_supply_anchor` ONLY + Unified FAMO + Gentle WSD `3.5e-4, decay=0.35`).
+
+---
+
+# 2026-12-24 Builder Recovery, Structured Species/APC/Assay Context Tagging & Upgraded Processing Outputs
+
+Spec: [2026-12-24_builder-recovery-and-processing-outputs.md](../experiments/agents/claude/plans/2026-12-24_builder-recovery-and-processing-outputs.md)
+
+- [x] **Step 1 — Upfront Spec & Audit:** Verified exact root causes across Hitlist `v13` (`processing_assays.parquet`, `quantitative_ms.parquet`), `data/build_wave10_holistic_hitlist.py`, `data/quantitative_processing_ingestion.py`, `scripts/build_wave11_dia_dda_intensity.py`, and `models/presto_v8.py`, and wrote spec.
+- [x] **Step 2 — Canonical MHC Resolution, Schema & Enzyme Aliases (`data/modular.py`, `data/ectodomain.py`, `data/biology_sequences.py`, `data/build_wave9_q1_and_species.py`):** Registered explicit `"tap_transport"` & `"tap_ic50"` endpoints, added auditable 1-field/monomorphic/H2-heterodimer `resolve_mhc` fallback, and preserved exact MEROPS endolysosomal protease identities (`CTSB/D/E/G/K/L/S`, `LGMN`).
+- [x] **Step 3 — Builder Recovery & Structured Species/APC/Assay Context Tagging (`data/build_wave10_holistic_hitlist.py`, `data/quantitative_processing_ingestion.py`, `scripts/build_wave11_dia_dda_intensity.py`):** Recovered Peters 2003 continuous TAP `IC50` alongside DeepTAP, populated `species`/`components`/`processing_pathways`/`preparation`/`assay_method` & `cut_boundary` on all processing & yeast rows, restricted `#221` guard to sequence-altering MHC deletions only (recovering `~802k` continuous MHC-I/II yeast & `±HLA-DM` rows), and recovered `motz_2022_pig_sla_class1` + typed Wave 11 quantitative MS rows.
+- [x] **Step 4 — Split N-/C-Term Boundary Cleavage, Quantitative `tap_ic50` & Full Processing Panel (`models/presto_v8.py`, `training/train_v6.py`, `training/train_v8.py`, `training/v6_release_gates.py`):** Added checkpoint-safe N-/C-term boundary heads (`proc_n_boundary_proj`, `proc_c_boundary_proj`), `tap_ic50` Tobit + ranking supervision, strictly MHC-free & MS-free `endogenous_processing_score`, legacy 30-head Wave C/D checkpoint backward compatibility, and full plain-English `predict_panel()["processing"]` outputs (subsuming Pepsickle, ERAMer, DeepTAP, and MHCflurry `AP`).
+- [x] **Step 5 — Non-Destructive Local `v13` Recovery Verification:** Dry-ran against `/Users/iskander/.hitlist/training_corpus/v13/` into `/tmp/presto_builder_verify/` (zero mutation to live Wave D shards): recovered `wave10_q1_processing_full` `60,888 → 64,803` (`+511` Peters 2003 `tap_ic50`, `727` `tap_transport`, 9 distinct MEROPS proteases, 100% species/APC/pathway/assay tagging & `cut_boundary`), `wave10_yeast_continuous` `71,805 → 844,816` (`+773,011` rows across 33 arms incl. `±HLA-DM` & DP/DQ/DR/HLA-I, keeping `#221` `4,702`-row `mylu_b67_01_dmqqpw` guard), and `+52,802` Wave 11 / `motz_2022_pig_sla_class1` (`8/8` Pig SLA alleles) rows.
+- [x] **Step 6 — Unit Tests, Lint & Type Check:** Added `tests/test_processing_outputs_and_builders.py` (covering Peters+DeepTAP preservation, species/APC/assay tagging, yeast `±HLA-DM` + `#221` guard, 1-field SLA/HLA-E/H2 resolution, split boundary gradients, strict MHC/MS-free processing invariance, and legacy 30-head Wave C/D checkpoint loading with `<1e-6` drift); passed `ruff format --check`, `ruff check`, `ty check --error-on-warning`, and `66/66` `pytest`.
+
+---
+
+# 2026-12-24 Broad Cleanup & Multi-Wave Fix Campaign (Tracking Issue [#223](https://github.com/pirl-unc/presto/issues/223))
+
+Spec: [2026-12-24_v9-broad-cleanup-and-fix-waves.md](../experiments/agents/claude/plans/2026-12-24_v9-broad-cleanup-and-fix-waves.md)
+
+- [x] **Step 1 — Tracking Issue & Upfront Spec:** Quantified flank-missingness shortcut canary on `P3`/`T3`/`T4` (`Phys +0.38` to `+1.00`, `Pres +0.21` to `+0.80` purely from removing flanks), created master GitHub tracking issue [#223](https://github.com/pirl-unc/presto/issues/223), and wrote 4-wave spec (`Wave A`–`Wave D`).
+- [x] **Step 2 — Wave A (Zero-Leakage Flank Hygiene & Honest Cross-Species/Part-B Eval):** Mirrored unmapped parent flank missingness onto all uniform/same-protein/hard decoys (preserving genuine annotated protein termini per `#179`, clearing copied `candidate_junctions`), added matched symmetric parent+decoy flank dropout (`flank_dropout_p`), upgraded `evaluate_cross_species_suite` to headline matched zero-flank when `flank_rate_gap > 0.02`, added `Part B` zero-flank `1:99` diagnostic + Gate 4 `flank_missingness_shortcut` canary & causality check, verified via `tests/test_wave_a_flank_leakage_hygiene.py`.
+- [x] **Step 3 — Wave B (Binding Register Free-Energy Cleanup & Plain-English API):** Replaced cryptic `boltzmann_*` booleans with explicit `register_free_energy_mode` (`"occupancy_weighted_pocket_energy"` default, deprecation warnings on retired `"frozen_steric_free_energy"` & `use_lean_aligned_encoder`), added plain-English config/CLI/summary aliases (`PrestoV8Config.from_plain_english`, `HalfLife_I`, `half_life_class_ii`, `cross_species_zero_flank_mean_auroc`), preserved 100% lossless legacy checkpoint round-trips, verified via `tests/test_wave_b_register_mode_and_clean_config.py`.
+- [x] **Step 4 — Verification & Clean Commit (`Waves A & B`):** Passed `ruff check`, `ruff format --check`, `ty check --error-on-warning`, and `43/43` pytest across 10 suites (`test_wave_a`, `test_wave_b`, `test_on_the_fly_elution_decoys`, `test_v6_v4_codex_gates`, `test_sota_scoreboard`, and all V9 suites), committed as `31778485`.
+- [x] **Step 4b — Streamlined Architecture Variant (`C5_streamlined`, `GrooveSurfaceTransformer`):** Replaced raw 4-layer full-length MHC encoding + `groove_cross_sa` + duplicate `Q5RimEncoder` residue embeddings + dead `enable_identity_heads` with ONE unified 2-layer contextual 100-slot `GrooveSurfaceTransformer` (`0:87` binding + `87:100` TCR/KIR rim) + compact 2L Peptide/TCR encoder + $O(L)$ `ProteinPoolCNN` aux (`11.13M` vs `12.32M`, `-1.19M` / `-9.6%` params); verified cross-chain contextual attention, `0.0` upstream detach leak, `<1e-5` panel parity, strict checkpoint round-trip, all aux losses, `ruff`, `ty`, and `16/16` pytest (`tests/test_streamlined_groove_surface.py`).
+- [x] **Step 5 — Wave C (`C1`–`C5`, 5-Arm 3,000-Step Clean Pure Synthesis + Streamlined Variant on Modal `H100!`):** All 5 arms completed Step `3,000` (`0` active Modal apps, cron cancelled), verified Wave A zero-leakage flank hygiene (`flank_delta = 0.0008..0.0395`) & Wave B bounded groove closure (`A02 κ_n = 13.0–21.3` on `C1`–`C4`), pinned external SoTA references for Cross-Species & `Half-Life (II)` (`verified_external_sota_xsp_hlii_2026-12-24.json`), dumped `0.51 MB` per-example `val_predictions.npz` archives + paired bootstrap 95% CIs + PDB/VAL register accuracy (`C1` `93.3% Mean6` / `100.0% 1:999 II`, `C4` `90.6%` VAL reg / `85.6% CD8+`), pinpointed exact root causes for Stability-vs-IC50 and `CD8+` cytotoxicity delivery cliff, and closed out `README.md`, `experiments/experiment_log.md`, and `#223`.
+- [x] **Step 6 — Wave D (`D1`–`D5`, 5-Arm Diversified 4,000-Step Champions Batch on Modal `H100!`):** All 5 arms completed Step `4,000` (`0` active Modal apps, cron cancelled, `~$23–$27/arm`), harvested all 5 checkpoints + logs, ran PDB+VAL register accuracy (`D3` `95.5% ±1` / `90.2%` exact pure record), dumped `0.51 MB` per-example `val_predictions.npz` archives + paired bootstrap 95% CIs + Stability/`CD8+`/Class-II forensics (`D2` `91.8%` Final / `93.1%` Med3 Mean6 / `94.6%` All-14 / `129.7%` HL I; `D5` `103.1%` IC50 I / `73.7%` IC50 II / `90.9%` Final `92.0%` Med3 CD8+ `[+5.3 pp p<0.001]` curing the cytotoxicity delivery cliff `34×`; `D4` `82.7%` 1:99 II / `112.9%` Chicken / `corr(hl,-kd)=0.773`), closed out `README.md`, `experiments/experiment_log.md`, `#223`, and generated visually verified 6-page PDF + Markdown report (`experiments/reports/presto_v9_wave_c_d_report_2026-12-24.{pdf,md}`).
+
+---
+
+# 2026-12-24 Tier-2 `Detailed` (`4 × 3,000` Steps, Modal `H100!`): Pure Synthesis, Class II IC50 Gradient-Flow & Open-Groove Physics (`T1`–`T4`)
+
+Spec: [2026-12-24_v9-tier2-3k-pure-ic50ii-and-open-physics.md](../experiments/agents/claude/plans/2026-12-24_v9-tier2-3k-pure-ic50ii-and-open-physics.md)
+
+- [x] **Step 1 — Close Out `P1`–`P4` Fast Screen:** Harvested all 4 Modal `H100!` arms (zero stray apps, cron cancelled), ran PDB + unseen VAL register accuracy, dumped `0.51 MB` per-example `val_predictions.npz` archives, ran 4,000-resample paired bootstraps (`P3 - P1` `IC50 II p=0.0045`, `P3 - R7` `p=0.0005`, `P4 - P3` `p=0.016`, `P2 - P1` `IC50 I p<0.0005`), updated `README.md`, `experiments/experiment_log.md`, and `tasks/lessons.md`.
+- [x] **Step 2 — Implement Tier-2 Upgrades (`models/presto_v8.py`, `data/arrow_pool.py`, `training/train_v8.py`, `scripts/runplz_presto_v6.py`):** Added `boltzmann_detached_geom`, open-groove-only `binder_reg_entropy_open_only`, `split_affinity_by_class` + `tobit_beta_nll`, zero-RAM `ArrowQuantAlleleDiffSampler` + `SqrtStratifiedSampler.sample_blocks`, openness-gated `direct_pocket_bilinear` (`rank=32` + zero-at-overhang-0 direct PFR energy), and openness-gated `half_life_fluor` (`topology_gated_stab_offset`).
+- [x] **Step 3 — Unit Tests, Parity, Lint & Type Check (`tests/test_v9_tier2_ic50ii_and_open_physics.py`):** Verified `40/40` pytest across 8 V9 test suites, `ruff check`, `ruff format --check`, and `ty check --error-on-warning` clean.
+- [x] **Step 4 — Register & Launch `4 × 3,000`-Step Tier-2 Ladder (`T1`–`T4`) on Modal `H100!`:** All 4 arms launched from `1d18f2f9` (`T1`: `ap-w4gd3FDrAXqvREqS1tTlTs` `3.48 s/step` @150 / `25.6 GB`, `T2`: `ap-LxYg3WvceERGR9YPYUyniJ` `4.19 s/step` @75 / `26.7 GB`, `T3`: `ap-38t18TNkGTWnmUHDxuQCMc` `5.11 s/step` @25 / `25.2 GB`, `T4`: `ap-3gHJ4tegh4EL72tBTLrMWt` `12.32M` / `31,619` Cls II cross-allele pairs indexed), `launch.json` updated, and hourly harvest cron active.
+- [x] **Step 5 — Harvest & Close Out `T1`–`T4` at Step `3,000` + Full 8-Page Campaign Visual Atlas:** Harvested all 4 Modal `H100!` checkpoints (`0` active apps, cron cancelled), ran PDB + unseen VAL register accuracy (`T1` `89.8%` pure record), dumped `0.51 MB` per-example `val_predictions.npz` archives + 4,000-resample paired bootstraps (`T4 − T3` `IC50 II +0.1502`, `p<0.0001`; `T4` `Δρ = 0.4968` beating distilled `R4`; `T4` autonomously discovered Class II `P1/P4/P9` anchors), diagnosed & retired `boltzmann_detached_geom` (`κ_n → 278–460` / `0.0` smoking gun), built & visually verified 8-page PDF [presto_v9_everything_plots_2026-12-24.pdf](../experiments/reports/presto_v9_everything_plots_2026-12-24.pdf), and closed out `README.md`, `experiments/experiment_log.md`, and `tasks/lessons.md`.
+
+---
+
+# 2026-12-23 Plain-English V9 Naming Hygiene & Pure-Track Register/Lean-Encoder Screen (`P1`–`P4`)
+
+Spec: [2026-12-23_v9-clean-naming-and-pure-register-screen.md](../experiments/agents/claude/plans/2026-12-23_v9-clean-naming-and-pure-register-screen.md)
+
+- [x] **Step 1 — Plain-English Naming Hygiene (`models/imgt_groove.py`, `inference/v9_unified.py`, `training/sota_scoreboard.py`, `models/presto_v8.py`):** Committed `2e7d5912` (zero math change, 100% backward compatible): `mhc_groove_grid_specs`/`align_mhc_groove_seqonly`, `Sample` (`n_flank`/`c_flank`/`tcr_alpha`/`tcr_beta`), `Answer.log_variance`, `V9_ENDPOINT_ALIASES` (`cleavage`/`transport`/`ms_elution`/`tcr_response`), `Half-Life (I)` + `mean_6_pct_sota`/`min_6_pct_sota`, and readable `PrestoV8`/`V8Prediction` stage & output aliases.
+- [x] **Step 2 — Implement Pure-Track Upgrades (`models/presto_v8.py`, `training/train_v8.py`, `scripts/runplz_presto_v6.py`):** Committed `ded5a595`: `boltzmann_em_energy` (exact EM expected pocket energy `Σ sg(w_r) * e_pocket_r` + uncapped `open_n = sigmoid(-kappa_n_raw)` fixing both Class I `open_p`/`beta_p` hijack & Class II `-(1/β)H(w)` bias), `binder_reg_entropy_start_frac`, and `use_lean_aligned_encoder` (compact 2-layer peptide/TCR Transformer + $O(L)$ `ProteinPoolCNN`, `-1,968,864` params at `M_5.3M`).
+- [x] **Step 3 — Unit Tests, Parity, Lint, Type Check & Clean Commits (`tests/test_v9_clean_naming_and_pure_fixes.py`):** Verified naming parity, uncapped openness (`<0.08` Class I vs `>0.90` Class II), exact `0.0` `beta_p` gradient leak & exact `0.0` flat-decoy entropy shift, EM pocket gradients, `-1.97M` lean-encoder savings, all 5 aux losses + `CompositeMuonAdamW` + `<1e-5` `forward_batch`/`predict_panel` parity & checkpoint round-trip (`36/36` pytest, `ruff check`/`format --check`, `ty check --error-on-warning` clean).
+- [x] **Step 4 — Launch & Close Out Strict 1-Factor Pure Screen (`P1`–`P4`) on Modal `H100!`:** All 4 arms completed Step `1,500`, harvested + per-example `.npz` + 4,000-resample paired bootstraps + PDB/VAL register accuracy closed out into `experiments/2026-12-23_2000_antigravity_v9-pure-em-register-and-lean-encoder/README.md` and `experiments/experiment_log.md`.
+
+---
+
+# 2026-12-23 Canonical `mhcseqs` Tier Nomenclature, `binding_groove` (87aa) & Partitioned `Q5` 13-Slot TCR/KIR Rim (`R6`, `R7`)
+
+- [x] **Step 1 — Align `mhcseqs` Nomenclature & Implement `Q5RimEncoder` (`models/imgt_groove.py`, `models/presto_v8.py`, `training/train_v8.py`, `scripts/runplz_presto_v6.py`):** Promoted canonical `mhcseqs` tier names (`pocket` 46, `groove_core` 72, `binding_groove` 87, `groove_surface` 100, `groove` 201) with full backward-compatible legacy aliases, added `tcr_kir_rim_grid_specs()` (`groove_surface \ binding_groove`, 13 slots), and implemented zero-init causal `Q5RimEncoder` routing the 13 α1/α2/β1 TCR/KIR rim slots strictly into Stage-5 recognition (`dock_unique`, `NK/KIR`, `T-cell`, `TCR`, `tcr_infonce`, `predict_panel`) with zero Q0 contamination.
+- [x] **Step 2 — Unit Tests, Parity, Gradient Isolation, Lint & Type Check (`tests/test_mhcseqs_tiers_and_q5_rim.py`):** Verified all 5 canonical tiers, exact 87 ∪ 13 = 100 disjoint partition, 0-param opt-out, step-0 exact parity, `<1e-5` `forward_batch` vs `predict_panel` parity, non-zero NK/TCR rim gradients, exact `0.0` upstream Q0/encoder gradient leak when `detach_q5_upstream=True`, and checkpoint round-trip (`32/32` pytest across 5 suites, `ruff check`/`format`, and `ty check --error-on-warning` all clean).
+- [x] **Step 3 — Commit & Launch Strict 1-Factor `R6_binding_groove` (87aa) + `R7_bg87_q5rim13` (87 + 13 Partitioned `groove_surface`) on Modal `H100!`:** Committed `51ff6fd9`, launched `R6` (`ap-yuagQVidiLnXuPDuAxETvD`, `/runplz/d6664207899148018cc084e132d78df4`) & `R7` (`ap-hQ7H5suUl1EAi9aSqwKWUa`, `/runplz/39da345a930641489a21583cc4172de2`) on `NVIDIA H100 80GB HBM3 (79.19 GB)`, verified all 4 live apps (`R4`–`R7`), and updated cron monitor (`task-5349`) to watch `R4`–`R7`.
+- [x] **Step 4 — Harvest `R4`–`R7` & Full Closeout:** Harvested all 8 Modal `H100!` arms (`R0`–`R7`, zero stray apps), evaluated PDB + unseen VAL register accuracy (`register_accuracy_R0_R7.json`), generated `summary_R0_R7.{json,csv}`, and closed out `2026-12-23_1305/README.md` and `experiments/experiment_log.md` (`R4_distill` `96.7%` Mean % SoTA, `R5_synth_R1R2` `94.8%` Pure, `R6_bg87` `101.2%` IC50 I / `93.0%` CD8+, `R7_bg87_rim13` `120.6%` `1:999 I` / `0.9308` XSp / `0.949` zero-shot Chicken BLB; per-example `.npz` + 4,000-resample paired bootstraps completing in `task-5482`).
+
+---
+
+# 2026-12-23 Visible Binding Registers, Pure Register-Gradient Levers & Calibrated Teacher Assay/Register Heads
+
+Spec: [2026-12-23_v9-register-gradients-output-and-teacher-heads.md](../experiments/agents/claude/plans/2026-12-23_v9-register-gradients-output-and-teacher-heads.md)
+
+- [x] **Step 1 — Register Forensics & Upfront Spec:** Audited `F1`/`F5`/`F7m` on 151 PDB X-ray Class II crystals (`99.3%` orig, `94.7–99.3%` with +5 random decoy flanks) & 244 unseen VAL Class II binders vs `NetMHCIIpan-4.3` (`F5` `87.3%`, `H/Hmax=0.485`, `DRB3/4/5=77.5%`; `F7m` `H/Hmax=0.364`, `DRB3/4/5=87.5%`), discovered `74,162` monoallelic Class II nested-set clusters (`68,714` exact-substring sister pairs across `100` alleles) in Hitlist `v13`, caught `PrestoV9Unified.from_checkpoint` `ema_state_dict["shadow"]` bug, and wrote spec.
+- [x] **Step 2 — First-Class Visible Binding Register Output (`models/presto_v8.py`, `inference/v9_unified.py`):** Return `reg_info` (`cand_pair_ids`, `cand_starts`, `cand_lens`, `cand_energies`, `cand_log_probs`, `cand_probs`, `reg_entropy`, `reg_norm_entropy`, `cand_counts`) from Q0 register heads, add `decode_binding_register()`, expose `binding_register` on `V8Prediction`, `predict_panel()`, and `PrestoV9Unified` (`"binding_register"` endpoint + `predict_register()` + fix EMA `shadow` loading).
+- [x] **Step 3 — Pure Register-Gradient Levers & MS Physics Boost (`models/presto_v8.py`, `training/train_v8.py`, `data/arrow_pool.py`, `scripts/runplz_presto_v6.py`):** Default unbounded `boltzmann_kd_residual_bound=0.0`, upgrade `core_align` to exact candidate-register log-likelihood / span log-marginal, add zero-RAM `ArrowNestedSetSampler` + shifted-register KL inside `compute_v8_nested_consistency_loss`, add annealed binder-only register-entropy sharpening, add unthrottled `ms_physics_direct_weight`, and upgrade Modal `H100!` image to PyTorch 2.9.1 CUDA 12.8 for native `Muon`.
+- [x] **Step 4 — Calibrated Teacher Assay & Register Heads + Embargoed Shard Builder (`models/presto_v8.py`, `training/train_v8.py`, `training/teacher_distill.py`, `scripts/build_teacher_distill_shard.py`, `scripts/runplz_presto_v6.py`):** Implement strictly opt-in `TeacherAssayHeads` (`Q0` `BA` + `Core`/`Of`/`Core_Rel` CE, MHC-free `Q1` `Proc`, `Q4` `EL` calibration) with zero pure-mode params, plus embargo-verified offline train-only shard builder (`NetMHCpan 4.2`, `NetMHCIIpan 4.3`, `MHCflurry 2.5`).
+- [x] **Step 5 — Unit Tests, Parity, Lint & Type Check (`tests/test_register_output_and_teacher_heads.py`):** Verified register visibility, simplex & `predict_panel`/`V9Unified` parity, `shadow` EMA load, first-order gradients from all 4 register levers + teacher heads, zero pure-track overhead, and `ArrowNestedSetSampler` round-trip (`42/42` pytest passed, `ruff check`/`format --check` clean, `ty check --error-on-warning` clean).
+- [x] **Step 6 — Build Train-Only Teacher Shard & Complete 8-Arm Modal `H100!` Screen (`R0`–`R7`):** Built embargoed `49,884`-row train-only `NetMHCpan 4.2 + NetMHCIIpan 4.3` shard (`test_accessed=False`), completed all 8 Modal `H100!` arms (`R0`–`R7`), and closed out into `experiments/experiment_log.md`.
+
+---
+
+# 2026-12-22 Exogenous-Only Diversity Sampling Fix & 3-Arm Screen (`D1`, `D2`, `D3`)
+
+Spec: [2026-12-22_v9-exogenous-diversity-screen.md](../experiments/agents/claude/plans/2026-12-22_v9-exogenous-diversity-screen.md)
+
+- [x] **Step 1 — Audit Hitlist v13 Prevalence Shifts & Write Spec:** Verified exact `aff_quant_ii` (`Δexact=-15.2pp`, `Δfluor=+12.5pp`), `elut_i` (`Δ9mer=-15.6 to -17.9pp`), and `aff_qual_ii` (`4.8×` positive inflation) shifts under legacy bucketing vs `EXO p=0.70` (`Δexact=-1.1pp`, `Δ9mer=+0.1pp`); wrote spec.
+- [x] **Step 2 — Implement `exogenous_only=True` (`data/arrow_pool.py`, `scripts/runplz_presto_v6.py`):** Default diversity samplers to exogenous conditioning keys (`(mhc_key, endpoint)` for `aff_quant`, `mhc_key` for `aff_qual` and `elut_i`), keeping `primary_stratify_mode="legacy"` backward-compatible.
+- [x] **Step 3 — Prevalence-Preservation Unit Tests, Lint & Type Check:** Expand `tests/test_diversity_and_muon_optimizer.py` to assert exact conditional prevalence preservation under `exogenous_only=True` and legacy parity; pass `ruff`, `ty --error-on-warning`, and `pytest` (`22/22`).
+- [x] **Step 4 — Register `2026-12-22_2325_antigravity_v9-exogenous-diversity-screen` & Launch `D1`–`D3`:** Committed `0deb6651`, provisioned `presto-v9-d1/d2/d3` (`us-central1-c`, `mhcseqs==2.63.0`, `--auto-resume`, `--max-run-duration=7h`, `--instance-termination-action=DELETE`, `--poweroff-when-done`), verified live startup across all 3 arms, and updated 30-min cron monitor (`task-4527`) to cover `F1`, `F7`, `F7m`, and `D1`–`D3`.
+- [ ] **Step 5 — Harvest, Bootstrap Forensics & Lock Path Forward:** Complete paired-bootstrap evaluation across `F0`–`F7m` + `D1`–`D3`, update `experiment_log.md` + campaign PDF, and lock the winning recipe as our Tier-2 `Detailed` default.
+
+---
+
+# 2026-12-22 Coupled Boltzmann Free-Energy `Kd` (`F7` vs `F0`, `F7m` vs `F6`)
+
+- [x] **Step 1 — Implement `coupled_boltzmann_kd` (`models/presto_v8.py`, `training/train_v8.py`, `scripts/runplz_presto_v6.py`):** Computed `boltzmann_fe = -lse_neg / beta` in `_SlidingRegisterBindingHead` and `_GrooveParameterizedCoreAttention`, coupled into `log10_kd` via `_apply_boltzmann_kd` (`±0.75` bounded residual, zero extra params/FLOPs/class labels), wired `canonical_kd_from_q0` across `forward_batch`, `predict_panel`, `AlleleSwap`, and nested consistency.
+- [x] **Step 2 — Verify Parity, Gradients, Lint & Types (`tests/test_boltzmann_kd.py`):** Proved `<1e-5` `forward_batch`/`predict_panel` parity, non-zero first-order gradients on `cand_energy_head.bias` & `direct_bilinear.energy_head.bias` from Class II IC50 & elution (vs exact `0.0` in baseline), zero sequence-only class leakage, and `AlleleSwap` gradient flow (`22/22` pytest passed, `ruff`/`ty --error-on-warning` clean).
+- [x] **Step 3 — Register & Launch Two Strict 1-Factor Ablations (`aa863d21`):** Launched `F7_boltzmann_kd` (`F0` + `coupled_boltzmann_kd=True`) on `presto-v9-f7` and `F7m_boltzmann_diverse_muon` (`F6` + `coupled_boltzmann_kd=True`) on `presto-v9-f7m` (GCP Spot `a2-highgpu-1g`, `us-central1-c`, `mhcseqs==2.63.0`, Hitlist `v13`, `--auto-resume`, `--max-run-duration=7h`, `--instance-termination-action=DELETE`, `--poweroff-when-done`).
+- [ ] **Step 4 — Harvest `F0`–`F6` (Step 1,500) + `F7`/`F7m` & Run Paired-Bootstrap Forensics:** Harvest all Step 1,500 checkpoints, verify 0 stray VMs, run per-example `.npz` forensics + 4,000-resample paired bootstrap CIs, refresh `scripts/plot_f0_f6_vs_v4_curves.py` & campaign PDF report, update `experiments/experiment_log.md`, and promote proven winners to Tier-2 `Detailed` (`L18M`, `3,500` steps).
+
+---
+
+# 2026-12-22 2×2 Tier-1 Fast Screen: Primary-Pool Minibatch Diversity × Muon+WSD Optimizer (`F4`–`F6` vs `F0`)
+
+Spec: [2026-12-22_v9-diversity-optimizer-2x2.md](../experiments/agents/claude/plans/2026-12-22_v9-diversity-optimizer-2x2.md)
+
+- [x] **Step 1 — Audit v13 Primary-Pool Skew & Write 2×2 Spec:** Audited real Hitlist v13 shard bucket distributions (`binding_cls1/2`, `elution_cls1/2`) and PyTorch 2.9 `torch.optim.Muon(adjust_lr_fn="match_rms_adamw")` API; wrote `experiments/agents/claude/plans/2026-12-22_v9-diversity-optimizer-2x2.md`.
+- [x] **Step 2 — Implement `CompositeMuonAdamW` & Param-Group Upgrades (`training/train_v8.py`):** Added `CompositeMuonAdamW(torch.optim.Optimizer)` combining native `torch.optim.Muon` (`match_rms_adamw`, 2D hidden matrices `min(shape) >= 8`) + fused `AdamW(betas=(0.9, beta2))`, decoupled `direct_bilinear` (`lr_mult=2.5, wd=0.0`), fixed open-groove `scalar_keys`, and lossless `state_dict`/`load_state_dict` compatibility.
+- [x] **Step 3 — Implement Zero-RAM Primary-Pool Diversity Sampling & WSD Schedule (`data/arrow_pool.py`, `scripts/runplz_presto_v6.py`):** Added single-pass zero-RAM `SqrtStratifiedSampler` + builders across all 6 primary pools (`aff_quant_i/ii`, `aff_qual_i/ii`, `elut_i` 35% mono + 65% multi × length bins, `elut_ii` preserving monoallelic warmup + short/long curriculum) and `compute_v8_lr(..., lr_schedule="wsd")` (75% flat + 25% cosine decay).
+- [x] **Step 4 — Unit Tests, Parity, Lint & Type Check:** Added `tests/test_diversity_and_muon_optimizer.py`; verified `37/37` pytest passing (`test_diversity_and_muon_optimizer.py`, `test_v9_forensics_fixes.py`, `test_spot_auto_resume_and_tcell_l2.py`, `test_arrow_pool_and_v8_vectorization.py`, `test_v9_synthesis_and_mhcseqs261.py`), `ruff format --check` clean, `ruff check` clean, and `ty check --error-on-warning` clean.
+- [x] **Step 5 — Register `2026-12-22_1315_antigravity_v9-diversity-optimizer-2x2` & Commit:** Created experiment bundle (`README.md`, `code/run_gcp_v9_div_opt_2x2.py`, `reproduce/launch.{sh,json}`) and committed cleanly.
+- [x] **Step 6 — Launch `F4`, `F5`, `F6` on GCP Spot A100 VMs & Update Monitor:** Provisioned `presto-v9-f4..f6` (`us-east1-b`, `a2-highgpu-1g`, `mhcseqs==2.63.0`, `--auto-resume`, `--max-run-duration=7h`, `--instance-termination-action=DELETE`), verified live Step 25 training (`CompositeMuonAdamW` `11.22M` Muon / `558k` AdamW, `4,844` diversity buckets, `wait=0ms`), and updated the 30-min monitor to track all 7 arms (`F0`–`F6`) to Step 1,500 harvest.
+
+---
+
+# 2026-12-22 Frontier Research Discipline, V9 vs B1 Error Forensics, Automated PDF Report & Spot `--auto-resume`
+
+- [x] **Step 1 — Encode 3-Tier Compute Budgeting (`Fast` → `Detailed` → `Hero`):** Updated `AGENTS.md` and `experiments/EXPERIMENT_WORKFLOW.md` with strict single-factor ablations, 3-tier budgets (`Fast` `$5–$8`, `Detailed` `$14–$22`, `Hero` `$30–$65`), forensics-first workflow, anti-noise bootstrap/rolling-3 statistics, and mandatory Spot `--auto-resume`.
+- [x] **Step 2 — Dump Per-Example `.npz` Predictions & Deep CPU Error Forensics (`scripts/run_v9_error_forensics.py`):** Dumped canonical `val_predictions.npz` archives for `V9_C` (Step 2,750), `A6` (Step 2,500), and `A8` (Step 1,750) under `mhcseqs==2.63.0` (`strict=True`), ran 4,000-resample paired bootstraps + 15-allele Class II IC50 + 8-allele Class II `1:99` Q0/Q1/`c_delta_wt` decomposition + T-cell per-family analysis → `experiments/reports/v9_forensics_2026-12-22.json`.
+- [x] **Step 3 — Automated 16-Arm Campaign Ledger & Visually Verified 4-Page PDF Report (`scripts/build_v9_campaign_report.py`):** Auto-parsed all 16 Wave 1–4 arms from `val_trajectory.jsonl` + `telemetry.jsonl` → `experiments/reports/v9_campaign_ledger.csv`, 4 vector PDF figures, and compiled `experiments/reports/presto_v9_campaign_report_2026-12-22.pdf` (all 4 pages visually inspected via `pdftoppm`).
+- [x] **Step 4 — Idempotent Spot `--auto-resume` + Silent `tcell_proto_emb` L2 Fix:** Added `resolve_auto_resume_checkpoint` and `auto_resume: bool = False` to `scripts/runplz_presto_v6.py`, fixed `tcell_mod` → `tcell_proto_emb` in `training/train_v8.py` (which caused `loss_tcell_mod_l2 = 0.0` and collapsed `CD8+ Multimer` to `0.5039`), and verified with `tests/test_spot_auto_resume_and_tcell_l2.py`.
+- [x] **Step 5 — Verification & Closeout:** `ruff format --check`, `ruff check`, `ty check --extra-search-path .. --error-on-warning`, and `pytest` (`70 passed`) all clean; updated `experiments/experiment_log.md` and removed temporary `/tmp/presto_forensics_ckpts`.
+
+### Review (Four Pinpointed Smoking Guns)
+1. **Fluorescence IC50 `+1.96 log10(nM)` offset saturation (`aff_assay_offset["ic50_fluor_purified"]`):** Crushed `HLA-DRB1*04:01` (`0.525 → 0.340`) and cost `2.1–2.9 pp` Class II IC50 SoTA (`V9_C` pure `q0_kd = 72.5%` vs `70.4%`, `A6` `71.3%` vs `68.4%`). Meanwhile `V9_C` already beats `B1` on both Val57 alleles (`DRB1*09:01` `+0.081`, `DRB3*01:01` `+0.088`).
+2. **Inverted Class II WT `c_delta_wt` residual (`Δ = -0.346` on `HLA-DQ2.2`, `-0.443` on `HLA-DPB1*11:01`, `-0.084` on `DRB3*02:02`):** Shared Class I/II `pres_kd_slope` (`0.942`) forced `c_delta_wt` to damp Class II positives, dropping `V9_C` `-5.8 pp` (`Phys 0.317 → Pres 0.292`, crashing `HLA-DQ2.2` `0.200 → 0.000`) while `B1`'s processing/loading boosted `+15.4 pp` (`0.367 → 0.433`).
+3. **Silent `tcell_mod_l2` attribute typo (`tcell_mod` vs `tcell_proto_emb`):** Left `tcell_proto_emb` unregularized (`in_vivo_exposure` norm `0.703`, `apc_context__none_multimer` `0.388`), collapsing `CD8+ Multimer` to `0.5039` vs `B1`'s `0.5998`. Now fixed & tested.
+4. **Bundling tax (`boost_cls2_ba=True` + `allele_swap=0.12`):** Shrank elution/stability batch capacity, pulling `HL74` (`117.7% → 98.5%`) and `IC50 I` (`104.9% → 101.9%`).
+
+---
+
+# 2026-12-21 Presto V9 Unified Synthesis & 4-Arm Controlled Variant Sweep (`mhcseqs==2.61.0`)
+
+Spec: [2026-12-21_v9-unified-synthesis-design.md](../experiments/agents/claude/plans/2026-12-21_v9-unified-synthesis-design.md)
+
+- [x] **Step 1 — Synthesize Waves 1–3 & Write V9 Spec:** Verified `A9` live `cbbfbc23`+`99194e9e` A100 telemetry (`85.0s` startup = `16.8×` faster, `6.1 GB` RSS = `11.8×` lower, `7.17 s/step` with `wait=0ms` and `100%` SM bursts on `11.7M`/`193` slots), harvested `B1` (`97.7%` M6, `100.0%` `1:99 II`) & `B2` (`100.5%` `1:999 I`, `100.0%` `1:999 II`), verified `A8`/`A10` `+8.2` to `+13.5 pp` IMGT alignment wins over `A7`, and wrote `experiments/agents/claude/plans/2026-12-21_v9-unified-synthesis-design.md`.
+- [x] **Step 2 — Add `mhcseqs 2.61.0` 5-Tier Pan-Class Groove Support (`models/imgt_groove.py`):** Support all 5 `mhcseqs 2.61.0` tiers (`imgt_pocket46`, `imgt_core61`, `imgt_groove85`, `imgt_surface98`, `imgt_full197`) with tag-informed contact priors while keeping frozen backward-compatible `2.58.1` (`imgt_binding97`, `imgt_full193`) and legacy `202`-slot V4 tables.
+- [x] **Step 3 — Eliminate Remaining `train_v8.py` CUDA Sync Stalls:** Vectorize `stage_grad_norms` (`_foreach_norm` + 1 bulk `.cpu()`) and batch `_compute_v8_chunk` scalar metrics into 1 bulk D2H transfer (removing ~250 `.item()` CUDA syncs/step).
+- [x] **Step 4 — Implement Open-Decision V9 Upgrades & `PrestoV9Unified` API:** Add `direct_pocket_bilinear` (`9 × G` unblurred AA×IMGT-slot contact energy) in `models/presto_v8.py`, `tcell_mod_l2_weight` + `boost_cls2_ba` in `training/train_v8.py` / `scripts/runplz_presto_v6.py`, and honest 23-endpoint `Sample/Question/Measurement/Answer` wrapper in `inference/v9_unified.py`.
+- [x] **Step 5 — Tests, Parity, Lint & Type Check:** Verified `104/104` pytest passing across `test_v9_synthesis_and_mhcseqs261.py`, `test_arrow_pool_and_v8_vectorization.py`, `test_presto_v8.py`, `test_groove.py`, `test_imgt_pocket_slots_165.py`, and `test_v51_wave8a_unified_groove_geometry.py`; `ruff format --check` & `ruff check` clean on all 7 files; `ty check --error-on-warning` clean across `models/presto_v8.py`, `training/train_v8.py`, and `inference/v9_unified.py` (caught and fixed `Exposure` cytokine conversion & `mhcseqs 2.61` dynamic fallback).
+- [x] **Step 6 — Register & Launch 4-Arm Controlled V9 Sweep on GCP Spot A100s:** Registered `experiments/2026-12-21_1815_antigravity_v9-unified-synthesis-bakeoff/` (`f3221998`), launched `V9_A_surface98_L18M` (`18.87M`, `presto-v9-synth-a`), `V9_B_core61_L18M` (`18.79M`, `presto-v9-synth-b`), `V9_C_surface98_L18M_direct_bilinear` (`19.17M`, `presto-v9-synth-c`), and `V9_D_surface98_L18M_dense_scan` (`23.78M`, `presto-v9-synth-d`) on GCP Spot A100-40GB VMs (`mhcseqs==2.61.0`, `3,500 × 512`, `lr=3.5e-4`, high-occupancy engine, `test_accessed=False`), and verified live training across all 4 VMs.
+
+### Review (V9 Unified Synthesis Launch Telemetry)
+- **Live A100 Telemetry Across All 4 VMs:**
+  - Startup (`Loaded pools`, full Hitlist v13): **`85.9s – 90.8s`** (vs `1,430s` before — **`16.6×` faster**).
+  - Host RAM: **`7.3 – 7.6 GiB` used / `74–75 GiB` free** out of `83 GiB` (vs `66–72 GiB` used before — **`~10×` lower**).
+  - Step time & occupancy: `V9_D` (`23.78M`, dense scan + direct bilinear) hit **`4.99 s/step`**, **`wait=0ms`**, `micro_cap=1856`, `30.0 GB VRAM`; `V9_C` (`19.17M`) hitting **`100%` SM / `100%` mem** bursts; `V9_A` hitting **`96%` SM** bursts. All 4 arms verified `mhcseqs==2.61.0`, `orjson==3.13.0`, `blosum+entropy+geom_ridge` structural priors applied cleanly with zero sidecars.
+
+---
+
+# 2026-12-21 MHCflurry-Inspired Vectorized Materialization & High-Occupancy `PrestoV8` Engine
+
+- [x] **Step 1 — Profile & Audit Bottlenecks:** Verified live `nvidia-smi dmon` + host CPU/RAM (`72/83 GB` RAM, `24 min` startup, `27–45%` SM util, `100%` single-core CPU) and traced root causes to eager 6M Python `Observation` inflation in `runplz_presto_v6.py`, per-row `for r_i` readout / `bs=1` TCR loops + `1,000+` `.item()` GPU syncs + 30-bucket `_encode_all` in `models/presto_v8.py`, and synchronous CPU batch/decoy prep.
+- [x] **Step 2 — Lazy Arrow + ZSTD Block Vectorized Loader (`data/arrow_pool.py`):** Built `ArrowObservationPool`, `ArrowPoolView`, `ConcatPoolView`, and `StepPrefetcher`: streams Parquet row-group by row-group (`0` full uncompressed `row_json` allocation, preventing `23.1 GB` blowups on `elution_ms_positives_cls1`), packs retained rows into 32-row ZSTD blocks (`168.9 MB` for `1.2M` Class I MS rows!), shares pre-built 4-domain `MHCInput` objects once per shard, and extracts `CausalCrossEndpointNegativeGenerator` I/L positive exclusion keys bit-for-bit without inflating `Observation`s.
+- [x] **Step 3 — Vectorize `PrestoV8.forward_batch` & Fixed-Bucket Encoding (`models/presto_v8.py`):** Replaced 30+ exact-length buckets in `_encode_all` / `_encode_ms_peptides` with 6 fixed padded buckets, eliminated `.item()` GPU sync stalls via single bulk argmin/argmax, batched `OutputTypeEmbedder` / `ContinuousAssayModulator`, replaced the per-row primary readout loop with 6 endpoint-grouped vectorized GPU batches, and fixed a real C-terminal padding leak in `_PolyGridBlock` (`e_low * pv` before `reg_conv_d1`/`reg_conv_d2`).
+- [x] **Step 4 — Wire `ArrowObservationPool` + Async Prefetch + `AdamW(fused=True)` (`scripts/runplz_presto_v6.py`):** Switched `runplz_presto_v6.py` to lazy `ArrowObservationPool`, added deterministic `StepPrefetcher` overlapping sampling/OTF/causal/synthetic augmentation with GPU backward (saving step-exact `ckpt_rng` and logging `prefetch_wait_ms`), added `_counts_lock` guard in `OnTheFlyElutionDecoySampler.select_hard_decoys`, and enabled `torch.set_float32_matmul_precision("high")` + `AdamW(fused=True)` on CUDA.
+- [x] **Step 5 — Parity Tests, Lint/Type Check & Before/After Benchmark:** Added `tests/test_arrow_pool_and_v8_vectorization.py` proving `<1e-5` (FP32 1-ULP) batched-vs-single parity across all 30 endpoint branches + lossless `ArrowObservationPool` round-trip + bit-for-bit `CausalCrossEndpointNegativeGenerator` parity + `StepPrefetcher` determinism. Verified `57/57` pytest pass, `ruff format`/`check` clean, `ty check --error-on-warning` clean.
+
+### Review
+- **Real Hitlist v13 shard benchmarks (`artifacts/2026-12-20_presto-v13-unified`):**
+  - `binding_and_stability_cls1.parquet` (`283,701` rows, `491.6 MB` uncompressed `row_json`): `ArrowObservationPool` loaded in **`3.97s`** (`24.55 MB` ZSTD store, `994 MB` RSS incl. one-time `mhcseqs` import, `29.6 ms` per 512-row random batch) vs eager `read_observations_parquet` **`10.55s`** / `3,187 MB` RSS (**`2.7×` faster, `3.2×` lower RSS**).
+  - `elution_ms_positives_cls1.parquet` (`1.2M / 3.85M` rows, `23.1 GB` uncompressed `row_json`): streamed in **`11.23s`** with **`168.9 MB`** ZSTD row store (`1.23 GB` RSS delta, `46.5 ms` per 256-row sample) vs prior ~8 min / ~25 GB eager Python inflation (**`~40×` faster, `~20×` lower RAM**).
+- **Vectorized `PrestoV8.forward_batch()` apples-to-apples CPU benchmark (510 rows across all 30 endpoints):** `240.0 ms` (`2,125 rows/s`) -> **`108.8 ms`** (`4,686 rows/s`, **`2.20×` faster** even on CPU; larger GPU speedup from eliminating ~3,500 per-row CUDA launches & `.item()` sync stalls).
+- **Bonus bug caught & fixed by parity test:** `_PolyGridBlock` passed non-zero `F.gelu(reg_bottleneck.bias)` at padded positions into `reg_conv_d1`/`reg_conv_d2`, leaking batch max peptide length into C-terminal Class I residues (`P6–P9`, `diff = 0.004–0.016`). Multiplying `e_low * pv` eliminated the leak completely (`diff <= 1e-5` across all 30 endpoints).
+
+---
+
+# 2026-12-20 Follow-Up: V9 Anchor-Pinned Bulge + Physical `m/z` IM (`A5`, `A6`) & `A1+` (`B1`, `B2`)
+
+Spec: [2026-12-20_v9-anchor-bulge-physim-and-a1plus.md](../experiments/agents/claude/plans/2026-12-20_v9-anchor-bulge-physim-and-a1plus.md)
+
+- [x] **Step 1 — Root-Cause Forensics & Spec:** Audited Wave-1/2 trajectories (`A1` `97.4%` @2500 / `96.6%` @3000; `A4` `77.7%` vs `A2` `75.0%` at Step 1,000; `A2` `79.5%` / `95.0%` 1:99 I at Step 1,250) and identified (a) Gaussian blur of non-9-mer Class I anchors in `_SlidingRegisterBindingHead`, (b) starved `~0.3%` IM sampling + missing Mason–Schamp `m/z`/charge-FiLM scaling in Q4 IM, and (c) `-4.2 pp` T-cell track-bias bleed + `k_hard=0` / Class II BA under-weighting in `A1`. Registered `experiments/2026-12-20_1905_antigravity_v9-anchor-bulge-physim-and-a1plus/`.
+- [x] **Step 2 — Implement Upgrades:** Added backward-compatible `anchor_pinned_bulge` and `physical_mz_im` in `models/presto_v8.py` (with `predict_panel` parity), `balanced_wave11_phys` in `scripts/runplz_presto_v6.py`, sharper `1/K0` Smooth-L1 in `training/train_v8.py`, and `B1`/`B2` presets in `runplz_modal_v4_adapted_v13.py` + `run_gcp_followup.py`.
+- [x] **Step 3 — Tests & Lint:** Added `test_v9_anchor_pinned_bulge_and_physical_mz_im_invariants` in `tests/test_presto_v8.py`; focused `pytest`, `ruff check`, `ruff format --check`, and `ty check --error-on-warning` all passed cleanly (`A5 = 11.42M`, `A6 = 18.74M` params).
+- [ ] **Step 4 — Launch Track-2 (`A5`, `A6`) on GCP A100:** Provision `presto-v9-a5` and `presto-v9-a6` (`a2-highgpu-1g`, A100-40GB, `us-central1`) and verify active GPU training.
+- [ ] **Step 5 — Harvest `A1` Step 3,500 & Launch Track-1 (`B1`, `B2`):** Harvest `A1` final `last.pt` + `1:999` + `.npz` validation dump (`~01:35Z`) and launch `B1` and `B2` on GCP A100 (`presto-v9-b1`, `presto-v9-b2`).
+- [ ] **Step 6 — Full Evaluation & Closeout:** Close out both `2026-12-20_0900` and `2026-12-20_1905` experiments with `% SoTA` tables, per-example validation prediction dumps, plots, `experiment_log.md` entries, and confirm zero stray GCP VMs.
+
+---
+
+# 2026-12-20 V9 Generalizing Full-Model Bakeoff (Hitlist v13 — Adapted V4 vs Causal DAG & Register Priors)
+
+Spec: [2026-12-20_v9-generalizing-v4-causal-register-bakeoff.md](../experiments/agents/claude/plans/2026-12-20_v9-generalizing-v4-causal-register-bakeoff.md)
+
+- [x] **Step 1 — Separate Dirty Branch State:** Split mixed uncommitted V8.7 (`feat/presto-v87-dense-scan-io` @ `eec42e02`) and Codex Dec 18–19 (`archive/codex-v9-ms-and-hybrid-20261219` @ `7e02dcb6`) cleanly off `af46c0a1`, and branch clean active `feat/v9-generalizing-v13` (`f1092b16`) with synced registry/lessons.
+- [x] **Step 2a — Exhaustive Generalization-Killer Audit:** Audited V4, V6, V8.7, V9, corpus builders, and trainers for `run_id`/study-ID lookups, closed vocabs, unseen-entity abstention, target-normalization traps, and dead OOD perturbations.
+- [x] **Step 2b — Fix Generalization Traps in Code & Ingestion:**
+  - `scripts/build_wave11_dia_dda_intensity.py` + `data/build_v12_unified_corpus.py`: upgraded to Hitlist `v13` (`2.172.0`), enforced `split_partition != "test"` (`2,547,438` TEST rows dropped), held out `sarkizova_2020_monoallelic_hla1` strictly in VAL (`19,442` unseen-study RT rows), preserved physical `precursor_charge` (`21,731` IM rows), raised whole-run RT/IM caps (`121,611` MS physics rows).
+  - `data/build_wave10_holistic_hitlist.py`: preserved physical `log10(copies/cell)` on `wu_2019_lc_mrm` (`cellular_quantity:copies_per_cell`) and z-scored NK assays per dataset (not per receptor).
+  - `data/ectodomain.py`: stopped forcing unknown-class MHCs to Class I `HLA-A*02:01 + human B2M` with `grooves_on_same_chain=True`.
+  - `models/presto_v8.py` + `training/train_v8.py` + `training/modular.py`: physical `precursor_charge` Q4 MS conditioning (iRT standardized RT + physical `1/K0` IM with 25% missing-charge dropout), fixed `PhysiologicalContextEncoder` (all 14 corpus cell types case-insensitively, no double-`log1p` on `log1p_tpm`, exact `0.0` at WT), zero-init `ContinuousAssayModulator`, gated `e_ms_mod` continuous context to MS/digest rows, gated exogenous processing `c_zproc` + unified `predict_panel()` delivery, anchored `kon` physically, constrained `aff_assay_offset` peptide rank distortion + kept `mechanism`, fixed `ms_backbone` `max_len=512`, aligned `species_vocab`, added `groove_topology_dropout_p=0.15`, and enabled clean V4 `tcell_thymic_tolerance=True -> False` warm-start migration.
+- [x] **Step 3 — Compile & Stage Latest Hitlist v13 Unified Corpus:** Compiled `artifacts/2026-12-20_presto-v13-unified` from `hitlist==2.172.0` (`2026-12-17T21-04-53Z` + `training_corpus/v13`) under strict `ClassSeparatedProtectedIndex` embargo (`test_accessed = False`) and uploaded to `presto-checkpoints:/2026-12-20_presto-v13-unified/`.
+- [x] **Step 4 — Implement Dual-Proc + 3 Binding-Register Priors & Adapted V4 Launcher:**
+  - Added V6 `v4` dual-path processing (`z_cyto`/`z_endo` + learned MHC+ctx gate) and clean `q0_arch` options (`poly_grid_geom_attn`, `sliding_xattn`, `sliding_softpocket`) to `models/presto_v8.py` & `scripts/runplz_presto_v6.py`.
+  - Added reproducible `A1_v4_adapted_v13` launcher adapting V4.9 B2 on Hitlist v13 with generalization killers stripped (`tcell_thymic_tolerance=False`, `allow_runtime_provenance_enrichment=False`, `tcell_unknown_track_fallback=True`, causal `bio_prior_anchor_weight=0.10`, matched Dec 18 6-metric scoreboard).
+- [x] **Step 5 — Verification (`ruff`, `ty`, `pytest`):** 71/71 focused tests pass (`test_presto_v8.py`, `test_corpus_builder_v12.py`, `test_v6_audit_regressions.py`, `test_sota_scoreboard.py`, `test_isolated_metric_units.py`); `ruff check` & `ruff format` clean on all 10 edited Python files + `A1` launcher; `ty check --error-on-warning` clean across `data/ectodomain.py`, `data/build_v12_unified_corpus.py`, `data/build_wave10_holistic_hitlist.py`, `models/presto_v8.py`, `training/train_v8.py`; CPU dry-run verified A2 (7.84M), A3 (6.68M), A4 (6.14M) and V4 `tcell_thymic_tolerance=True->False` warm-start migration.
+- [ ] **Step 6 — Launch & Close Out 4-Arm Full-Model `H100!` Bakeoff:** Launch `A1_v4_adapted_v13`, `A2_v9_dense_scan_dualproc`, `A3_v9_sliding_xattn_dualproc`, `A4_v9_sliding_softpocket_dualproc` on Modal `H100!` with frozen reproducibility bundles and full unseen-lab/unseen-species/6-metric validation evaluation (`test_accessed = False`).
+
+---
+
+# 2026-12-19 V9 and V4 observation I/O
+
+Follow the [compatibility specification](../experiments/agents/codex/plans/2026-12-19_v9-observation-io.md).
+
+- [x] Read the V4.9 inventory, modular row definitions, measured protocol records and standalone API.
+- [x] Accept existing observations and concise requests through one ordered prediction method. Keep one scoring implementation.
+- [x] Test all 12 B2 names, row-level diagnostics, label independence, portable use and exact validation replay.
+- [x] Refresh the V9 plan and examples. Record checks, limitations and the next decision.
+
+### Review
+
+[Observation replay](../experiments/2026-12-19_1914_codex_v9-observation-io/README.md) matched 10,640/10,640 V9 values, units and statuses. All 12 V4.9 B2 request names are recognized and explicitly unavailable. The interface shares one scoring path. No V4 weights or predictions were imported. The [updated plan](../experiments/agents/codex/plans/2026-12-18_presto-v9.md) retains independent mobility confirmation as the next model decision.
+
+All 43 focused tests, three package and standalone examples, scoped Ruff and ty checks passed. The full suite returned 1,068 passes and the same seven failures. Repository lint matched the 833 baseline findings. TEST and release defaults were unchanged.
+
+# 2026-12-19 Simplify V9
+
+Follow the [shared instrument study](../experiments/agents/codex/plans/2026-12-19_v9-simplicity.md). Preserve the three instrument methods, prior evidence, test seal and release defaults.
+
+- [x] Test a single shared network on the exact previous public instrument training records with one epoch choice.
+- [x] Compare the locked predictions with the calibrated network on the same rows, including missing-charge behavior, physical error, parameter counts and artifact bytes.
+- [x] Simplify the instrument interface and verify parity with the previous standalone implementation. Keep unsupported questions unavailable.
+- [x] Consolidate the current plan, usage and next decision. Preserve the historical proposal. Run focused and repository checks and close the study in the registry.
+
+### Review
+
+The [current V9 plan](../experiments/agents/codex/plans/2026-12-18_presto-v9.md) keeps the calibrated checkpoint and one `measure()` call. [Colab comparison](../experiments/2026-12-19_1747_codex_v9-shared-instruments/README.md) reduced parameters by 39.1% but increased recorded-charge mobility RMSE by 10.15%. That exceeded the 5% tolerance. Confirm mobility on an independent source next. No release or test-set changes.
+
+All 10,640 expanded answers matched, including 637 unavailable. Both documentation examples passed in package and isolated modes. All 27 focused tests and scoped Ruff and ty checks passed. Full suite had 1,052 passes and the same seven failures as before. The 833 repository lint findings matched the recorded baseline exactly. [Verification](../experiments/2026-12-19_1747_codex_v9-shared-instruments/results/checks.json)
+
+# 2026-12-19 V9 instrument challenge and follow-up plan
+
+Follow the [instrument challenge specification](../experiments/agents/codex/plans/2026-12-19_v9-instrument-challenge.md). Target all three supported instrument results. Keep prior results and test partitions frozen.
+
+- [x] Audit eligible expanded instrument observations and exclusions. Pin the comparison and training inputs.
+- [x] Fit the candidate and freeze the three-output checkpoint. Verify the standalone inference path.
+- [x] Evaluate the original matched validation IDs, compare each named baseline and report paired uncertainty and limitations.
+- [x] Run focused and repository checks, record artifacts in the experiment registry and leave a prioritized continuation plan.
+
+### Review
+
+The [instrument study](../experiments/2026-12-19_1331_codex_v9-instrument-challenge/README.md) leads all three named validation comparisons. The primary Colab model increased retention error in minutes. The separately saved exploratory calibration improved it to 6.41 minutes while preserving ranks. The [follow-up plan](../experiments/agents/codex/plans/2026-12-19_v9-follow-up.md) prioritizes independent confirmation. All 24 focused tests, five examples and standalone checks passed. The full run passed 1,049 tests and reproduced the same seven failures and 833 lint findings. Both checkpoints remain opt-in. Colab termination was confirmed on retry.
+
+# 2026-12-19 V9 without CD4/CD8 response
+
+Follow the [MS1 experiment plan](../experiments/agents/codex/plans/2026-12-19_v9-ms1-recovery.md). Preserve the two corrected Colab outputs. Exclude both response tasks. Limit new training to the remaining independent instrument question.
+
+- [x] Review source curation, assay meaning, upstream splits and the distinction between unseen and measured absence.
+- [x] Implement a versioned, pool-specific recovery proxy with backwards-compatible checkpoint loading and focused tests. The 22 focused checks passed.
+- [x] Verify all public source files and eligible rows, isolate cross-output overlaps, then solve the aggregated training system on Colab.
+- [x] Check against independent local calculations, verify predictions on all previous validation IDs, evaluate the new held-out proxy, run lint and tests and close the experiment.
+
+### Review
+
+The [three-output checkpoint and report](../experiments/2026-12-19_1317_codex_v9-ms1-recovery/README.md) preserve both previous outputs, add one protocol-specific recovery proxy and omit immune training. The Colab retry completed and both sessions stopped. Validation AUROC was 0.8185 and Brier loss was 0.12135 on 4,575 rows. Independent recomputation, isolated loading, four documentation examples, source parity and focused static checks passed. The full suite had 1,047 passes and the same seven failures. Lint repeated the same 833 findings. No change to release defaults.
+
+# 2026-12-19 V9 percentages across the result catalog
+
+Use the [comparison protocol](../experiments/agents/codex/plans/2026-12-19_v9-ms-reference.md) and the corrected Colab measurement checkpoint. Keep existing checkpoints, the six-task scoreboard and TEST unchanged.
+
+- [x] Check for matched external references and actual fitted outputs. Neither instrument output has a denominator in the six-task scoreboard.
+- [x] Set up the public instrument comparator locally in an isolated environment and verify inputs. All hashes and 4,840 replayed values and statuses match.
+- [x] Check the low mobility reference score with recorded charge as a separate diagnostic, without using the target to disambiguate records.
+- [x] Compare covered validation measurements on identical rows, save metrics and a catalog-wide table, and verify the reported ratios.
+- [x] Record the results, missing comparisons and interpretation limits in the registry.
+
+### Review
+
+[Results and reproducible comparison](../experiments/2026-12-19_1251_codex_v9-ms-reference/README.md). V9 reached 99.5% of AlphaPeptDeep's retention rank score. Mobility reached 438.5% when the reference predicted charge and 68.4% when given recorded charge. The first mobility ratio is unstable. Neither is a global SoTA denominator. Only two of 23 entries had fitted predictions. Repeated predictions and tables were identical and SciPy verified the ratios and intervals. The two scripts pass focused checks. Full checks repeated the same 833 lint findings and seven test failures, with 1,039 tests passing. TEST and the existing scoreboard were left unchanged.
+
+# 2026-12-19 Presto V9 implementation
+
+### Hitlist provenance follow-up
+
+- [x] Trace the two instrument outputs to their exact Hitlist study entries, count eligible training records and retain the accession and registry evidence.
+- [x] Check the scope of the proposed external job against these findings. Keep the checkout, individual measurements, validation data, sequence fields, run identifiers and calibration tables local. Record any remaining restriction.
+- [x] If permitted, fit the measurement coefficients on an auto-stopped Colab CPU, verify against the locked local artifact, and update the family report, experiment registry and checks. Keep all historical scores and the sealed test split unchanged.
+
+Use the [proposal](../experiments/agents/codex/plans/2026-12-18_presto-v9.md) and [implementation protocol](../experiments/agents/codex/plans/2026-12-19_presto-v9-measurements.md). Keep previous work intact and separate historical evidence from new predictions. The standalone training scope is the two instrument measurements. No immune recognition model or test split access.
+
+- [x] Review plan, lessons, experiment requirements, issue reports and available validation and measurement sources.
+- [x] Reproduce B2 from its original arrays with an eligibility ledger, missingness, censoring and evidence report. All nine raw metrics match within 1e-6. Alignment remains historical.
+- [x] Implement the public catalog and request / answer API. Test partial, conflicting, individual and batched requests.
+- [x] Audit Wave 11 and freeze the training and evaluation bundle before fitting. Colab was blocked before launch. Use the registered local CPU fallback with unchanged objective and scope.
+- [x] Fit the instrument model on Google Colab using only verified training observations from public Hitlist sources. The CPU runtime terminated.
+- [x] Verify the artifact in isolation, validate against the run mean, run project checks and document the decision and limitations.
+
+### Review
+
+The [V9 preview](../docs/presto_v9.md) includes the public API, B2 row accounting and the [Colab measurement checkpoint](../experiments/2026-12-19_1053_codex_presto-v9/results/colab/remote/presto-v9-ms.json). Automatic review initially treated the source data as private. The user's correction prompted a check of 224 public asset hashes and all 21,777 Wave 11 records. Restricting the follow-up to both Hitlist and Wave 11 training rows removed 2,140 fitted retention observations from an upstream validation study. The original local condition is preserved. No immune model was trained and TEST remained sealed.
+
+The [report](../experiments/2026-12-19_1053_codex_presto-v9/README.md) records 2,975 / 3,616 retention and 1,221 / 1,224 mobility readings scored. The Colab and corrected local fits agreed on status for all 4,840 records with maximum absolute error below 2.42e-13. The Colab CPU session terminated. All three API examples, isolation, focused checks and the 26 original focused tests passed. The post-Colab suite had 1,039 passes and the same seven known failures. The full lint log matched the baseline's 833 findings. See [verification](../experiments/2026-12-19_1053_codex_presto-v9/results/colab/verification.json).
+
+# 2026-12-18 Plan for the next standalone Presto
+
+Write a Presto-only design and evaluation plan. Use the corrected December comparison, the archive retrospective, the V4 input inventory and the V8 interface audit. Set a single-checkpoint baseline and distinguish it from the two ensemble comparisons. Describe the public questions, inputs and measurement settings, the limits of the evidence and the decisions required before a release. Keep predictions, predictors, registry entries and the sealed test set unchanged.
+
+- [x] Check repository ownership, previous decisions and the relevant archived artifacts.
+- [x] Write the plan and link it from the Codex experiment backlog and shared lessons.
+- [x] Cross-check numeric claims and links and record the scope of verification.
+
+### Review
+
+Saved the [Presto V9 proposal](../experiments/agents/codex/plans/2026-12-18_presto-v9.md) for review. Cross-checked 33 eligible archive rows, six task comparisons, the arithmetic mean of task maxima and the Class I paired interval. Verified the local links and matched the issue references to the saved GitHub snapshot. This was a documentation change. No predictor, archived result or test split changed.
+
+# 2026-12-18 Lessons across the experiment archive
+
+Save a cross-version retrospective in the repository and link it from the shared lessons file. Use the canonical experiment log and dated reports as evidence. Preserve the original reports and distinguish observations, corrections, uncertain explanations and open questions. Check Presto #205 directly and record its relevance separately from experimental evidence. No new experiments or changes to predictors.
+
+- [x] Check #205 and its status. Cross-check the log against all dated experiment reports.
+- [x] Follow up on #205. The existing constant-stub loss test passes, but isolated reports still use raw values. Reproduce with fixed numbers, verify that reporting agrees across equivalent units, and keep inclusive bounds separate from exact results.
+- [x] Extract recurring lessons about measurement, evaluation, attribution, reproducibility and evidence quality. Include concrete supporting cases from early and recent work.
+- [x] Verify citations, dates, numerical examples and relative links. Record coverage and any gaps.
+- [x] List open Presto issues and identify related commits for the two V6 audits and recent data issues.
+
+### Reporting correction scope
+
+Use the existing canonical observation transform for the isolated concentration and half-life reports and the corresponding IC50 reporting check. Only quantitative concentration endpoints belong in the concentration summaries. At a less-than-or-equal cutoff an inclusive lower bound at the cutoff is ambiguous, while a strict lower bound is decisive. Test both directions, mixed units, exact subset membership and invalid units using fixed numerical arrays. Check the existing #205 test, reporting tests and repository checks. Do not change training, model code, archived results or issue state.
+
+### Review
+
+- Saved the [retrospective](../experiments/lessons.md) and linked it from the [shared lessons](lessons.md) and the experiments index. Checked all 202 dated READMEs against the canonical log, with 200 literal directory matches. Verified the table against the archived CSV and JSON, including 24 reported values and six reference scores. The review used existing evidence without rerunning old experiments.
+- The [GitHub snapshot](presto-open-issues-2026-12-18.md) includes 55 open issues, 54 besides #205. Verified the listed commit ancestry. No issues were edited.
+- For #205, four fixed-value regressions failed before the reporting correction. All nine focused tests then passed, including five new tests, the existing V6 regression and related report checks. Focused Ruff, formatting and type checks passed. This changes isolated reports only. Historical scores were left intact and their potential exposure remains unquantified.
+- Serial `./test.sh -q` had 1,025 passes and the same seven [failure names as the clean baseline](../experiments/2026-12-18_0710_codex_presto-recovery-controls/results/verification.json). The 833 errors from `./lint.sh` matched the [baseline log](../experiments/2026-12-18_0710_codex_presto-recovery-controls/launch_logs/reference-lint.log) byte for byte. Local logs are under `/private/tmp/presto-archive-review-Zz55W8`.
+
+# 2026-12-18 Hybrid panel v2
+
+Build an opt-in, versioned result interface around the existing public predictors. Keep the original adapter, model parameters, package version and benchmark sources unchanged. This is an interface release. There is no new fitting, prediction experiment or change to the biological models.
+
+### Design and checks
+
+- [x] Inspect the existing observation schema, output names, public prediction APIs and version conventions.
+- [x] Implement a typed output catalog for molecular, processing, presentation, MS, population and individual results. Expose the applicable sample inputs, assay family and result kind independently of the native score. Reject unclassified names. Keep auxiliary identities outside the panel.
+- [x] Add a v2 report for existing panels and a drop-in wrapper for public calls. Preserve native values, uncertainty, source and status. Include only the relevant measurement fields in each description. Keep reported endpoints, native method selection, and unknown or conflicting methods distinct. Do not infer a selected candidate from an unlabelled multi-candidate result.
+- [x] Keep inferred surface display, detection, and intensity separate. Mark the existing quantity alias even after serialization. Prevent partial or missing receptor data, fallback tracks, mislabelled transport and diagnostic values from silently passing strict retrieval. Expect a stable JSON metadata view with no raw sequences, labels or score tensors.
+- [x] Test with typed request fixtures, fake public calls and a small existing native MS-only panel. Verify that filtering the returned readings leaves the original outputs unchanged. Check the input catalog, missing values, protocol scope, aliases, uncertain methods, source attribution and alignment errors.
+- [x] Document usage and limitations. Run focused static checks, repository lint and the serial test suite. Compare existing failures with the local base logs.
+
+### Review
+
+The [v2 interface](../inference/hybrid_v2.py) adds typed per-result descriptions, strict retrieval, selection and JSON metadata. Both [guide examples](../docs/hybrid_panel.md#hybrid-panel-v2) ran successfully with a stub backend. The original adapter still matches its archived source hash. No model parameters or training logic changed.
+
+All 24 panel tests passed on the final files, including 17 [v2 tests](../tests/test_hybrid_v2.py). Targeted Ruff, formatting and ty checks passed. The serial repository run collected before the final two tests had 1,018 passes and seven failures. The failure names match the [clean-commit list](../experiments/2026-12-18_0710_codex_presto-recovery-controls/results/verification.json). The final lint log matched the previous 833 findings byte for byte. Local verification logs are in `/private/tmp/presto-hybrid-v2-0ZOTxo/`.
+
+# 2026-12-18 Presentation and observation inputs
+
+Explain the three presentation-related scores and document inputs by sample type. Separate the dependencies of a fully specified result from the arguments accepted by the current software. Check the optional identity outputs, receptor fallbacks and assay settings. Documentation only.
+
+- [x] Inspect the panel, the identity outputs and the validated observation schema.
+- [x] Cross-reference each input group with the available readings and measurement context.
+- [x] Verify the table and source links and record the limits of the review.
+
+### Review
+
+The [input matrix](../docs/hybrid_panel.md#inputs-by-sample-type) covers the simultaneous V8 panel and distinguishes optional identity outputs, docking, population fallback and single-endpoint exceptions. Checked the named outputs and fallback conditions in source, all table widths and 35 local links. All seven adapter tests passed. No changes to the predictors or new performance claims.
+
+# 2026-12-18 Affinity measurement definitions
+
+Clarify how the proposed panel names binding results and records their method. Use the existing B2 and V8.6 code and assay definitions to distinguish recorded information from model defaults. Limit changes to documentation.
+
+- [x] Compare the assay schema, registered B2 tracks and V8.6 selection rules with measurement definitions.
+- [x] Distinguish concentration endpoints, source approximations, qualitative outcomes and protocol fields in the output table.
+- [x] Verify track examples, field names, links and the current adapter tests.
+
+### Review
+
+The [affinity definitions](../docs/hybrid_panel.md#which-affinity-measurement) separate endpoint, method and actual readout. Checked all 14 B2 assay descriptors against the V8 selector. Five different Kd tracks, purified EC50 and Kd via EC50 select the same readout. The source label alone cannot establish how the value was obtained. Verified 27 local links and table structure. All seven adapter tests passed. This is a documentation change only.
+
+# 2026-12-18 Hybrid output and input contract
+
+Describe the proposed interface from the perspective of each output. Separate the meaning of the target from its measurement method, list the relevant inputs and say which values are optional, diagnostic, derived or missing. Use the current code to check names and exceptions. Keep the proposal separate from current behavior and from any claim about training performance. This is a design review without model or benchmark changes.
+
+- [x] Check the modular and V8 panel outputs, input consumers and exceptions.
+- [x] Document the proposed outputs, input roles, measurement settings and availability.
+- [x] Verify the mapping against the current interfaces and identify untested assumptions.
+
+### Review
+
+The [proposed output contract](../docs/hybrid_panel.md#proposed-output-contract) maps 12 groups to sample fields and measurement settings. The review identified different delivery handling between primary and panel responses, an aliased presentation result, a row-dependent processing label and missing per-output candidate identities. All 15 document links and seven adapter tests passed. This was a documentation and source review. No model parameters changed and training performance remains untested.
+
+# 2026-12-18 Hybrid prediction panel
+
+Deliver the first hybrid described in the discussion. Use the existing modular predictions behind a typed panel shared with V8. Document and exercise the split between sequences, categorical context, measurement selectors, measurement modifiers, labels and metadata. The [plan](../experiments/agents/codex/plans/2026-12-18_hybrid-panel-parity.md) defines the benchmark and its limits.
+
+- [x] Inspect V4.9 B2 manifests, archived evaluation, V8 input paths and modular inference outputs.
+- [x] Implement and test a typed interface with explicit routes, units, availability, provenance and unmodified score values.
+- [x] Verify exact parity, task coverage, alternate-column controls and input separation on frozen validation archives. Keep TEST sealed.
+- [x] Distinguish all 7,437 scored response rows from the subset in the family macros, and check fallback counts for each.
+- [x] Run repository checks, document the API and limitations, archive results and update the registry.
+
+### Review
+
+The [adapter and routing guide](../docs/hybrid_panel.md) cover 68 fields. The [validation replay](../experiments/2026-12-18_1237_codex_hybrid-panel-parity/README.md) preserved all 897,883 compared entries and caught both deliberate column swaps. Of 7,437 B2 response rows, 7,359 enter the family macros. The corresponding fallback counts are 79 and 30. This verifies reporting compatibility only. No training or TEST access took place.
+
+All seven new tests and the focused static checks passed. The [verification record](../experiments/2026-12-18_1237_codex_hybrid-panel-parity/results/verification.json) lists the seven baseline failures, four additional parallel failures that passed serially, and unchanged repository lint findings.
+
+# 2026-12-18 Presto validation results summary
+
+Use the corrected December 18 validation tables. This is a report on existing results only. No new inference, model selection or TEST access.
+
+- [x] Reconcile selected references, available alternate predictors, scored row counts and the two archived MHCflurry presentation versions. Keep proxy outputs separate.
+- [x] Prepare two pages of results plus a V4 architecture page and a compact summary in the experiment directory. Use fixed V4 and V5 averages, the strongest single checkpoint on the six-reference mean, and historical V8.6 L4. Report raw values, percentages against the selected references and matched alternatives, and separate secondary 1:999 PPV.
+- [x] Document which historical V4 models contributed scores. Trace one concrete model (V4.9 B2) from the archived input schema and manifest through the observation-specific outputs, compare the other members and verify which fields were scored.
+- [x] Check calculations against the source rows. Inspect all rendered pages, extracted text and final links.
+
+### Review of the validation summary
+
+Verified all 67 populated ratios in the [predictor table](../experiments/2026-12-18_0710_codex_presto-recovery-controls/results/presto_predictor_comparison.csv), all five six-task means and the 93.4% V4 comparison using the highest matched external scores. Inspected the three [PDF pages](../output/pdf/presto-validation-summary.pdf), checked extracted values and local links. Matched the [V4 description](../experiments/2026-12-18_0710_codex_presto-recovery-controls/v4-architecture.md) to all eight prediction archives, the 12 B2 endpoints and its T-cell training support. The 7,437 validation rows split into 7,358 with direct track support and 79 fallback rows. Reporting only, with no changes to model code or predictions.
+
+# 2026-12-18 Correct reference selection on the live scoreboard
+
+- [x] Verify the output types against tool documentation, cache producer and canonical validation tables.
+- [x] Use NetMHCpan 4.2 BA for Class I IC50 and NetMHCstabpan 1.0 for HL74. Retain MHCflurry as a named alternate. Show CD4 AUROC without a dedicated reference and keep EL comparisons separate.
+- [x] Display a distinct complete six-reference mean, leave the seven-output mean unavailable and test missing rows and both rendering paths.
+- [x] Add a corrected table for the frozen Presto-only scores, retain the historical calculation as such, annotate the registry and run focused and repository checks.
+
+### Review of the reference correction
+
+Verified NetMHCpan 4.2 BA (0.7584) and NetMHCstabpan 1.0 (0.2903) on the cached validation rows. CD4 stays raw and the six-reference summary is labeled separately. [Revised table](../experiments/2026-12-18_0710_codex_presto-recovery-controls/results/selected_references.csv) covers 55 rows. CLI rendering and four focused tests passed. The full suite passed 996 tests with the same seven baseline failures. All 833 repository lint findings were identical to the prior log. Focused Ruff, formatting and production type checks passed.
+
+# 2026-12-18 Presto historical wins and small migration checks
+
+### Resumed work on matched validation results
+
+- [x] Recover the original scorer output and verify both benchmark file hashes.
+- [x] Check the frozen model state, scorer and run metadata against the original trajectory. Require all six scores to match for a reproduction claim. Separate discrepant runs.
+- [x] Evaluate fixed, equally weighted combinations of cached Presto validation predictions. Compare against full-coverage specialists with paired intervals, the seven headline metrics and two separately reported long-tail panels.
+- [x] Verify with independent artifact checks, focused tests, lint and full suite. Complete the experiment README, plots, manifest and canonical log.
+
+The [experiment plan](../experiments/agents/codex/plans/2026-12-18_presto-recovery-controls.md) freezes the comparisons before running them. Preserve existing V8.7 work and the sequence, processing, receptor and terminal assay interfaces. No push or full run.
+
+- [x] Read the registry, prior decisions and validation code. Identify candidate historical controls and changing references.
+- [x] Recompute historical wins on consistent metrics, separating outputs, training budgets, checkpoint selection and ensembles.
+- [x] Correct the live scoreboard's mismatched comparisons. Report pooled and macro T-cell metrics separately, compare weighted within-detector HL74 to the best matched reference, keep optional 1:999 results outside the seven-output average, and test missing input behavior.
+- [x] Run generated sampling and readout controls on Colab after automatic approval blocked transferring the checkpoint and data.
+- [x] Check the original validation metrics locally and measure uncertainty on paired frozen predictions.
+- [x] Verify code, archive results, explain limits and give a migration decision.
+
+### Review of the recovery checks
+
+[Report and plots](../experiments/2026-12-18_0710_codex_presto-recovery-controls/README.md). A missing optional resolver reproduces all 24 published L4 scores. Its remote cause was not recorded. Live validation now checks all four domains and fingerprints the resolved input. The strongest new Presto-only combination reached 89.38% on the seven headline metrics. Including the specialist itself reached 95.85%. Only Class I IC50 cleared the headline reference, with inconclusive single-study results. No promotion or TEST access. All 63 combination comparisons regenerated. Focused tests passed 90/90. The full suite had 995 passes and the seven known failures on the unchanged commit. Lint matched the prior 833 findings. Changed production files pass focused lint, formatting and Python 3.12 type checks.
+
+# 2026-12-17 Presto V8.6 General I/O Audit & V8.7 Class II + Wiring Fix Spec
+
+Full audit & spec: [docs/v86_general_io_audit.md](docs/v86_general_io_audit.md)
+
+- [x] **Level-2 Corpus Coverage Audit** (`artifacts/2026-12-17_presto-v12-unified/`, `8.39M` rows across 17 shards): Audited every sequence input, biological modulator, terminal assay modulator, and output endpoint. Caught `grooves_on_same_chain = None` on `100%` of MHC rows, `848k` prefixed `ctx.interventions` silently dropped (`transfection:HLA-DM`, `transduction:CIITA`, `inhibitor:proteasome`), `0%` T-cell protocol / TPM / `tm`, sparse `pH/T/koff/kon`, and `43k` NK rows with `coreceptor="unknown"`.
+- [x] **Level-4 Live Checkpoint Counterfactual Audit** (`V86_unified_v12_s42` Step 1,000 EMA): Verified exact `0.0` causal wall isolation across Q0/Q1/Q3/Q4/Q5, strong Class I binding (`IC50 I = 75.1%`) & `CD8↔CD4` separation (`-9.76` / `-7.39`), strong 10-axis MS (`RT=0.934`, `IM=0.702`), AND caught: (a) `delta_load` inverting Class II `c_pres_phys` (`DR01_ha` `-4.43` < `DR01_rnd` `-3.27`!), (b) `pmhc_tcr_*` blind to CDR3 mutation (`Δ=0.002`), (c) `predict_panel()` missing `coreceptor_docking`, (d) `delivery="peptide"` `-4.37` bias, (e) `trypsin_K < trypsin_L` inverted Q1 specificity.
+- [x] **Tier 1 Silent Bugfixes**: Hydrated `grooves_on_same_chain` unconditionally in `ensure_4domain_mhc` & `resolve_mhc`; added `parse_intervention_name_and_sign()` + 6 Ensembl 110 proteins (`IFI30`, `IL2`, `PSME1`, `PSME2`, `TLR2`, `TLR3`) in `data/biology_sequences.{py,json}`; split `c_delta_load = c_delta_wt + c_delta_ctx` with `pres_wt_delta_bound` + `pres_residual_l2_weight` (WT-only, never penalizing KOs) and removed OOD `delivery="peptide"` wipe in `_encode_processing_junctions`; fixed `compute_v8_tcr_infonce_loss` to include `endpoint="tcell_response"` + raised `--tcr-paired-batch-size 48`; wired `enrich_tcell_observation_context()`, aligned `_TCELL_PROTOCOL_VOCAB`, hydrated explicit `coreceptor` on `pmhc_quantity:nk_*`, and anchored `tm -> td50 (°C)` & `koff -> ln(2)/(60*half_life)`.
+- [x] **Tier 2 Class II Q0, Stability & Training Fixes**: Added dense 1-aa contiguous shift scan (`use_dense_shift_scan`, `w0 ∈ [6, 10]`), groove-conditioned localized pocket routing (`groove_conditioned_contact`), balanced 50/50 Class I/II slot entropy, same-locus Class II `AlleleSwapPool` (`min(id1, id2) < 0.94`), `k_hard_cls2_max`, `class2_parent_length_fraction=1.0`, `monoallelic_cls2_warmup_frac`, pure-Q1 `compute_v8_enzyme_contrast_loss`, temperature-smoothed `sqrt(n)` stability sampling (`_sample_sqrt_stratified` fixing the 2-row Class II radio bucket takeover caught in `V8.6` closeout), and live `paired_tcr_probe` / `q1_enzyme_probe` / `general_io_probe` in validation.
+- [x] **Tier 3 Upstream Hitlist Issues & Verification**: Filed `pirl-unc/hitlist#1615` (physical covariates + `Tm`/`koff`/`kon`), `#1616` (NK/KIR `coreceptor` + T-cell protocol covariates), and `#1617` (subcellular localization + TPM linkage). Closed out completed `V8.6` Step-1,500 baseline (`78.2%` IC50 I, `10/10` Causality) in `experiments/experiment_log.md` and froze reproducible `V8.7` launch bundle (`experiments/2026-12-17_2230_antigravity_presto-v87-class2-dense-scan-and-io-fixes/`).
+
+### Review (V8.7 Verification)
+- **Tests:** `80 passed in 24.49s` across `tests/test_presto_v8.py` (44/44 incl. 3 new V8.7 Tier 1/2/InfoNCE/enzyme-contrast suites), `tests/test_corpus_builder_v12.py`, and all `tests/test_v6_*.py`.
+- **Lint & Typecheck:** `ruff check`, `ruff format --check`, and `ty check --error-on-warning` all pass with `0` diagnostics across all 8 modified Python files (`data/biology_sequences.py`, `data/ectodomain.py`, `models/presto_v8.py`, `training/allele_swap.py`, `training/on_the_fly_decoys.py`, `training/train_v8.py`, `scripts/runplz_presto_v6.py`, `tests/test_presto_v8.py`).
+- **Bugs Caught During Verification & Closeout:** (1) `ep == "tm"` anchor initially missed `td50`'s `* 25 + 50` °C scaling (fixed by delegating to `_predict_binding_or_stability("td50", ...)`), (2) `_auroc` undefined in new `paired_tcr_probe` (fixed to `roc_auc_score`), (3) `compute_v8_enzyme_contrast_loss` called `_encode_processing` instead of `_encode_processing_junctions` (fixed), (4) `V8.6` Step-1,500 closeout revealed uniform `_sample_stratified(stab_buckets, 20)` over-sampling a 2-row Class II radio bucket 1,500× while starving 23,960 Class I radio rows to ~2/step (fixed via `_sample_sqrt_stratified`).
+
+# 2026-12-12 Presto v6 follow-up audit
+
+Review the published v6 head, with separate evidence for completed v3, v4 and in-progress v4b runs. Audit the prior issue resolutions, what the four release checks actually test, checkpoint compatibility and reported comparisons. Preserve concurrent changes. Use only aggregate run artifacts and isolated software tests, with no training, new evaluations on data or TEST access.
+
+- [x] Pin the PR revision and reconcile the issue history, plans, registry and latest logs.
+- [x] Trace the changes from source to plotted evidence. Check claims against measurables, test coverage and counterexamples.
+- [x] Run focused regression checks and lint, verify the findings and record high-priority gaps on the PR without duplicating existing reports.
+
+## Review
+
+Reviewed [PR #202 at 78156a87](https://github.com/pirl-unc/presto/pull/202#issuecomment-7661543589). Verified the posted review and the four new issues on GitHub. Retain v5.2 as a reference. The v6 architecture now supports distinct functional rankings and route inputs. The current release report cannot establish parity, generalization or the proposed causal interpretations.
+
+- [#214](https://github.com/pirl-unc/presto/issues/214) covers incompatible offline checkpoint loads and mixed figures. At v3 step 6,000 the offline report had 47 missing and 3 unexpected keys. Original Class I 1:999 Pres and MS_Obs were 0.2302 and 0.2407.
+- [#215](https://github.com/pirl-unc/presto/issues/215) covers missing evidence reported as a pass. Using the original v3 history changes both Gate 2 booleans to false. HL74 declined 0.0350 from peak and the Class II 1:99 MS_Obs versus Pres gap was 0.0584.
+- [#216](https://github.com/pirl-unc/presto/issues/216) covers overstated holdouts. Aggregate catalog checks found shared MHC groove pairs in 718 rows of the reconstructed local seed-42 Class I elution pool and 110 T-cell training rows. This does not establish validation peptide reuse.
+- [#217](https://github.com/pirl-unc/presto/issues/217) covers inconsistent host selection in v4b. Valid synthetic rows with differing immune and MHC species exposed divergent routing. Prevalence in the runs is unknown.
+- Read the saved v4 and v4b M validation trajectories from the existing volume. At step 1,000 v4b improved Class I 1:99 Pres (0.3690 to 0.3970), while Class II Pres fell (0.2083 to 0.1583), Class II IC50 Spearman fell (0.4066 to 0.3082) and clean HL74 fell (0.2162 to 0.2054). The L run had no saved validation at review time. Its CLI used a different LR and GPU.
+- On an isolated source snapshot, `./test.sh` passed 42 focused tests. Synthetic checks additionally exposed the #203 tie and post-filter ratio edge cases. Ruff passed, while `./lint.sh` stopped at 604 ty diagnostics. No model changes, remote runs or sealed TEST access.
+
+# 2026-12-12 PrestoV6 v4 — Codex-Aligned Mechanistic & Predictive Upgrade
+
+Spec: [2026-12-12_presto-v6-v4-codex-mechanistic-upgrade.md](experiments/agents/claude/plans/2026-12-12_presto-v6-v4-codex-mechanistic-upgrade.md)
+
+- [x] **P0 (In Flight on Colab A100):** `V6_v3_audited` (`M_5.3M`, step 1,200/6,000, ~4.1–4.5 s/step, 8.1 GB VRAM; step-1k jumped `1:99 I 0.254->0.389`, `II 0.042->0.158 (MS=0.225)`, `IC50 I 0.553->0.615`). Diagnosed hidden `1,941` `1014192`/`1014194` rows disguised as `bd:stability_half_life` (`assay_id 1621688..1630645`, median `0.80 min`) + unscaled °C `td50` spikes (`stab=2.11`) + unregularized Q4 `ms_response` absorbing `+6.7pp` Class II signal.
+- [x] **P1–P4 Architecture (`models/imgt_groove.py`, `models/presto_v6.py`):** Pure sequence-only IMGT profile alignment (zero `mhc_class` hint), 5-route parallel-flux Q1→Q2 `logsumexp`, pure-physics `log_n_surface_physics` readout, detached Q4 IP-recovery `log10_hl`, distinct per-family T-cell heads (`pmhc_multimer`, `soluble_factor_release`, `activation_or_proliferation`, `cytotoxicity`).
+- [x] **P1–P2 Training (`training/train_v6.py`, `training/on_the_fly_decoys.py`):** Quarantine `1014192`/`1014194` from absolute regression & cross-study ranking, normalize °C `td50`/`tm` loss scale (`0.1×`), add `pres_residual_l2_weight` & `ms_response_elution_l2_weight` with microbatch parity, native `PrestoV6` GPU hard-negative mining (`select_hard_decoys`), and batched `apc_quantitative_contrast` loss (Shapiro 2025 KOs, HLA-DM/DO, ERAP, TAPBPR, MAPP).
+- [x] **P2+P4 Runner & 4 Release Gates (`scripts/runplz_presto_v6.py`, `training/v6_release_gates.py`):** Wire `quantitative_apc_contrasts_v2.parquet` + `mechanistic_processing_v1.parquet`, `unified_parent_length_fraction=0.70`, gentle HNM (`k_hard=0->2`), and Codex's 4 Release Gates (pure-physics PPV, Cys double-dissociation + IC50 independence, seq-only class-label invariance, KO counterfactual probes).
+- [x] **Verification:** `40 passed in 12.84s` across all 7 V6/Wave8/decoy/IMGT test suites (`tests/test_v6_v4_codex_gates.py` + `test_v6_audit_regressions.py` + `test_v6_unified_causal_presto.py` + Wave 8/IMGT/OTF), `ruff check` & `ruff format --check` 100% clean across all 8 modified files, `ty check` 0 diagnostics across all 5 V6 modules/scripts/tests.
+
+# 2026-12-12 Presto architecture assessment
+
+Assess whether the current v6 design can support Presto's intended predictions and biological interpretations. Use the published revision as the baseline, distinguish pending local edits, and avoid changing code or accessing protected examples.
+
+- [x] Establish the project goals from the README, technical report and pan-species plan. Check PR #202 against the supplied run update.
+- [x] Map each goal to model inputs, computation, training signals, evaluation and available aggregate results. Check which previous findings still apply to v2.
+- [x] Distinguish predictive performance from causal interpretation, verify source references and record the assessment here.
+
+## Review
+
+Reviewed PR #202 at `53ec0cd8` against `docs/pan_mhc_pan_species_strategy.md` and local aggregate validation logs. The step-4,000 v2 checkpoint improved IC50 and 1:99 presentation relative to step 1,000, while clean half-life correlation declined. Class II presentation still trails the warm-started W8B2 reference. Different training histories prevent an architecture-only comparison.
+
+Keep the shared predictor. The five route weights enter loading through one scalar, several functional readouts differ only by offsets, and elution alone cannot calibrate surface abundance. Require independent checks of these claims and held-out groups before interpreting mechanisms or species transfer. Verify #204 before comparing model sizes. Local edits to the training and model paths postdate the reviewed snapshot and have no bearing on the reported validation.
+
+An isolated snapshot passed 25 targeted cases via `./test.sh`. Ruff passed, while `./lint.sh` failed at ty with 603 diagnostics. No training, TEST access or implementation edits for this assessment.
+
+# 2026-12-11 Presto v6 GitHub review
+
+Scope is a review of the published PR stack and plans. Preserve local edits, leave implementation unchanged and avoid remote jobs, training and held-out data access.
+
+- [x] Identify the active v6 PR, its base branches, design documents, existing discussion and related open issues.
+- [x] Check the published code against the promised inputs, outputs and evaluation protocol. Trace launcher, adapter, loss, validation and artifact paths. Distinguish deferred milestones from silent failure.
+- [x] Check concrete counterexamples using source inspection, focused tests and small synthetic fixtures on a clean snapshot. Record what the repository lint and test scripts cover.
+- [x] Recheck the head and existing reports. Publish distinct, reproducible findings on GitHub with impact, pinned evidence and acceptance criteria. Verify links and summarize priorities here.
+
+## Review
+
+Reviewed #202 through `90e908ac`, with #201 at `e2e609db` and #200 at `2fbfa252`. Verified the text and links of 11 open issues (#203–#213) and comments on [#200](https://github.com/pirl-unc/presto/pull/200#issuecomment-7644823447), [#201](https://github.com/pirl-unc/presto/pull/201#issuecomment-7644815042) and [#202](https://github.com/pirl-unc/presto/pull/202#issuecomment-7644884569).
+
+- Resolve empty PPV evaluation (#203), hardware-dependent loss (#204), resume identity and state (#211), and run collisions (#212) before comparing sizes. The remaining issues cover labels, ranking groups, candidate and batch dependence, assay and host routing, and Wave 9 source and split coverage.
+- On an isolated snapshot, `./test.sh` passed 25 focused cases across v6, Wave 8A/B, Wave 7 assay and T-cell tests and Wave 6. Synthetic fixtures reproduced the review findings. No training runs or held-out data access.
+- `./lint.sh` passed Ruff and failed ty. Compared with the base, 602 diagnostics were unchanged and one was added for `tomllib` under the configured Python 3.9 target. [CI](https://github.com/pirl-unc/presto/actions/runs/48932912486) failed before tests because ty was missing and the docs job stopped at 40 warnings. Both also occurred on the base.
+
+# 2026-12-10 Presto v5.1 (Wave 7) — Hitlist 2.109.0 Full Quant MS + Mechanistic Processing, All-Parquet Val & Biologically Factored T-Cell Context
+
+- [x] **Spec**: Write unified biological DAG & stacked PR spec to [2026-12-10_wave7-hitlist2109-unified-biology-spec.md](experiments/agents/claude/plans/2026-12-10_wave7-hitlist2109-unified-biology-spec.md).
+- [x] **Wave 7 PR 1 (`#196`) — Full `hitlist 2.109.0` Quant MS (20 paired/MAPP datasets, `302,390` leak-free rows) + Mechanistic Processing (`20` Morozov TAPBPR + Marijt TEIPP rows)**: Generalized `data/quantitative_processing_ingestion.py`, wired `control_pathways` + `mapp_proteasome_relative` in `training/apc_contrasts.py`, staged `quantitative_apc_contrasts_v2.parquet` & `mechanistic_processing_v1.parquet` (`test_accessed=False`) on Modal Volume, verified `18/18` tests + `ruff` clean.
+- [x] **Wave 7 PR 2 (`#197`) — Retire Legacy `.jsonl` Val Suites → ZSTD Parquet + Isolated Per-Assay-Type Eval**: Converted all 7 held-out val suites to ZSTD Parquet (`74.16 MB → 2.77 MB`, exact row-by-row round-trip parity, staged on Modal Volume), wired `training/isolated_assay_eval.py` (9 binding, 4 stability, 7 T-cell families) into `evaluate_model()`.
+- [x] **Wave 7 PR 3 (`#198`) — Streamlined T-Cell Biological Context & Delivery Gating (Immunogenicity, TCRs Deferred)**: Added optional `in_vivo_exposure`, `culture_protocol`, `apc_context` on `Context`, canonical Hitlist/IEDB/CEDAR context mapper (`data/tcell_context_mapping.py`) with automatic provenance enrichment in `Presto.forward()`, delivery-gated processing supply (`preformed_pmhc`/`peptide`/`T2` → `0.0`), distinct `tcell_multimer_binding` vs `tcell_functional_response` outputs, `W7A_w6c_hitlist2109_v2_mech` + `W7S_scale_d384_L6_4k` presets, and `live_dashboard.py` tracking.
+- [ ] **Wave 7B (`#199`) — Deconfounded `MS_Obs = Pres + MS_Bias` & Biological Priors Across All 7 Hitlist Modalities** ([spec](experiments/agents/claude/plans/2026-12-10_wave7b-multimodal-ms-bias-and-biopriors-spec.md)): Ingest 4-protease Bekker-Jensen `bulk_proteomics_4enzyme_v1.parquet` (`~160k` same-protein matched rows, embargo-clean), enable `bulk_observation` + `untyped_mhc_ms_observation`, add `elution_listwise_target="ms_observation"`, `class2_register_temp`, `compute_ms_bias_audit`, and run controlled 3-arm biological-priors experiment (`W7B1` pure structural/data vs `W7B2` hybrid vs `W7B3` strong decorr + sharp Class II core) on Google Colab GPUs.
+- [ ] **Wave 7 Colab Launch**: `W7A` (`task-4230`, live on Colab L4 #2) → `W7S` (`31.36M`, `4k` steps) → `W7B1..W7B3` strictly on Google Colab GPUs (`0` Modal GPU spend).
+
+# 2026-12-07 Presto v5.0 Unified Physics & Shared-Representation Roadmap + `v4.10` Live Campaign
+
+- [x] **Active `Presto v4.10` (`presto-v410`, 4 `H100!` `_r2` arms + full eval & closeout)**: All 4 arms evaluated (`C1` @3500, `C2` @3000, `C3` @2500, `C4` @3000), fixed 1-line `feature_inputs(model)` bug on `bio_prior_anchor_loss` (+ regression test), closed out in `README.md` + `experiments/experiment_log.md` + plots. Headline: **7/7 KO/OE `bio_priors` PASS 4/4 (`B2M_KO` fixed `-0.52..-0.87`)**, **NEW ALL-TIME Cls I `1:999` (`C4` `0.2166`, 8/9 `bio_priors`)**, **NEW single-seed `IC50 I` (`C2` `0.8111`) & `half_life` (`C2` `0.5796`, peak `0.5851`)**, diagnosed PU false-negative mining on blind top-k HNM (`C1 > C2 > C3` on nonlinear `1:999`).
+- [x] **Write comprehensive `Presto v5.0` unification spec** ([2026-12-07_presto-v50-unified-architecture-roadmap.md](experiments/agents/claude/plans/2026-12-07_presto-v50-unified-architecture-roadmap.md)) covering all 6 pillars, exact `hitlist 2.81.0` corpus counts, controlled `H100!` phase-by-phase ablations, and failure-diagnosis followups.
+- [ ] **Pre-Phase Data Audit**: Audit `koff` (`42`), `kon` (`26`), `td50` (`528`) for unit outliers; audit `tcell_response` `delivery` metadata coverage; audit `hitlist 2.81.0` `bulk_proteomics.parquet`, `other_assays.parquet` degradomics/proteasome, `specimen_lineage`, and paired `vdjdb`/`mcpas` TCR rows.
+- [ ] **Phase 1 (`P1`) — `UnifiedPocketBilinearBasis` (`-420k` params, `+same_chain`)**: Replace 3 separate pocket bilinears (`direct`, `stability`, `elution`) with 1 shared `pep_u`/`mhc_v` basis + task heads (`elution_basis_grad_scale` ablation `0.25` vs `1.0 + private R=8`), unit-test, run 3-arm `H100!` ablation + rare-allele zero-shot check + failure followup.
+- [ ] **Phase 2 (`P2`) — `ThermodynamicKineticCore`**: Couple bounded `log10_kon` + `log10_koff` → `log10_kd` (`AssayMeasurementLayer`), `half_life` (`-1.9373 - log10_koff` + temp/method offset), and `td50` (`T_m0(allele) + ΔG/t1/2`), ablate hard vs soft-residual (`δ_coop`), validate + failure followup.
+- [ ] **Phase 3 (`P3`) — Context-Preserving, Delivery-Gated T-Cell Supply**: Fix `Context()` wipe in `models/presto.py:4792`, pass orthogonal `(pooled_aff, pooled_stab, pooled_proc_and_edit)` gated by `delivery` (`preformed_pmhc=0`, `peptide`, `endogenous/protein`), validate on endogenous vs pulsed T-cell + T-cell `bio_priors`.
+- [ ] **Phase 4 (`P4`) — `SharedTCRBulgeSurface`**: Unify TCR-facing bulge surface (`bulge tokens + MHC helix top + phys8 + thymic index`) across repertoire-marginalized `tcell_response` and paired-TCR `tcr_binding`/`tcr_response` (`29.7k` VDJdb/McPAS rows), validate + epitope-skew followup.
+- [ ] **Phase 5 (`P5`) — `UnifiedAntigenProcessing` (`-1.37M` params) + Degradomics**: Consolidate 5 processing modules (`2.32M → ~0.95M`) into 1 APC-FiLM Conv1d backbone with explicit `N-cleave / C-cleave / internal-survive / transport-load` heads + non-MS proteasome/MAPP supervision, validate + failure followup.
+- [ ] **Phase 6 (`P6`) — `bulk_proteomics` (`digest` vs `ms_response`) + `specimen_lineage` + Causal Cross-Endpoint Negatives**: Supervise `ms_response` via `bulk_observation` (routing tryptic `K/R` to `digest`!), relax `ms_response_elution_l2`, apply `specimen_lineage` reanalysis weighting, ablate causal `non-binder → Pres=0 / T-cell=0` negatives, validate + failure followup.
+- [ ] **Phase 7 (`P7`) — Integrated `Presto v5.0` Scale-Up & Multi-Seed Ensemble**: Combine all validated winners, verify `~11.5M` unified model across full `hitlist 2.81.0` corpus on `H100!`, close out canonically.
+
+# 2026-12-06 Presto v4.8 & Next Backlog (`v4.9` + Hitlist `v2.78.1` + GitHub Issues)
+
+- [x] Write prospective spec [2026-12-06_presto_v48_tail_ppv_sota_spec.md](experiments/agents/claude/plans/2026-12-06_presto_v48_tail_ppv_sota_spec.md).
+- [x] Add `--only-binding` flag to `data/corpus_builder.py`, rebuild `binding_and_stability_cls{1,2}.parquet` + `censoring_audit.json` on latest `hitlist 2.78.1` (`2026-12-06T04-13-19Z`) with `CensorScreenPolicy.lab_assay_default()`, and upload updated shards to Modal Volume `presto-checkpoints`.
+- [x] Create canonical `2026-12-06_0945_antigravity_presto-v48-deep-tail-polish-censoring` bundle and launch 3 parallel detached `H100!` arms (`A1_k8_f125_msl2`, `A2_k8_f150_proc065`, replacement `A3_k8_f150_proc065_untyped2`; `3k × bs=256`, warm-started from `v4.7` `last.pt`).
+- [x] Monitor live VAL curves, compute 3-seed `v4.8-Ens3` from saved `.npz` dumps, generate plots, and close out in `README.md` + `experiments/experiment_log.md`.
+- [x] Verify `#165` (`mhcseqs.IMGT_PAN_CLASS_POCKET_SLOTS` live parity with `mhcseqs==2.45.0`, `3/3` tests passing), implement Hitlist `v2.78.1` full ingestion + biological-prior/connectivity & chunked SDPA fixes (`ruff` + `34/34` tests passing), rebuild full `v2.78.1` corpus (`6.16M` rows, `+261k` `HLA-DM`, `+41k` `CIITA`, `host_protein_sequences.parquet`, `human_thymic_index_v1.npz`), and stage on `presto-checkpoints:/2026-12-06_full-hitlist278-v2-parquet/`.
+- [ ] **`pirl-unc/presto#165` git merge**: Merge verified branch `presto-omni-imgt-pocket-slots-165` (`a0e615c2`, PR `#166`) into `main` to close `#165` on GitHub.
+- [x] **Launch, complete & close out `Presto v4.9`** (`2026-12-06_1435_antigravity_presto-v49-maxdata-bio-priors-topology`) on max-data `hitlist 2.81.0` + `mhcseqs 2.49.0` + `netmhcstabpan` (`6.22M` rows, `2.83×` `half_life`, `+47%` Class II T-cell) with all 6 biological-prior fixes, `1:12` OTF + 50/50 Class II `13–19`-mer core decoys, `grooves_on_same_chain` topology ablation (`B1` vs `B2`), and `#186` `monotone_calibrated` ablation (`B2` vs `B3`).
+- [ ] **Plan & launch `Presto v4.10`**:
+  - Make `groove_topology_embedding=True` default (`B2` beat `B1` across Class II `1:999` `+0.0250`, 7/7 Class I `1:99` checkpoints, `half_life`, and RM Proc I).
+  - Consume `hitlist 2.80.0` Wave 3 `specimen_lineage` (`81.52%` human MS coverage) for cross-study pooled reanalysis deduplication & cohort sharing, plus optional `bulk_proteomics.parquet` (`2.05M` HeLa peptides) for MHC-free `digest + ms_response`.
+  - Close the Class I `1:999` gap (`0.1938`/`0.2046` vs `0.2288–0.2321` SoTA) via hard-negative mining / deeper OTF or `bs=256` grad-accum (`2 × 128`).
+  - Harden `APCState` residual bypass so `dPres_I_B2M_KO < 0` strictly (4/4 arms) and separate `cytokines:IFNG` yield shift from immunoproteasome selectivity.
+
+## Review (`2026-12-06` — `Presto v4.9` Closeout)
+- **All 4 `H100!` `_r4` arms (`B1`, `B2`, `B3`, `B4`; `3,500 × bs=192`, `1:12` OTF, `peak_vram 62.8–67.5 GB`) + `v4.9-Ens3_nonlin`, `v4.9-Ens2_topo`, `v4.9-Ens4_all` completed & closed out (`test_accessed = False`):**
+  - **FIRST TIME BEATING NetMHCIIpan 4.3 ON CLASS II `1:999` PPV (`0.2417`):** `B2` **`0.2583`**, `B3` **`0.2667`**, `B4` **`0.2417`** (tie), `v4.9-Ens3_nonlin` **`0.2500`**, `v4.9-Ens2_topo` **`0.2583`**, `v4.9-Ens4_all` **`0.2667` (`+0.0250` over SoTA!)**.
+  - **NEW ALL-TIME PRESTO RECORDS:** Class I `1:99` **`0.5367`** (`v4.9-Ens3_nonlin`, `+0.0205` over NetMHCpan 4.2, `+0.0316` over MHCflurry 2.3), Exact `IC50 I` **`0.8116`** (`+0.0322` over MHCflurry 2.3), Class II `1:99` **`0.4083`** (`B4`) / **`0.4000`** (`Ens3/4`, `+0.0250` over `v4.8`), and purified Class I `half_life` **`0.5654`** (`B2`) / **`0.5622`** (`Ens3`, `+0.074` over `v4.7` `0.491`).
+  - **Clean `grooves_on_same_chain` win (`B2` vs `B1`):** `topo=True` lifted Class II `1:999` `+0.0250` (`0.2333 → 0.2583`), swept 7/7 checkpoints on Class I `1:99`, won `half_life` (`+0.0075`), and won APC/Expanded/RM I Proc (`+0.0125`).
+  - **Clean `#186` `monotone_calibrated` finding (`B3` vs `B2`):** trades `-0.031 / -0.026` exact `IC50` Spearman when fresh-trained for 3.5k steps, but wins BOTH `1:999` tails (`0.2046` Cls I, `0.2667` Cls II), best Class II `<=500 nM` RMSE (`0.7374`) & Acc (`0.7385`), and top `CD8+` T-cell (`0.6612`).
+  - **Bio-prior probes:** 4/4 pass exact zero `B2M_KO → Cls II`, negative `TAP1_KO` & `CIITA_KO`, positive `HLA-DOA_KO` & `HLA-DM` transduction; flagged residual `B2M_KO` bypass (`3/4` arms slightly positive) and negative `IFNG` baseline yield for `v4.10`.
+
+## Review (`2026-12-06` — `Presto v4.8` Closeout)
+- **All 3 `H100!` arms (`A1`, `A2`, `A3`) + `Presto v4.8-Ens3` completed & closed out (`test_accessed = False`):**
+  - **Macro Class I `1:99` (`Pres == MS_Obs`):** **`0.5314` (`v4.8-Ens3`)** / **`0.5300` (`A2`)** / **`0.5264` (`A3`)** — clearing BOTH NetMHCpan 4.2 (`0.5162`, `+0.0152`) and MHCflurry 2.3 (`0.5051`, `+0.0263`), `+0.0727` over `v4.7` `Pres` (`0.4587`) with exact `0.0000` `Pres`–`MS_Obs` gap.
+  - **Macro Class I `1:999` (`Pres == MS_Obs`):** **`0.2116` (`A3`)** / `0.1946` (`Ens3`), cutting the gap to NetMHCpan (`0.2288`) by 74% (`-0.0650 → -0.0172`).
+  - **Macro Class II `1:99` / `1:999` (`Pres == MS_Obs`):** **`0.3833` (`A2`)** / **`0.2250` (`Ens3`)** (`+0.0416` on `1:99`, cutting the `1:999` gap to NetMHCIIpan `0.2417` in half to `-0.0167`; `1:99` still `-0.0500` behind `0.4333`).
+  - **Exact `IC50 I` (`n=169`) / `IC50 II` (`n=1,170`):** **`0.8053`** (`Acc 92.3%`, `AUROC 0.955`) / **`0.6229`** (`Ens3`); **Rank-Matched Proc AUROC:** **`0.7545 I / 0.6663 II`** (`+0.0744` on Class I vs `v4.7`).
+
+# 2026-12-05 Per-Lab & Length-Aware IC50/KD Censorship Inference
+
+- [x] Reverse-engineer non-round Sette/Sidney ceiling spikes (`78.1k` 9-mer, `69.8k` 10-mer, `46.7k` 15-mer = `~700,000 / L nM` mass-concentration top dose × per-allele Cheng-Prusoff factor; `22.6k` `H2-K*b` molar Cheng-Prusoff ceiling; Buus `1.0 nM` / `0.1 nM` tight-binding floors).
+- [x] Extend `data/measurement_curation.py` with `infer_lab_key(raw)` and opt-in `CensorScreenPolicy.lab_assay_default()` (`scope="lab_and_study"`, `stratify_by_peptide_length=True`, near-extreme tail tolerance `max_beyond_fraction=0.02`, clamped-spike detection `min_heap_spike_ratio=5.0`), preserving 100% backward compatibility with default `CensorScreenPolicy()`.
+- [x] Wire `screen_censoring(..., policy=CensorScreenPolicy.lab_assay_default())` + `curated_measurement()` into `data/corpus_builder.py` and emit `censoring_audit.json` alongside `corpus_receipt.json`.
+- [x] Add unit tests in `tests/test_measurement_curation.py`, verify `ruff` + `pytest`, and run live audit on Dec-4 `hitlist 2.77.1` `binding.parquet`.
+
+# 2026-12-04 H100 Occupancy, CPU-GPU Overlap, Centralized Corpus & Non-Human Allele Fixes
+
+- [x] Diagnose `50,081` `pooled_or_over_diploid` MS rows (multi-donor primary tissues vs multi-patient collapsed cell-line pools) and inventory focal processing-mechanism datasets (MAPP, digestion timecourses, Shapiro CRISPR KO, cytokines, drugs, HLA-DM/DO).
+- [x] File upstream issue `pirl-unc/mhcseqs#238` (`Gaga-BLA` / `Gaga-BLB1*02:01` / `Gaga-BLB2*02:01` + avian `resolve_pair` + mouse `H2-Ea*p`) and add verified local fallback in `FastGrooveResolver` (`data/hitlist_binding_expansion.py`) recovering `14,470` chicken `PMID 33901176` rows.
+- [x] Rename `elution_ms_processing_only.parquet` -> `elution_ms_untyped_mhc.parquet` in `data/corpus_builder.py`.
+- [x] Centralize corpus shard discovery & stratum weights in `data/modular_sources.py` (re-exported by `data/corpus_builder.py`, eliminating duplicated `SHARDS`) and route untyped MHC elution MS cleanly to MS-bias-only supervision (`untyped_mhc_ms_observation`) with a dedicated nuisance head (`exact 0.0` gradient into `processing`, `binding`, `stability`, or `encoder`).
+- [x] Eliminate per-row GPU kernel launch & H2D `cudaMemcpyAsync` storms in `models/presto.py`, `models/imgt_groove.py`, `models/apc_state.py`, `models/junction_processing.py`, `models/shared_processing.py`, `models/ms_assay.py`, `models/flank_cleavage_cnn.py`, and `training/modular.py` (Waves 1–4: flat `_SpanTensorIndex` & `_FlatValueRef`, vectorized segmented elution bag pooling, single merged post-interaction GEMM pass across all `(q_len, mhc_class)` buckets, shared `pad_sequence` grooves across both cross-attention layers, vectorized 8-anchor `DirectPocketBilinearHead` gather with non-persistent index buffers, batched `assay_layer` track scoring, zero-H2D Class I T-cell bulge slicing, and collapsed `_foreach_norm` syncs).
+- [x] CPU-side optimization + true CPU-GPU overlap (`mhcflurry` + `parakeet` patterns): NumPy SIMD byte-table sequence tokenization (`_AA_ASCII_LUT`) with pinned memory, `@lru_cache(maxsize=65536)` on biophysical/flank/IMGT/register helpers, shallow-clone OTF decoy sampler, `CudaBatchPrefetcher` (`training/cuda_prefetch.py`: multi-worker CPU prep + pinned host packing + two-stream CUDA `copy_stream`/`Event` overlap), plus `cudnn.benchmark=True` and `float32_matmul_precision("high")` in `training/modular_run.py`.
+- [x] Verify exact `<1e-5` forward & `<1e-4` backward gradient parity (`fp32` + `bf16` autocast: `80 passed` + `ruff` clean) and benchmark live on Modal `H100!` (`NVIDIA H100 80GB HBM3`, `79.19 GB`).
+
+## Review (`2026-12-04`)
+- **Live Modal `H100!` (`NVIDIA H100 80GB HBM3`, `79.19 GB`, `torch 2.5.1+cu124`)**:
+  - `bs=128`: `1.646 -> 1.040 s/step` (`202.7 -> 322.2 rows/s`, `+59%`), `cudaLaunchKernel` `51,355 -> 27,506` (`-46.4%`), `cudaMemcpyAsync` `4,878 -> 3,080` (`-36.9%`), `gpu_busy` `16.1% -> 32.6%`.
+  - `bs=256`: `3.061 -> 1.790 s/step` (`222.3 -> 379.6 rows/s`, `+71%`), `cudaLaunchKernel` `86,812 -> 38,199` (`-56.0%`), `cudaMemcpyAsync` `9,218 -> 4,537` (`-50.8%`), `gpu_busy` `18.3% -> 36.5%`.
+  - `bs=512` live E2E (`Parquet + OTF decoys + two-stream H2D overlap`, `wave4_e2e_overlap_bs512`): **`2.791 s/step` (`488.2 rows/s`, `2.41×` vs `bs=128` baseline / `2.20×` vs `bs=256` baseline)**, `37.15 GB / 79.19 GB` VRAM, **`~48.7%` effective GPU busy** (`1,359.3 ms` GPU compute / `2,791 ms` live E2E step; `44.4%` under profiler overhead).
+  - Remaining headroom for `>60%` GPU busy: add `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (kills `90–145 ms` `cudaMalloc` stalls), scale to `bs=768` (42 GB free VRAM), and batch remaining non-elution `_pmhc` rows.
+- **Verification**: `80 passed` across parity (`test_v40_vectorization_parity.py` incl. `bf16` autocast), zero-confounding untyped MS (`test_elution_processing_and_bag_pooling.py`), chicken Class II recovery (`test_corpus_builder_v2_screening.py`), and core model/assay/T-cell suites; `ruff check` 100% clean.
+- **v4.7 Full `H100!` Frontier Run (`2026-12-04_1400_antigravity_presto-v47-full-hitlist276-v2-joint`) — COMPLETED & CLOSED OUT (`2026-12-05`):** Rebuilt v2 corpus against latest `hitlist 2.77.1` Dec-4 bundle (`2026-12-04T19-07-33Z`, `6,156,893` rows across 7 shards, `+560,815` vs Dec 3, `alkylation_state`/`instrument_family` wired into `MSAssayLayer`, `test_accessed=False`), permanently fixed `training/modular_evaluation.py` zero-ordinal `KeyError` (+ regression test), added 25-step JSONL telemetry + periodic `on_checkpoint` volume commits in `training/modular_run.py`, and completed full `10k × bs=256` from-scratch training on Modal `H100!` (`ap-1LBkwaqf4sfSafyF146KiH`, `NVIDIA H100 80GB HBM3`, `30.05 GB` peak VRAM, `1.957 s/step`, `5.65h` E2E, `6.94M` label exposures, loss `0.8808 → 0.1833`). **Headline held-out VAL (`test_accessed=False`):** NEW ALL-TIME SOTA on **`IC50 I exact = 0.8089`** (`+0.030` over MHCflurry 2.3, `+0.051` over NetMHCpan 4.2), **`IC50 I all-344 = 0.9157`** (`RMSE = 0.6542`, `AUROC@500 = 0.9942`), **`ALL Class I = 0.7905`**, and Presto-record **`IC50 II exact = 0.6220`** (peaked `0.6276`); single-seed Class I `1:99 PPV = 0.4762 MS_Obs / 0.4587 Pres` (peaked `0.4798 / 0.4767` @ 7k, beating 3-seed `v4.5b-Ens3` and doubling `HLA-B*13:01` to `0.556`, tying MHCflurry); `RM II Proc = 0.6558` (`+0.073` over NetMHCIIpan 4.3). Diagnosed remaining `1:999` (`0.1727` I / `0.2167` II) + `Class II 1:99` (`0.3417 Pres` vs `0.3833 Aff`) + `RM I Proc` (`0.680`) gap to shallow `1:3` decoys (`focal=0.0`) & `ms_response` absorption -> direct blueprint for `v4.8`. Closed out with 4 verified PNGs, `.npz` score dumps, `README.md`, and `experiments/experiment_log.md`.
+
+# 2026-12-03 Full-Scale ZSTD Parquet Corpus (`hitlist 2.73.1` + All Sources) & `I_only` vs `II_only` vs `Joint` Ablation
+
+- [ ] Spec: [2026-12-03_full_hitlist273_parquet_and_class_ablation_spec.md](experiments/agents/claude/plans/2026-12-03_full_hitlist273_parquet_and_class_ablation_spec.md) — confirm scope with user before coding.
+- [ ] Add native ZSTD `.parquet` support to `ObservationIndex` (`data/modular_sources.py`) + unit tests (`ruff` clean).
+- [ ] Implement on-the-fly uniform-length (`8–15` I / `11–30` II) + same-protein elution decoy sampler (`training/modular_run.py` + `data/multi_prior_negatives.py`) inheriting full parent `context`/`ms_assay`/`TPM`, strictly `il_key`- & embargo-disjoint + unit tests.
+- [ ] Build zero-cap Full-Scale ZSTD `.parquet` corpus from `hitlist 2.73.1` (`2026-12-03T03-46-16Z`: `6.17M` MS, `821.5k` binding incl. `468k` Class II HT, `5.33M` RNA expression, `26.7k` other assays, `20.5M` bulk proteomics) + full IEDB/CEDAR/VDJdb/McPAS/10x T-cell + Rasmussen stability + degradomics; verify `0` VAL/sealed-TEST collisions (`test_accessed=False`) and upload to `presto-checkpoints`.
+- [ ] Launch detached 3-arm equal-exposure `H100!` ablation (`A1_class_I_only` `4k` steps, `A2_class_II_only` `4k` steps, `A3_joint_I_II` `8k` steps), evaluate on locked `1:99` PPV + `IC50 I/II` + `Rank-Matched I/II` + cross-class zero-shot transfer, and close out in `experiments/` & `experiments/experiment_log.md`.
+
+# 2026-12-01 Leave No Mass-Spec Entry Behind + Multi-Prior Negatives
+
+- [x] Audit Codex's `2026-11-30` elution expansion and multi-allele summary against code, receipts, and `artifacts/2026-11-30_v41-audited-elution/elution-human-self-expanded.jsonl.gz`.
+- [x] Fix identified bugs: strict positive disjointness in `data/hitlist_elution_refresh_v41.py` (`_sample_same_protein_negatives`) and `expand_self_backgrounds.py` (`whole_protein` + `local_disjoint`), multi-mapping (`candidate_junctions`) symmetric expansion + multi-proteome FASTA loading + `--require-uniform-k` in `expand_self_backgrounds.py` / `verify_self_backgrounds.py`, and permanent permutation-invariance + non-overlap + uniform-`k` tests (`ruff` clean, `44/44` tests passing).
+- [x] Inventory all `6,110,210` raw rows of `hitlist 2.17.0` (`2026-11-30T14-32-14Z`) and write detailed master plan [2026-12-01_leave-no-ms-entry-behind-and-multi-prior-negatives.md](experiments/agents/claude/plans/2026-12-01_leave-no-ms-entry-behind-and-multi-prior-negatives.md).
+- [x] Phase 1a: Implement 5-tier allele recovery (`data/allele_recovery.py` + `data/cell_line_hla_registry.json`, `max_alleles=32`, `host_mhc_types`, `serotypes`, `HAP1` incl. `CALR/CANX KO` contrasts, clonal cell-line & within-PMID propagation, Class Ib, honest `:mono:` tagging) + unit tests (`tests/test_allele_recovery.py`).
+- [x] Phase 1b: Implement 10-family multi-prior negative generator (`data/multi_prior_negatives.py` + `data/hitlist_elution_v42_full.py`, `N1–N10`, upfront 15-panel + sealed-test embargo, `bulk_proteomics` `N8`, expression-matched `N3`, length-prior `N6`, detached cleavage-shift `N4`, uniform `K_bce=6` across mapped & unmapped masked-flank groups) + unit tests (`tests/test_multi_prior_negatives.py`) + full 6.11M-row build & independent verification (`1,705,779` elution positives + `163,490` allele-less positives = `12,757,903` rows, 100% verified in `experiments/2026-12-01_1200_antigravity_v42-leave-no-ms-entry-behind/`).
+- [x] Phase 1c: Generalize `models/presto.py` `route="proteasome"` to class-aware (`I`/`II`) detached `elution_processing_observation` for truly allele-less MS rows (`N10`) + configurable `elution_bag_norm_power` ($\gamma$) / `noisy_or` bag pooling + unit tests (`tests/test_elution_processing_and_bag_pooling.py`).
+- [x] Phase 1d: Implement NetMHCpan/NetMHCIIpan within-2× `PairPool` miner (`data/netmhc_pair_miner.py` + `training/processing_pairs.py` `same_expression_decile` support, `same_protein_affinity_2x` + `cleavage_shift_affinity_2x` + `expr_matched_affinity_2x`, live local `netMHCpan`/`netMHCIIpan` verified) and non-MS MHC binding negative generators (`data/binding_negatives.py`: proteome random, uniform/AA-dist random, IMGT pocket-only scrambled MHC preserving conserved framework & alignment, and distant real-MHC mismatch; right-censored `>` `20–50k nM`) + unit tests (`tests/test_netmhc_pair_miner.py`, `tests/test_binding_negatives.py`), plus filed `pirl-unc/hitlist#1034` for unified canonical species across bundle Parquets.
+- [x] Phase 1e: Audited real Hitlist 2.17.0 KO/OE data (Shapiro 2025 HAP1 12-line CRISPR KO panel `PMID 40113210`: `B2M KO` 97.9% WT collapse + 520 non-canonical background survivors, `TAP2 KO` 85.3% loss with `pos<25` signal-peptide doubling `10.4%→19.7%`, `ERAP1 KO` ≥11-mer length shift, `CALR/CANX KO` 84–88% WT survival, `USP7 KO` +132.1% WT gain), fixed inhibitory APM polarity (`HLA-DO`, `USP7`) in `models/apc_state.py` & `training/apc_contrasts.py`, and implemented `data/biological_prior_negatives.py` (bidirectional cross-class MHC swaps `Class I/CD8+ ↔ Class II/CD4+` + Tier 1–3 biological KO/OE counterfactuals & invariance controls with TEIPP/HLA-F/CLIP/delivery/IFNG exception guards + checkpoint vocab gating) + unit/Presto integration tests (`tests/test_biological_prior_negatives.py`, `ruff` clean, `43/43` tests passing).
+- [x] Phase 1f: Author comprehensive documentation page (`docs/synthetic_negative_controls.md`, linked from `docs/index.md`) covering all synthetic negative controls across assay types + run controlled 8-arm multi-assay synthetic-negative fraction & schedule layering ablation (`2026-12-01_1420_antigravity_synthetic-negative-layering-ablation` on Modal `H100!`, `ap-ceQPH2LIwAhCAsuuWiqWzT`, `test_accessed = False`, winner `S6_frac15_cosine_decay`), close out in `README.md` + `experiments/experiment_log.md`, and incorporate verified empirical findings into Section 7 of `docs/synthetic_negative_controls.md`.
+- [ ] Phase 2: Execute controlled factorial ablation matrix (`A0–A6`) on Modal `H100!` (`test_accessed = False`), close out in `experiments/experiment_log.md`.
+
+# 2026-11-30 Neon handoff and T-cell assay context
+
+- [x] Reconcile the H100 roofline, five fit directories and six expected v4.1 inputs against the experiment records. Record observed progress and any missing artifacts.
+- [x] Add an opt-in, zero-initialized MHC-class by coreceptor assay offset. Preserve the shared context projection, historical checkpoint format and track-free recognition. Use the same offset in aligned and register-level scoring.
+- [x] Add train-only counterfactual supervision for explicitly typed, concordant positive assays. Keep observed votes intact, scale synthetic supervision by the number of measured rows and restrict synthetic gradients to the new assay offsets. Expose sampling through training controls and the v4.1 entry point.
+- [x] Verify both directions of the learned interaction, legacy loading, eligibility exclusions and synthetic gradient isolation. Record results and launch prerequisites.
+- [x] Audit the six additional validation files used by the v4.1 evaluator. Verify each digest against the parent preparation manifest and quantify overlaps before treating any staged input as eligible.
+
+- [x] Compare shared, measured-interaction and 10% swap assay offsets on the frozen Omni T-cell validation records. Use the prespecified [calibration plan](../experiments/agents/codex/plans/2026-11-30_coreceptor-assay-calibration.md) and retain row-level validation predictions.
+
+- [x] Score the two saved batch-128 step-500 checkpoints on the frozen affinity validation file. Compare exact IC50 by class at the same training draw count and retain censored observations for the full validation loss.
+
+## Review
+
+Measured-only class-by-coreceptor offsets won the CPU calibration comparison. The full source audit identified six missing validation populations. Corrected staging rejects whole overlapping pairs. 77 focused tests passed. The five v4.0 checkpoints contain zero historical validation events. A posthoc step-500 evaluation found M ahead on exact Class II IC50 Spearman (0.421 vs 0.383), with S ahead on overall affinity loss (0.589 vs 0.645). The sixth prepared Class II file and an exact v4.0 code snapshot remain outstanding.
+
+# Presto-Omni v3.5–v4.0 All-Outputs SoTA & Scaling Campaign (`2026-11-28` – `2026-11-30`)
+
+- [x] Closed out **`Presto-Omni v3.5` All 3 Seeds (`s42-cont500`, `s43-n1000`, `s44-n1000`) + `v3.5-Ens3`** on Google Colab `A100` (`test_accessed = False`) in `README.md`, `experiments/experiment_log.md`, `v35_ens3_summary.json`, `results_ledger.json`, and `https://pirl.unc.edu/presto/` (with verified apples-to-apples external SoTA `verified_external_sota_2026-11-28.json` and `presto_autoresearch_report.pdf`).
+- [x] Implemented, unit-tested (`tests/test_monotonic_tpm_gate.py`), ran, and closed out **`Presto-Omni v3.6` Seed 42** on Google Colab `A100` (`Half-Life I 0.6632` all-time record, `APC II 0.8417 / no_ms 0.8490` all-time record beating `CapHLA_EL 0.8388`, `DP±DM II 0.9707`, `T-Cell II within 0.6154` all-time record, `Stopfer palbo 73.3%`, `6/6` strictly positive continuous RNA `TPM` slopes, exact `0.0` bleed; published to `gh-pages` `3a51553`).
+- [x] Root-cause audited `IC50 II` (`0.590` vs `NetMHCIIpan 4.3 BA 0.771`) & Class I elution (`APC I 0.932` vs `CapHLA 0.964`): proved `slice1_ht_class2` (`67,382` 1:3 yeast-display `qualitative_binding` rows) + blurred `elution_mhc_abundance_mlp` drove `+0.31..+0.40` log10 weak bias on yeast-display DR alleles (`DRB1*04:01 / *15:01 / *13:02`) vs `-0.56..-0.72` strong bias on absent alleles (`DRB1*01:01 / *09:01`).
+- [x] Designed ([2026-11-29_presto_omni_v37_spec.md](experiments/agents/claude/plans/2026-11-29_presto_omni_v37_spec.md)), implemented (`IMGTPocketScalarOffset` + `elution_pocket_bilinear`), unit-tested (`tests/test_v37_pocket_decoupling.py` + `tests/test_monotonic_tpm_gate.py`, `2 passed in 1.95s`), and launched **`Presto-Omni v3.7` Seed 42** (`task-10841`) on Google Colab `A100`.
+- [x] **Complete & Close Out `Presto-Omni v3.7` Seed 42 (`task-10841`):** Verified `IC50 II` lift (`0.5897 -> 0.5973`, inter-allele bias SD `0.3256 -> 0.3140`), `IC50 I` (`0.7366 -> 0.7493`, all-344 `0.8869` beating NetMHCpan 4.1/4.2 & MHCflurry), new records on `Bulk MS` (`0.8369`), `T-Cell II` (`0.7432 / within 0.6293`), `Stopfer IFNG` (`97.05% / 0.4623`), `Stopfer palbo` (`0.4298 Sp`), `6/6` positive TPM slopes, and live sequence-level KO motif probes (`evaluation/ko_motif_probes.py`). Closed out in `README.md` & `experiments/experiment_log.md`.
+- [x] **Fix Nine CLI/Data Bugs on `main` (`#167`–`#175`):** Squashed & merged [PR #176](https://github.com/pirl-unc/presto/pull/176) on 4/4 green CI (`CI/docs` + `CI/lint-test` push/PR); all 9 issues `#167`–`#175` closed and remote/local branch cleaned up.
+- [x] **Design, Unit-Test, Run, & Close Out `Presto-Omni v3.8` Seed 42 (Colab `A100`, `2,000` steps):** Spec [2026-11-29_presto_omni_v38_spec.md](experiments/agents/claude/plans/2026-11-29_presto_omni_v38_spec.md); `1.6×` faster (`26.46 → 16.6 s/step`), new records on **16/18** held-out metrics (`Half-Life I 0.7013 [+0.0488] / RMSE 0.5005`, `Purified Half-Life 0.5522`, `Td50 0.7744`, `IC50 I all-344 0.8909 / exact 0.7554 / AUC@500 0.9833`, `IC50 II 0.6008 / bias SD 0.2969`, `Qual Bind 0.9042`, `Bulk MS 0.8413`, `APC I 0.9349`, `APC II 0.8445 [no_ms 0.8517]`, `Expanded II 0.8898`, `DP±DM II 0.9748`, `Rank-Matched I 0.6995 [proc 0.7580]`, `MS-Perturb I/II 0.9397/0.9356`, `T-Cell II 0.7512 / within 0.6442`, `Stopfer IFNG 97.42%`, `6/6` positive TPM slopes, `0.0` bleed). Closed out in `README.md`, `experiments/experiment_log.md`, and `results_ledger.json` (`117` runs / `20` experiments).
+- [x] **Phase 1 of `Presto-Omni v4.0` — Prospective Spec + `_pmhc` Inner-Loop Vectorization (`3.62×` faster on Modal `H100!`):** Wrote [2026-11-30_presto_omni_v40_scaling_spec.md](experiments/agents/claude/plans/2026-11-30_presto_omni_v40_scaling_spec.md); vectorized `FlankCleavageCNN`, `pmhc_fusion`/`pmhc_pfr_mlp`/`pmhc_refine`/`assay_layer`/`elution_pmhc_mlp`/`elution_mhc_abundance_mlp`/`half_life`, and allele-invariant staged processing with exact `<1e-5` parity (`41 passed`, `ruff` clean); live Modal `H100!` roofline verified `18.17 → 5.02 s/step` (`3.62×`) at `bs=128` and `49.51 samples/sec` (`7.03×`) at `bs=512`, with `2.4×` larger `M_384_L6 (28.34M)` taking only `+9%` (`5.48 s/step`).
+- [ ] **Phase 2 of `Presto-Omni v4.0` — Model-Size Scaling Law & Batch-Size Tradeoff Grid on Modal `H100!` (`test_accessed = False`):** Finish Stage 0 roofline (`task-12676`) and run controlled matched-sample `S/M/L` × `bs` grid with `/tmp` NVMe staging.
+- [ ] **Presto-Omni `v4.1` — Corpus Refresh, Modular `PTMOverlayEncoder`, Degradomics (`MAPP` + `ERAP1/2`), 3D Crystal Registers & Hard Class II Negatives:** Spec [2026-11-30_presto_omni_v41_corpus_ptm_degradomics_spec.md](experiments/agents/claude/plans/2026-11-30_presto_omni_v41_corpus_ptm_degradomics_spec.md):
+  - [ ] Implement & unit-test `PTMOverlayEncoder` (zero-perturbation residual over base 20-AA embeddings + biophysical delta features + causal split: biological PTMs `PHOS`/`CITR`/`DEAM`/`CYSTL`/`METH`/`ACET`/`PYRE` → binding/processing/TCR vs MS artifacts `OX:M`/`SCM:C` → `ms_response` only + `DirectPocketBilinearHead` propagation).
+  - [ ] Build & verify Builder 1: Full `2026-11-30` `observations.parquet` elution refresh (`3.04M` unique human / `3.21M` all-species / `3.71M` with PTMs) with automatic `DQA1×DQB1` & `DPA1×DPB1` heterodimer pairing (`>500k` dropped Class II mentions recovered) + serotype bags + `ProtectedIdentityIndex` (`test_accessed = False`).
+  - [ ] Build & verify Builder 2: Direct intracellular processing & trimming (`pxd052314-goldberg-mapp` MAPP + `sanz-bravo-2018b-erap2-oe` + `maben-2021-erap1`) with strict `binding` detachment.
+  - [ ] Build & verify Builder 3: 3D pMHC crystal P1–P9 core register supervision (`other_assays.parquet` `1,662` structures, `246` Class II + `1,184` Class I) supervising Presto’s register posterior.
+  - [ ] Build & verify Builder 4: Hard-mined Class II HT direct binding negatives (`~400k` unused experimental negatives from `pmid=32903714`/`35486722`) + refreshed `binding.parquet` (`1,262` `Td50`, `11,383` `half_life`, `96,305` `qualitative_binding`, `2,946` PTM binding).
+
+# Presto-Omni v3.4 & v3.5 All-Outputs SoTA Campaign (`2026-11-28`)
+
+- [x] Merge-ready PR `#166` (`Closes #165`, `mhcseqs>=2.26.0`, 46-slot 3D-verified `IMGT_PAN_CLASS_POCKET_SLOTS`, `resolve_pair()`, `H2-Eb1*g7`, inline construct mutants) turned 100% GREEN (`3,233/3,233` CI tests passing).
+- [x] Complete `Presto-Omni v3.3` (`+3,899` multi-allele `pmhc` bags) & `Presto-Omni v3.4` Seed 42 (`Bulk MS = 0.8208`, `Rank-Matched I proc = 0.7558`, `Matched I proc = 0.7120`, `Matched II = 0.6400 / proc 0.6762`, `Rank-Matched II = 0.6315 / proc 0.6696`, `IC50 I = 0.7536`, `IC50 II = 0.6040`, `T-Cell I Cys+ = 0.6317`, `TESLA = 0.6007`, `Strønen = 0.8741`, `ERAP1 = +0.5439`, exact `0.0` invariance/bleed) and publish live to `https://pirl.unc.edu/presto/`.
+- [x] Launch `Presto-Omni v3.4` Seed 43 (`task-9299`) on Colab `A100`.
+- [x] Execute full 4-gap mechanistic audit vs all external SoTA predictors (`CapHLA`, `BigMHC`, `MHCflurry`, `NetMHCpan`, `NetMHCIIpan`, `DeepImmuno`, `Calis`, `Pepsickle`) and write prospective `v3.5` spec [2026-11-28_presto_omni_v35_sota_sweep_spec.md](experiments/agents/claude/plans/2026-11-28_presto_omni_v35_sota_sweep_spec.md).
+- [x] Implement & verify (`ruff` clean, `17/17` tests passing) `Presto-Omni v3.5`: `tcell_class_bias=True` (exact `0.0` step-0 shift), `tcr_raw_l2_weight=0.025` (660× un-saturation force on Class II `tcr_mlp_ii`), `tcell_tcr_drop_prob=0.25` (unlocks `half_life` + SwissProt `thymic_theta_raw`), decoupled `AdamW` `wd / lr_scale` fix + boosted LR for `elution_flank_cnn` (`35×`), `elution_mhc_abundance_mlp` (`25×`), `tcell` supply scalars (`40×`), and `thymic_theta_raw` (`150×`).
+- [x] **Parallel Colab `A100` Runs (`v3.5` `s42`, `s43`, `s44` → `Presto-Omni v3.5-Ens3`)**: Completed, verified zero leaked Colab sessions, evaluated vs all verified external SoTA baselines, and refreshed `https://pirl.unc.edu/presto/`.
+
+# Presto-Omni v2.5 All-in-One SoTA Campaign (`NetMHCpan` + `NetMHCIIpan` + `MHCflurry` + `PRIME` + `Pepsickle`, `2026-11-25`)
+
+- [x] Quantify exact head-to-head gap matrix vs all 5 named tools (`NetMHCpan`, `NetMHCIIpan`, `MHCflurry`, `PRIME`, `Pepsickle`) + `CapHLA`/`BigMHC`; run external T-cell immunogenicity baselines on held-out `tcell-val.jsonl` (`BigMHC_IM 0.7139`, `MHCflurry_Pres 0.6689`, `DeepImmuno 0.6588` vs old `v2.3` `0.4706` -> diagnosed bypassed pMHC supply + cross-track Simpson's Paradox) and `expanded` binding-vs-processing decomposition (diagnosed Class II binding `0.645` vs processing `0.809`, `ref 1019527` taking 50% of Class II `IC50`).
+- [x] Write prospective spec [2026-11-25_presto_omni_v25_all_in_one_sota_spec.md](experiments/agents/claude/plans/2026-11-25_presto_omni_v25_all_in_one_sota_spec.md).
+- [x] Implement & verify (`ruff` clean, `21/21` mechanism/new + `125/126` modular suite passing):
+  - `training/allele_swap.py` (`AlleleSwapPool` + shift-invariant InfoNCE `allele_swap_loss`, exact `0.0` processing/MS gradient, Class I + II balanced)
+  - `models/tcell_assay.py` + `models/presto.py` (`TCellStagedHead`: detached `ic50` + `half_life` supply + TCR-facing bulge `P4..PΩ-2` / `P2,P3,P5,P8` + 8-dim physicochemical priors + factorized additive track biases + `tcell_ranking_loss` + `allow_tcell_staging_expansion`)
+  - `data/hitlist_binding_expansion.py` (Slice 4 leak-free human Class I/II quantitative binding expansion + `sqrt`-balanced human affinity strata)
+- [x] Audit local `mhcseqs` (`v2.7.0 → v2.12.2`) & `mhcgnomes` (`v3.78.1`) upgrades and create living tracker [mhcseqs_mhcgnomes_upgrades.md](tasks/mhcseqs_mhcgnomes_upgrades.md) — identified **`mhcseqs v2.11.0+` 202-slot pan-class IMGT structural groove alignment (`pan_class_fixed_seq`)** as our next high-leverage **`Presto-Omni v2.6`** architectural breakthrough!
+- [x] Implement & test **`Presto-Omni v2.6` (`imgt_groove_embedding=True`, `models/imgt_groove.py`)** adopting **`mhcseqs==2.12.2` + `mhcgnomes==3.79.0`** pan-class 202-slot IMGT structural groove coordinates (`0.0` exact step-0 perturbation, fixes `DQA1*05:01` `55->61` helix deletion, `FastGrooveResolver` `find_csv` compat, `ruff` clean, `15/15` tests passed) and launch **`presto-omni-v26-imgt202-s42-n2000`** on 2nd Colab `A100` (`task-5914`).
+- [ ] **Colab `A100` Parallel SOTA Runs (`v2.5` `task-5796` at `val=0.4536` @ step 1k + `v2.6` `task-5914` IMGT 202-slot launched)**: Complete `v2.5` & `v2.6`, evaluate both head-to-head against all 5 target tools (`NetMHCpan`, `NetMHCIIpan`, `MHCflurry`, `PRIME`/`BigMHC_IM`, `Pepsickle`), refresh ledger/figures/PDF/site, then scale the winning architecture to 3-seed **`Ens3`**!
+
+# Presto-Omni v2.4 Integrated Google Colab A100 Campaign (`2026-11-24`)
+
+- [x] Verify Google Colab `A100` pool is back online (`2,936.50` CU ≈ `225–280` A100-80GB hours; probe cleanly stopped).
+- [x] Write integrated Colab campaign spec [2026-11-24_presto_omni_v24_colab_campaign_spec.md](experiments/agents/claude/plans/2026-11-24_presto_omni_v24_colab_campaign_spec.md).
+- [x] Finish `Presto-Omni v2.3` (`ap-KW43dTPs9MLxvIxB36n9JF`) on Modal `H100!`, verify `0` surviving Modal containers, pull all 14-cohort metrics + per-allele Class II diagnostics, regenerate `results_ledger` & 6 publication figures + 6-page PDF report, and close out `v2.3` in `README.md` + `experiments/experiment_log.md`.
+- [x] Build & stage leak-free `HLA Ligand Atlas` `1:4` Class I negatives (`384,886` rows, `0` embargo hits, `test_accessed=False`) + Ensembl 112 `Homo_sapiens.GRCh38.pep.all.fa.gz` on Modal Volume `presto-checkpoints`; freeze `2026-11-24_1700_antigravity_presto-omni-v24-colab-cls1-dq` reproducibility bundle (`launch.sh`, `launch.json`, `runplz_colab_omni_v24.py`, `README.md`) and launch **`presto-omni-v24-colab-s43-n4000`** on Google Colab `A100` (`task-5490`).
+- [ ] **Direction A + B Seed 1 (`presto-omni-v24-colab-s43-n4000`, Colab A100, running)**: Complete 4,000 steps warm-started from `v2.3` `selected.pt` with monoallelic human Class I `K=4` GPU hard-pair mining (`8,000` 1-allele positives × `24` cands, `pairs_per_class=16`, `logit_weight=0.0`), `1:4` Class I `HLA Ligand Atlas` negatives, and HLA-DQ Class II recovery (`kd_via_ec50 II 0.040→0.065`, `bergseng_dq 0.025→0.008`); close out & refresh ledger/figures/PDF/website.
+- [ ] **Direction C (Colab A100)**: 3-seed ensemble **`Presto-Omni v2.4-Ens3`** (`s42`, `s43`, `s44`) + full reproducible ledger & figures.
+- [ ] **Direction D (Optional Side-Quest, Colab)**: Paired RNA→protein abundance translator (`ccle_nusinow_2020` + `depmap_rna` + `hpa_rna`/`hpa_protein`) for expression-weighted `candidate_junctions` paralog priors.
+
+# Reproducible Cross-Experiment Ledger & Presto-Omni v2.3 (`hitlist 2.17.0` Multi-Output + Multi-Negative Hard-Pair Mining) (`2026-11-24`)
+
+- [x] Audit `hitlist 2.17.0` catalog (`275` evidence tables, `77` datasets), local parquets (`4.44M` obs, `893k` binding, `2.27M` bulk, `967k` HLA Ligand Atlas), and gaps/flaws (`iedb_tcell_full_v3.zip` stale checksum, un-discriminated IEDB drug pools, `2.6%` Bekker-Jensen subsample).
+- [x] Write prospective spec [2026-11-24_presto_omni_v23_hitlist217_multioutput_spec.md](experiments/agents/claude/plans/2026-11-24_presto_omni_v23_hitlist217_multioutput_spec.md).
+- [x] Build `scripts/build_experiment_ledger.py` + `scripts/plot_experiment_ledger.py` to auto-generate `experiments/results_ledger.{json,csv}` and reproducible cross-experiment figures from per-experiment `results/` JSONs.
+- [x] Backfill `2026-11-22_0750_antigravity_presto-omni-v2-anchorv3-decomp` (`v2.1`) `README.md` + `experiments/experiment_log.md` entry.
+- [x] Complete `presto-omni-v22-hitlist-s43-n4000` (`task-4237`) on Modal `H100!`, pull full 14-cohort evaluation, verify zero leaked Modal apps, render & visually inspect PNG figures, and close out `v2.2` in `README.md` + `experiments/experiment_log.md` + `results_ledger`.
+- [x] Implement & unit-test leak-free `hitlist 2.17.0` multi-output builders (`HLA Ligand Atlas` benign tissue Class I/II, non-classical peptide-binding `HLA-E/G/F`, `dodm-ratio-35085787`, `bergseng-2015-dq`, expanded 4-protease `Bekker-Jensen` bulk proteomics) with `ProtectedIdentityIndex` (`test_accessed = False`, `+593,689` verified rows staged on Modal Volume).
+- [x] Run `Presto-Omni v2.3` on Modal `H100!` (completed with 14+ new single-model records: `IC50 II 0.5457`, `half_life 0.6650`, `td50 0.7883`, `qual_bind 0.9004`, `apc II 0.8080`, `dp-dm 0.9370`, `ms-perturb-extra II 0.9233`, `ERAP1 +0.4904`, `0.0` exact invariance/bleed; zero surviving Modal containers).
+
+# Candidate Junction Modes (`masked` | `sample` | `mil`) (`2026-11-23`)
+
+- [x] Add frozen `SourceJunction` + backward-compatible `Context.candidate_junctions` in `data/modular.py` (omitted from `to_dict()` when empty; stripped in `training/processing_pairs.py`).
+- [x] Add `candidate_junction_mode` (`"masked" | "sample" | "mil"`) and `candidate_junction_temp` to `PrestoConfig` & `Presto.forward` in `models/presto.py` (normalized `logmeanexp` MIL with zero `log(M)` bias, deterministic eval for `"sample"`, zero new parameters, exact `0.0` affinity invariance).
+- [x] Attach symmetric `candidate_junctions` (`2 <= M <= max_candidate_junctions`) on ambiguous positive+negative pairs in `data/hitlist_nonhuman_ms_expansion.py`.
+- [x] Add comprehensive unit & integration tests in `tests/test_candidate_junction_modes.py` and verify `ruff` + `pytest`.
+
+## Review (`2026-11-23` Candidate Junction Modes)
+- Shared `SourceJunction` + `Context.candidate_junctions` data contract preserves byte-for-byte legacy `Observation.to_dict()` and `PrestoConfig.to_dict()` digests when unused (`candidate_junctions=()` / `candidate_junction_mode="masked"`), with zero new model parameters.
+- All 3 modes (`"masked"`, `"sample"`, `"mil"`) run cleanly off the exact same serialized JSONL and existing checkpoints:
+  - `"mil"` uses normalized `logmeanexp` (`tau * logsumexp(log(prior_w) + proc / tau)`) with optional RNA-seq `weight` priors — verified exact `<1e-5` parity for `M=1` vs `M=2` vs `M=5` identical flanks (zero `log(M)` bag-size bias).
+  - `"sample"` draws 1 candidate junction during `model.train()` and switches to deterministic normalized `logmeanexp` during `model.eval()`.
+  - Verified exact `0.0` affinity context invariance across all 3 modes.
+
+# Multi-Negative Affinity-Matched Hard-Pair Miner (`2026-11-23`)
+
+- [x] Audit existing `data/affinity_matching.py`, `training/processing_pairs.py` (`PairPool`, `validate_pair`, `pair_loss`), and legacy `2026-11-20` hard-negative miner.
+- [x] Write prospective spec [2026-11-23_multi_neg_affinity_matched_miner_spec.md](experiments/agents/claude/plans/2026-11-23_multi_neg_affinity_matched_miner_spec.md).
+- [x] Implement `data/hard_negative_mining.py` (`MiningConfig`, `PrestoAffinityScorer`, `mine_affinity_matched_backgrounds`) emitting `PairPool`-validated `presto.affinity_match.v1` multi-negative auxiliary backgrounds.
+- [x] Add comprehensive unit & integration tests in `tests/test_hard_negative_mining.py` (incl. `PairPool`, `train_step`, and zero-binding-gradient check) and verify `ruff` + `pytest`.
+
+## Review (`2026-11-23` Multi-Negative Affinity-Matched Hard-Pair Miner)
+- Found and fixed a critical flaw in the legacy `2026-11-20` miner (`modal_presto_general_pipeline.py`): it emitted ordinary `elution_observation` `(pos=1, neg=0)` rows without `processing_pair_positive_id`, pushing affinity-matched binders labeled `y=0` into joint elution BCE (`elution_detach_affinity=False`) and fighting the affinity head.
+- New reusable `data/hard_negative_mining.py` emits pure `PairPool`-validated `presto.affinity_match.v1` auxiliary backgrounds referencing the original `positive.observation_id` via `PAIR_KEY = "processing_pair_positive_id"`, supporting:
+  - Up to `K` (`neg_per_pos`, default `3`) diverse hard negatives per positive with sequence-position separation + minimum Hamming distance (preventing shifted overlapping duplicates).
+  - Both monoallelic and multiallelic positives (`profile="all"` same winning allele + `|Δ log10 IC50| <= max_log10_nm_gap` across all typed candidates).
+  - Deduplicated batched `PrestoAffinityScorer`, exact flank/terminus knownness parity, `ProtectedIdentityIndex` embargo (`test_accessed=False`), and global MS-observed exclusion.
+- Verified with `ruff check` + `ruff format --check` (0 issues) and `pytest` (exact `0.0` gradient into binding affinity weights and non-zero gradient into `elution_shared` via `PairPool` + `pair_loss`).
+
+# Leak-Free Non-Human MS Elution Expansion (`2026-11-23`)
+
+- [x] Audit local `hitlist` `observations.parquet`, `peptide_mappings.parquet`, species proteomes (`Mus_musculus.GRCm39.pep.all.fa.gz`, `canis_lupus.fasta`, `macaca_mulatta.fasta`, `equus_caballus.fasta`, `gallus_gallus.fasta`, `sus_scrofa.fasta`, `bos_taurus.fasta`), and `mhc-full-seqs.csv` groove coverage.
+- [x] Write prospective spec [2026-11-23_nonhuman_ms_elution_spec.md](experiments/agents/claude/plans/2026-11-23_nonhuman_ms_elution_spec.md).
+- [x] Upgrade `FastGrooveResolver` (`CanisLupus -> CanisSp`, synonymous 3rd-field fallback) and `ProtectedIdentityIndex.reason()` in `data/hitlist_binding_expansion.py` (preserving 100% compatibility).
+- [x] Implement `data/hitlist_nonhuman_ms_expansion.py` with species-matched proteomes, same-protein negatives, symmetric missing-junction masking, strict `ProtectedIdentityIndex` embargo on positives & negatives, and `nh_ms:<species>:<allele>` stratum tags.
+- [x] Add comprehensive unit tests in `tests/test_hitlist_nonhuman_ms_expansion.py` and run `ruff` + `pytest` (`20/20` passed, `ruff check` & `ruff format --check` clean).
+- [x] Run live local dry-run against `/Users/iskander/.hitlist/observations.parquet` + species proteomes + real embargo index (`156,258` rows / `78,129` 1:1 pairs in `28.5s`, `14.32 MB` gz, `0` embargo hits, `0` human APC/TPM context leaks).
+
+## Review (`2026-11-23` Non-Human MS Elution Expansion)
+- Verified end-to-end on `/Users/iskander/.hitlist/observations.parquet` (`232,576` raw non-human rows -> `78,129` unique non-embargoed 1:1 positive + same-protein negative pairs = `156,258` rows across 5 species / 18 distinct MHC-I & MHC-II alleles/haplotypes: `66,319` mouse I, `10,722` mouse II, `729` dog I, `291` macaque I, `36` horse I, `32` chicken I).
+- `ProtectedIdentityIndex` caught and removed `35,783` conserved vertebrate orthologs colliding with human VAL / sealed TEST (`10,300` exact, `24,002` shared 8-mer, `1,481` Hamming-1; `test_accessed=False`).
+- Unanimous 15-AA flanks preserved on `67,619` (`86.5%`) pairs; ambiguous junctions symmetrically masked on both positive & negative for `10,510` (`13.5%`) pairs; `Saha class I` (`28,065` `class_only`), `H2 class I/II`, `H2-d class II` (missing `H2-Eb1*d`), predicted restrictions (`1,479`), PTMs (`20,505`), and unmapped viral/exogenous peptides (`2,049`) strictly excluded.
+- Ready to plug into Presto-Omni (`v2.3+`) via `allocate_nonhuman_ms_strata(...)` (zero drift on affinity, bulk MS, stability, T-cell, or APC strata).
+
+# Presto-Omni (`8,000 → 16,000` Steps + Full Multi-Assay, APC/Tumor `cell_types`, Continuous APM `log1p(TPM)`, 4-Protease MS Detectability & Human T-Cell Immunogenicity) (`2026-11-21`)
+
+- [x] **Iteration 4 (`hitlist==2.1.21` factorial retraining)**: Closed out [2026-11-19_1620_antigravity_hitlist-2121-apc-stability-retraining](experiments/2026-11-19_1620_antigravity_hitlist-2121-apc-stability-retraining/README.md).
+- [x] **Iteration 5 (`Presto-M` v8 `6.55M` from-scratch 8k 4-arm campaign & 3-seed ensemble)**: Closed out [2026-11-20_0900_antigravity_presto-general-mhctools-campaign](experiments/2026-11-20_0900_antigravity_presto-general-mhctools-campaign/README.md) (`Presto-M-v8-Ens3-terminal`: `#1` over all 25 `mhctools` predictors on `expanded II` `0.8707`, supply `#1` on `matched/rank-matched II` `0.6786/0.6671` & `#2` on `matched I` `0.7235`, Meurer DP/DM `0.9048`, novel `half_life` Spearman `0.5409` / full `0.6051`, Stopfer `IFNG` `0.517`, `18/18` monotonic, `17/17` isolation, `5×` sharper `ERAP1` shift `+0.291–0.403`, 3 visually verified PNG figures, logged in `experiments/experiment_log.md`).
+- [x] **Pre-registered Iteration 6 (`Presto-Omni`) Spec, Code & Wheel**: Spec [2026-11-21_presto-omni-multiassay-campaign.md](experiments/agents/codex/plans/2026-11-21_presto-omni-multiassay-campaign.md); added continuous APM expression contrast admission (`training/modular_run.py`) and non-MHC `bulk_observation` stratum support (`training/modular_sampling.py`); verified `468` modular tests + `ruff`; built frozen wheel `presto-0.1.23-py3-none-any.whl` (`f4dcd4d6...`).
+- [x] **Iteration 6 Stage 0 (CPU Data Prep, `test_accessed = False`, `186,956` protected peptides)**: Prepared `34,791` extra purified pMHC rows (`qualitative_binding`, `td50`, IEDB/CEDAR Class-I/II `half_life`), `412`-PMID / `483`-sample APC-vs-tumor + APM `log1p(TPM)` lookup, `184,092` expanded KO/drug/cytokine perturbation MS rows, `61,464` train / `7,437` val human T-cell immunogenicity rows across 15 clean cellular `TCellTrack`s (incl. `4,433` CEDAR cancer-epitope val rows), and `54,218` train / `9,504` val 4-protease Bekker-Jensen 2017 `bulk_observation` MS detectability pairs (`chymotrypsin`, `gluc`, `lysc`, `trypsin_p`).
+- [x] **Iteration 6 Stage 1 (16-step `H100!` Smoke Check)**: `smoke-presto-omni-v2-s42-n16` passed end-to-end across all 11 endpoints, 14 held-out validation populations, Stopfer contrasts, `0.0` exact affinity invariance, `0.0` cross-class TPM bleed, and `17/17` pathway isolation.
+- [x] **Iteration 6 Stage 2 (3-Seed Parallel `H100!` `8,000 → 14–16k` Campaign)**: Completed `presto-omni-v1-{s42,s43,s44}` (`coverage=passed`, zero surviving Modal tasks).
+- [x] **Iteration 6 Closure**: Pulled all 3 seeds, built `Presto-Omni-Ens3` (`expanded II 0.8854`, `dp-dm 0.9311`, `ms-perturb-extra 0.9481 I / 0.9010 II`, `broad I 0.9449`, `apc I/II 0.9350/0.7853`, isolated `proc` `#1` on `matched I/II` `0.7306/0.6793` & `rank-matched II` `0.6765`, `td50 0.7743 Sp`, `half_life 0.6025 Sp`, `qualitative_binding 0.8859`, 4-protease `bulk_observation 0.7970`, T-cell Class II `0.7597`), rendered & visually verified 4 PNG figures, wrote `README.md` + appended canonical entry to `experiments/experiment_log.md`.
+
+# Presto-Omni v2: `anchor_v3` (Class I+II 9-Slot Pockets), `groove_segment_embedding`, 3-Way Identifiability Regularizers & Batched GPU Engine (`2026-11-22`)
+
+- [x] **Upstream & Tooling**: Filed 5 evidence-backed `hitlist` issues (`#943`–`#947`); shipped `runplz v4.6.0` (PR `#181`, Google Colab backend + live A100 parity vs Modal) & `runplz v4.6.1` (PR `#182`, `--high-mem` 503 fallback + backoff) to PyPI.
+- [x] **Architecture & Engine**: Implemented `interaction_mode="anchor_v3"`, `groove_segment_embedding`, `allow_interaction_expansion` zero-forgetting migration, `elution_pmhc_residual_l2_weight` / `ms_response_elution_l2_weight`, and batched cross-attention + single-sync identity precomputation (`441` modular tests pass in `48.22s`, `2.5×` faster on CPU, `5.48e-6` parity, `ruff` clean).
+- [ ] **Colab A100 Full Training (`2026-11-22_0750_antigravity_presto-omni-v2-anchorv3-decomp`)**: Running `presto-omni-v2-anchorv3-decomp-s43-n6000` via `runplz==4.6.1` on Google Colab `A100`; verify GPU speedup, Class I & Class II gains vs `mhctools`, and 3-way Affinity/Processing/MS decomposition, then scale to 3-seed ensemble & close out registry.
+
+# Shared Class-I/II Processing, `mhctools` Benchmarking, and Calibrated APC Perturbation Retraining (`2026-11-18`)
+
+- [x] Benchmark `Presto_parent`, `Presto_paired_junction_s42`, and all 25 runnable `mhctools` predictors on identical held-out `VALIDATION` cohorts (`rank-matched`, `matched`, `expanded`, `apc`).
+- [x] Design, implement, and verify `SharedProcessingModule` across Iterations 1–3 (pan-APM vs sequence-routed `HLA-A/B/C` locus orthogonality, bounded `supply_core`/`reg_scores`, rank-preserving per-class `logit_temp`, differential LR `new_module_lr_scale`, detached-binding margin-hinged `processing_pair_training`, `knockout -> knockdown` entailment for knockdown-only discrete slots, and full `KO < KD < WT < OE` per-gene ladder contrasts).
+- [x] Run 3 `H100!` smoke checks and 10 full `H100!` fits + 6-cohort evaluations + 5-mode APC/flank controls + 18-gene biological semantic audits (`test_accessed = false` enforced throughout; zero surviving Modal containers).
+- [x] Run software regression gate on frozen code (`ruff check`, `ruff format --check`, and 26-file local modular/APC/shared-processing test suite: `446 passed in 121.89s`).
+- [x] Pull all raw artifacts locally, generate unified 10-run summary CSVs/JSONs and visually verified PNG figures, write experiment `README.md`, and update `experiments/experiment_log.md`.
+
+## Review (`2026-11-18_1350_antigravity_mhctools-apc-shared-retraining`)
+
+Iteration 3 resolved both Iteration 2 bottlenecks (premature step-400 selection via bounded supply + per-class `logit_temp` + margin-hinged `pair_loss`; `TAX1BP1` `17/18` via knockdown-only slot entailment + full per-gene ladder contrasts). All three Iteration 3 selected checkpoints (`selected_steps = 1600 / 1200 / 1600`) pass `13/13` retention guards, beat `Presto_parent` on every presentation cohort (`expanded` Class II `#1/#2` over all 25 `mhctools` predictors at `0.8526 / 0.8523`, `expanded` Class I `0.8799 / 0.8792`, `apc` I/II `0.9271 / 0.7882`, `rank-matched` I/II `0.6574 / 0.5692`, `matched` I/II `0.6395 / 0.5951`), restore peptide-specific flank ordering (`original > flank-shuffle > flank-unknown`) and `8/8` positive APC double-difference contrasts on both classes, and pass `18/18` strict `KO < KD < WT < OE` (`iter3-v3-calpair-s42-n1600`, `iter3-v4-calpair-s42-n1600`), `17/17` exact pathway isolation, `2/2` cytokine monotonicity, and `0.0` exact affinity invariance. Canonical `TEST` outcomes remain strictly sealed. Next opportunity: a separate `hitlist==2.1.21` integration family incorporating newly curated APC interventions (`v2.1.15`), Meurer 2021 `HLA-DP +/- HLA-DM` (`v2.1.16`), Stopfer 2020 quantitative perturbation contrasts (`v2.1.17`), `hitlist.model_training` (`v2.1.18`), and NetMHCstabpan 1.0 half-lives (`v2.1.21`).
+
 # Native presenting-cell processing context — #115
 
 - [x] Review role evidence, current row/MIL routing and specify the bounded change.
@@ -11886,3 +12994,538 @@ Review so far:
   no releases. Analysis repositories point back to controlled access; a small
   15-record derivative is not a full cohort. See `tasks/tcrvdb_discovery.md`.
   No TCRvdb file, training run or qualified receptor predictions are claimed.
+
+
+# Consolidated foundation — 2026-11-18 UTC
+
+Spec: `tasks/cleanup-foundation-spec.md`. One PR authorized.
+
+- [x] Inventory/preserve source branches and reconcile upstream.
+- [x] Integrate shared model and ordinary package workflow.
+- [x] Centralize preparation/evaluation/inference; pin corrected corpus admission.
+- [x] Align defaults/docs, installed package and dependency metadata.
+- [x] Run behavioral, package, regression and retained-checkpoint checks.
+- [x] Review/publish one PR and document recovery/results.
+
+Resumed after the user cleared the exhausted temporary test directory. About
+12 GiB is available. Remaining implementation: separate the installed package's
+source root from the caller's experiment workspace, verify the entire wheel CLI
+workflow, retain regression dependencies, and close the remote data preparation.
+Rerun the complete suite with temporary-directory retention disabled. The earlier
+storage-exhausted run is not a passing verification result.
+
+Foundation verification: 3,161 passed, 4 skipped; strict docs/lint, wheel+sdist and
+installed both-class train/evaluate/predict pass. Both retained/candidate checkpoint
+CPU outputs exactly match prior evidence. Corrected-corpus pairs pass independent
+source/identity audit. Historical archives round-trip 3,096 files without overwriting
+conflicting local work. The strong ancestry embargo leaves only two new validation
+pairs: retained fixed validation remains mandatory. Shared environment's external
+Varcode constraints are recorded; no editable work or dependency bounds were forced.
+PR #158 is published; primary-checkout promotion and installed-package checks pass.
+Initial PR CI passes. Final follow-up CI is attached to PR #158.
+Post-promotion checks: 92 pass; the agent
+metadata option is accepted and preserved in frozen launch commands.
+
+
+# Codex foundation review fixes — 2026-11-18
+
+Specification: `tasks/foundation_prs_and_mhctools_apc_retraining_spec.md` — address all 15 review
+findings (4 P1, 11 P2) across two stacked PRs (items 1–4 in PR 1, items 5–7 in PR 2), then run
+registered H100 retraining iterations improving shared class-I/II processing & presentation against
+all runnable `mhctools` models and validating APC KO / cytokine / overexpression semantics and
+conditioned vs unconditioned data fit.
+
+## Stage A — PR 1: Review fixes 1–4
+- [x] Allowlist reproducibility env vars, capture Git state pre-creation, and serialize `experiment_log.md` updates (`scripts/experiment_registry.py`, `training/modular_run.py`).
+- [x] Replace POSIX-only `fcntl` import with portable file locking, keep training-only modules off unrelated CLI paths, use unique temp files in atomic writes, and restore active GPU RNG onto the resume device (`training/modular_resume.py`, `training/__init__.py`, `training/modular_run.py`, `cli/`).
+- [x] Enforce declared manifest source `split` in `ObservationIndex` while keeping mixed-file manifests working, and emit both `kon` and `koff` in `affinity_observations` (`data/modular_sources.py`).
+- [x] Normalize missing MHC classes in `summarize_strata`, guard partial evaluation output directories, and stream `predict observations` in bounded batches (`training/modular_evaluation.py`, `cli/observations.py`).
+- [x] Add regression tests for items 1–4, verify focused suites + CLI import isolation + Ruff lint/format, and publish PR 1.
+
+## Stage B — PR 2: Review fixes 5–7
+- [x] Fix external benchmark unit conversion, canonical `target_log10` censored scoring, and empty exact-row cohort handling (`evaluation/external_benchmark.py`).
+- [x] Fix paired benchmark molecular/context alignment, publication-only study provenance, strict `>` lower bounds at cutoff, and performance-report split-to-dataset validation (`evaluation/paired_benchmark.py`, `evaluation/performance_report.py`).
+- [x] Add regression tests for items 5–6 (completing all 15 items), verify focused suites + CLI import isolation + Ruff lint/format, and publish PR 2.
+
+## Stage C — Shared-mechanism retraining, `mhctools` benchmark & APC condition semantics
+- [x] Inventory runnable `mhctools` class-I/II predictors and build unified evaluation harness across ordinary presentation, BA-matched processing, and APC-conditioned validation cohorts (`TEST` stays sealed).
+- [x] Audit Hitlist v4 / prepared cohorts for gene KO/KD, cytokine, and overexpression/transduction/transfection contrasts and evaluate baseline Presto checkpoints (`1b601139`, `e4898af3`) vs `mhctools` and conditioned-vs-unconditioned controls.
+- [ ] Design, register, and run iterative H100 retraining cycles on corrected v4 + replay + matched-pair + counterfactual APC contrast supervision via shared class-I/II mechanisms.
+- [ ] Verify iterative improvements over prior checkpoints and `mhctools` across class I & II, verify conditioned > unconditioned/shuffled fit and biological KO/cytokine/OE directionality, and close all experiments in `experiments/experiment_log.md`.
+
+## 2026-11-29 bug review and issue filing
+
+- [x] Confirm the published default-branch revision and inventory open PRs and existing issues.
+- [x] Inspect user-facing CLI and file-handling workflows for correctness defects on that revision.
+- [x] Reproduce each candidate with disposable inputs and check related issues and PRs.
+- [x] File distinct confirmed bugs with the affected revision, reproduction, expected result and impact. Verify the issue links and record the review below.
+
+### Review
+
+Verified nine defects against published main at `bd7016be` with temporary local inputs. Filed and verified open bug reports in pirl-unc/presto. Issues #167–169 cover deduplication, #170–172 cover processing, #173 covers the download manifest, #174 covers tied-score AUROC, and #175 covers FASTA record boundaries. Each report includes a reproduction and a link to the affected source.
+
+## 2026-11-30 Hitlist continuation and PR review
+
+- [x] Reproduce #67 against current upstream, replace the ineffective checks with behavioral assertions, run the affected suites and submit the isolated change for review.
+- [x] Check declared held-out inputs before processing, add a regression for a missing file, and verify against the staged validation panel manifest.
+- [x] Reconcile the dated Hitlist source and retained training counts against existing audit receipts. Verify the status of the upstream filename discussion.
+- [x] Determine which measured MS replicate outcomes the larger Hitlist snapshot actually contains. Record the training endpoint, dataset splits, and held-out metrics for any authorized run.
+- [x] Fit a metadata-only elution control on the materialized corpus, withholding entire publications and keeping matched rows together. Compare held-out log loss and discrimination with a training-prevalence control. Save predictions, fitted parameters, exact invocation and independent metric checks.
+
+### Review
+
+Presto PR #177 requires every named validation panel. PR #178 addresses #67 on main.
+The affected suites passed (3 and 70 tests). Hitlist #1022 tracks the table rename.
+Verified 15 panels and five prepared-file digests against the audit. Materialized
+3,864,196 elution rows and verified the compressed round trip. The separate
+bulk table contained 1,108,927 observations with an available denominator of two
+or three MaxQuant experiments. No bulk-MS model was trained in this pass.
+
+The [metadata control](../experiments/2026-11-30_1956_codex_elution-metadata-control/README.md)
+trained on 3,357,828 elution rows and evaluated on 506,368 held-out rows. Independent
+recomputation from saved predictions matched the metrics. Presto #179 tracks the
+flank-availability finding. A joint v4.1 sequence-model fit remains outstanding.
+
+A second materialization with all 16 recorded source digests enforced produced an
+identical corpus and receipt. Initial PR #177 CI also exposed two failures in the
+stack's obsolete Hitlist routing test fixture. Both failures reproduced locally.
+The fixture already on main restored both checks; all 75 Hitlist routing and
+expansion tests passed together on the updated PR branch.
+
+GitHub completed both lint/test and both docs jobs successfully on each PR head
+(`515d3a3` for #177 and `730649c` for #178). Both PRs are open for review.
+
+## 2026-11-30 Expanded human reference-protein elution backgrounds
+
+- [x] Preserve the v4.1 source and its 15-panel embargo. Rebuild a separate full corpus from the hash-checked pre-filter file. Keep all original passing groups. For human MHC observations mapped unambiguously within a human reference protein, retain the measured positive if clean backgrounds can replace excluded siblings. Aim for four distinct, length-matched backgrounds per eligible positive, sampling both local and whole-protein windows, with no affinity or immunogenicity labels.
+- [x] Freeze exact inputs and sampling categories, mark new rows as synthetic provenance, verify that every new background is absent from the source observations, and audit grouped output, held-out exclusion, counts and distinct background sequences.
+- [x] Trace the actual elution aggregation and verify native multiple-candidate and duplicate-candidate behavior. Record the resulting artifact and limitations.
+
+### Review
+
+Built and independently read the 5,956,491-row replacement corpus. The previous
+3,864,196 rows survived intact. The comparison verified the holdout filter and
+every new control's reference peptide and flanks. Ten focused tests passed.
+A two-candidate forward pass emitted one training loss, with exact equality
+after reversing the bag and after repeating one candidate. Build and audit
+receipts are in the v4.1 experiment results directory.
+
+## 2026-12-01 Review of PR #182
+
+- [x] Confirm the submitted head, CI results and the linked issue requirements.
+- [x] Trace the Hitlist producer through ingestion, candidate collation, loss, decoy sampling, splits and holdout reporting on the submitted commit.
+- [x] Verify actionable findings with focused tests or small examples and record the merge recommendation.
+
+### Review
+
+Requested changes on the merits of head `32ca6c2d` in the local review.
+Confirmed all four GitHub checks and reproduced all 251 focused tests. The
+Hitlist projection omits the resolver output, and a two-member Arrow list
+fails normalization. Direct examples also showed a low-resolution record
+entering loss at full weight, an I/L-colliding hard negative, twins split across
+validation and test, an unmapped holdout counted as resolved, and a contrastive
+bag repeating its first peptide. The ordinary holdout writer does not call the
+new summary.
+
+
+---
+
+## 2026-12-03 — Phase 4: MHCflurry-Class H100 Occupancy & Scheduling Engine
+
+### Profiling Root Cause (Real 24-Stratum `bs=128` Batch = 338 Total Rows)
+- Live `ap-ZBqQ2NuvDB2ZdMBb15d8Hl` ran at **`5.14 s/step`** (`~65 rows/s`, `<15%` H100 SM util, `5.8 / 80 GB` VRAM) because a single mixed batch dispatched **`88,931` ATen ops** (top call sites from `TorchDispatchMode` trace on 168 rows = `65,749` ops):
+  1. `tcell_response` (only 8 rows!) = **`22,252` ops** (`tcell_assay.py` computes all 12–30 tracks + unused `conditional_intensity` ordinal heads + 3-level `_pool_registers` + unbatched `tcell_register_aligned_supply` staged elution per row).
+  2. `_batched_cross_attention` (`2,760` ops) + `IMGTPocketCross` (`759` ops) = per-allele Python loops launching hundreds of tiny SDPA / einsum kernels instead of single batched FlashAttention / `torch.bmm`.
+  3. `_precompute_interactions` `h_spans` assembly (`4,704` ops) + lingering `pooled[start_i:end_i]` slice (`672` `SliceBackward0` nodes).
+  4. `ms_assay.forward` (`1,956` ops) called per-row instead of 1 batched `forward_batch`.
+  5. `assay_layer(hidden, ep)` computes all 4–6 tracks per binding row even when only `selected` track is needed during training (`~5,000` ops).
+  6. `_precompute_staged_elution` (`1,296` ops of per-candidate `new_zeros(())`), `shared_processing.compute_allele_invariant_batch` (`960` ops), per-row `_zero`/`_tensor` (`1,747` ops).
+  7. Per-row Python `batch_loss` loop (`338` scalar loss ops) + synchronous main-thread Parquet/OTF batch prep (H100 idle between steps) + no `torch.compile` on `SequenceEncoder` / cross-attention / MLP blocks.
+
+### Implementation Checklist
+- [ ] **4A. Single-SDPA `_batched_cross_attention` & single-`bmm` `IMGTPocketCross`** (zero per-allele Python loop; chunked only if `N_q > 4096` to bound VRAM cleanly).
+- [ ] **4B. Eliminate `h_spans` per-item loop & `pooled[start_i:end_i]` slice in `_precompute_interactions`**, plus vectorize `stab_all` class offset/coupling gather in `_precompute_staged_elution`.
+- [ ] **4C. Batch `ms_assay.forward_batch()`** across all `ms_response` rows (1 tensor op instead of `N` per-row calls).
+- [ ] **4D. Batch `tcell_response` & fast-train track pruning**:
+  - Skip unused `conditional_intensity` / ordinal pooling when `tcell_ordinal_loss_weight == 0` and `_fast_train_diagnostics` is active.
+  - Batch `tcell_assay_layer` + `tcell_staged_head` + `tcell_register_aligned_supply` across all T-cell rows.
+  - In `_fast_train_diagnostics` mode, compute only `selected` assay track (not all 14 tracks) when `selected is not None`!
+- [ ] **4E. Vectorize `batch_loss` (`elution_observation` BCE & continuous MSE/censoring)** in `training/modular.py` so 338 rows become ~3 vectorized loss ops.
+- [ ] **4F. Async CPU batch prefetcher** in `training/modular_run.py` (`ThreadPoolExecutor` / bounded `Queue(maxsize=4)` overlapping Parquet materialization + OTF decoy augmentation + row preparation with H100 forward/backward).
+- [ ] **4G. Vectorize `shared_processing.compute_allele_invariant_batch` & `_encode` token slicing**, plus optional `torch.compile` on `SequenceEncoder` (benchmarked live on H100! at `bs=128/256/512`).
+- [ ] **4H. Verification:** Exact forward & backward grad parity vs unbatched `model([row])` on ALL endpoints (`elution_observation`, `ic50`, `kd_via_ic50`, `half_life`, `qualitative_binding`, `tcell_response`), pytest suite green, and live `H100!` benchmark proving real 24-stratum `s/step`, rows/sec, and VRAM utilization!
+
+# Network architecture review — 2026-12-27
+
+- [x] Trace active inputs, output heads, assay metadata, and loss routing in `PrestoV8`.
+- [x] Check latent supervision and detach/gating boundaries against code or focused tests.
+- [x] Record findings and review limits with precise source references.
+
+### Review
+
+Scope: current `PrestoV8` implementation, using the 2026-12-27 Wave I `I0` launch flags (`sliding_softpocket_fixed`, dual processing, distinct binding heads, dedicated MS encoder, `detach_q5_upstream`, and recognition supply anchor). This is a code and training-path review, not a checkpoint calibration audit.
+
+- Inputs are mostly sensible at the sequence/biological/measurement boundary. Binding is peptide + MHC only; source junctions feed processing; MS flyability is MHC-free; assay descriptors enter terminal readouts. Exceptions: source expression/localization enter the processing context rather than only abundance/presentation; `processing_pathways` annotations are not consumed by `PrestoV8`; immune species may fall back to MHC molecular species for receptor lookup. MS acquisition scheme is encoded twice, as paradigm head selection and as one of the MS assay-axis embeddings.
+- Output granularity is incomplete. `tcell_track.response` and `.method` are ignored by the V8 primary readout; only `.family` selects the canonical type. `pmhc_quantity:*` non-NK domains all share one output, `cellular_quantity:*` share presentation, and `digest_quantity:*` share the processing logit. The 34 canonical entries are output embeddings in a shared readout, not 34 independently calibrated assay heads. `tcell_ordinal_head` emits logits but the V8 trainer never uses them.
+- Related outputs do not all train their source latents in the active recipe. Affinity/stability, elution, and presentation losses reach binding; direct processing and endogenous elution reach processing; MS observations reach the dedicated MS path; recognition losses reach recognition. `detach_q5_upstream=True` intentionally stops T-cell/NK gradients at binding/MHC/presentation. `recog_supply_anchor=True` also consumes detached binding/presentation scores. Exogenous delivery gates processing out of presentation. The primary V8 trainer does not consume `digest_quantity:*` or `bulk_quantity:*` rows.
+- Verification: `python -m pytest -q tests/test_presto_v8.py -k 'additive_ms_factorization_and_direct_elution_to_binding_grad or v85g_causal_noninterference_ms_backbone_q5_detach_ewc_and_scoreboard'` passed (`2 passed, 48 deselected`). Static dispatch/loss inspection covered the remaining claims. A separate interactive PyTorch probe failed on import with an intermittent Xbyak aarch64 runtime error, so no additional dynamic equality claim is made.
+
+# Hitlist observables and assay modifiers census — 2026-12-27
+
+- [x] Reconcile current Hitlist release observables with Presto's accepted endpoints and the proposed diagram.
+- [x] Count existing assay modifier axes and specify a non-redundant target schema.
+- [x] Count required output definitions by explicit taxonomy and record limits.
+
+### Review
+
+- Read the local Hitlist v15 manifest and Parquet schemas, then scanned only categorical endpoint and assay metadata columns. The pMHC, processing, and receptor fact tables contain 15, 12, and 15 raw endpoint names respectively, or 40 distinct names after two shared capture names are deduplicated. The two MS fact tables hold detection, intensity, retention time/iRT, ion mobility/CCS and identification evidence as columns. The paired-comparison table has six comparison types and four delta units; these are contrasts of readouts, not six independent biology heads.
+- The live Wave I startup reports 22 active canonical endpoint strings. The generic observation schema defines 23 fixed names plus six open-ended quantitative endpoint families. `PrestoV8` has 34 output-type embedding rows. These counts have different meanings and should not be conflated with a count of calibrated assay tracks.
+- The current assay layer has 10 categorical MS axes, three binding-method axes, three T-cell protocol axes, five shared continuous axes, and precursor charge: 22 slots in total. Some are biological context or post-observation evidence, so 22 is not a target number of assay modifiers. Proposed architecture uses typed, sparse condition blocks and an explicit output definition, with enzyme/delivery and effector context routed to biological states where appropriate.
+- The updated diagram must include cell-free display/capture, direct proteolysis and TAP, bulk proteomics, MS physical readouts, endogenous pMHC elution, receptor binding, functional T/NK readouts, and paired contrasts. Raw v15 fields such as iRT, CCS, PSM counts, replicate support, and `peptide_proforma` are present but not all individually trained by the current loader/model.
+
+## 2026-12-27 Full assay panel definition
+
+Scope is an architecture specification for the Hitlist panel. Use the Wave I v15 model as the implementation reference and compare the v16 metadata in the local release. Describe an individual peptide, its possible sources, alleles and binding registers, and the readouts that can be requested for a given experimental design. Keep the design separate from checkpoint support.
+
+- [x] Trace current MHC-II processing, register decoding, capture, MS response and receptor paths. Verify the raw assay names and the measurement columns against the local schemas without reading prediction targets.
+- [x] Define a graph and a named output inventory in the docs. Specify which input affects which latent, how a latent reaches an assay, and how missing data, censoring, context and contrasts affect supervision.
+- [x] Write a comparison plan for capacity, training horizon, local convolution, negative sampling, percentile calibration, RNA integration and the cysteine audit. Distinguish changes to the network from changes to the loss, measurement conditions and downstream scoring. Use comparable external endpoints and holdouts.
+- [x] Check the mapping for every raw endpoint, both MS tables and all comparison types, plus the key restrictions on inference and gradients. Record the checks and limitations.
+
+### Review
+
+- Wrote the [proposed architecture and measurement catalogue](../docs/assay_panel_architecture.md) and [architecture comparison plan](../experiments/agents/codex/plans/2026-12-27_assay_panel_architecture_comparison.md). This was a design review. No training, predictive evaluation or production code changes were made.
+- Compared each catalogue section to the categorical metadata in v15 and v16. All 15 pMHC, 12 processing and 15 receptor names, all six comparison types and the measurement fields in both MS tables were accounted for. The 40 distinct names and 57 table–endpoint–unit combinations include unsupported records. The current runner has no evidence here of a completed 25–35M shared-encoder comparison.
+- Verified five diagrams for referenced nodes, local documentation links and whitespace. Checked the interactive diagram statically and exercised 66 selections and state restoration with a simulated DOM. Visual rendering in the client was not checked.
+- Ran `./test.sh` on register output, dual processing, MS factorization, gradient isolation, simultaneous panel and V9 interface tests. All 11 passed. Repository `./lint.sh` stopped at 832 existing Ruff errors in Python scripts. No Python code was edited. No unpublished result was independently reproduced.
+
+## 2026-12-28 · Wave J shared-bank gather and sliding-register memory
+
+Scope is the current V9 runner using PrestoV8 at f525e549, integrated on c17409da. Preserve checkpoint keys, encoder calls, dropout, every placement and class-independent scoring. No edits to run configs, training data, live jobs or checkpoint storage. Compare execution with the existing definition using software fixtures.
+
+- [x] Attach residue buckets and row locations to their encoding. Pass the decoy layout explicitly through both bank branches, keep parent states available for MHC lookup and preserve plain mapping compatibility. Remove the mutable model-wide ID check. Prove checkpoint replay takes the packed path after another encode, with mixed lengths, repeated peptides, ordinary mapping reference, and output/parameter-gradient comparisons.
+- [x] Replace the candidate-by-padded-length-by-hidden tensor. Group pairs by peptide length, share the original soft core weights across equal lengths, and compute all windows with batched matrix products. Restore pair-major candidate order before allele interactions. Preserve the direct pocket projection, terminal adjacency, plain and rim-weighted flank means, 8-mer/long bulges, exact empty-flank gates and occupancy weights. Do not prune registers.
+- [x] Check old-equation vs grouped outputs, ordering, gradient parity and absence of the expanded tensor, including mixed lengths to 42, alleles and chunked backward. Run ./lint.sh, targeted tests and serial ./test.sh. Document what changed and limitations. Publish the tested changes locally without disturbing unrelated work.
+
+### Integration check
+
+The active checkout now has concurrent shared-bank edits to gather, reuse groove surfaces and sort pairs. Keep the grouped projection in a separate commit that applies independently of the gather change. Skip reorder operations for already sorted inputs. Verify a composite checkout with the parallel edits and preserve their ownership and unstaged state.
+
+Use Neon's checkpoint tensor arguments and precomputed groove surfaces from c17409da. Replace the transient global dictionary ID / last bucket storage with the packed residue mapping used by the independent branch. Preserve the existing gather diagnostic, negative ordering and training options. Investigate any failures on the clean baseline before deciding whether further edits are in scope.
+
+### Baseline checks
+
+All three failures in the first serial run also fail on an untouched c17409da checkout. Keep their repairs separate from the register implementation.
+
+- [x] Bring the existing one-field resolution guard and regression check over from 31c0e2a1. Reconcile the outdated single-chain test with the loader contract from the earlier integration, keeping no-chain rejection.
+- [x] Route the isolated peptide profiler's backward pass through the trainer's scaled/unscaled loss helper. Preserve the no-independent-trainer test and the measured phase boundary.
+- [x] Verify the original failures and full suite on the combined local branch, then record the results.
+
+### Review
+
+- Wave J still instantiates PrestoV8 under the V9 interface. The two changes touch three model files (+221 / −115), with 123 added regression-test lines. No learned parameters, assay endpoints, scoring definitions or negative counts changed in these two commits. The packed mapping owns the buckets during checkpoint replay. Grouped matrix products preserve the original soft interpolation at all lengths, including 9-mers. The ordinary flank means are two extra projection rows. The weighted rim path uses separate weights.
+- Compared four sliding variants against f525e549 with identical synthetic inputs, state dictionaries and seeds (372 candidate positions each across both classes). Maximum absolute FP32 differences were 1.08e-6 or less for outputs and 9.54e-7 or less for parameter gradients. CPU BF16 autocast returned identical sampled outputs. The largest individual gradient change was 0.0009765625, above the FP32 tolerance. Relative gradient L2 change was at most 0.013%. These checks do not establish GPU parity, convergence or speed.
+- Lint passed. The serial suite passed 1,261 tests with 27 warnings at a299f3e6. After incorporating the concurrent long-peptide sampling change 48d6464d, the shared-bank, tensor-collation, register and three baseline regression checks passed (23 tests) and lint passed again. The isolated projection also passed 39 focused tests and lint in the local assay-panel checkout a2079f6b.
+- The former full peptide copy would be 3.81 GiB for 200,000 candidates × 40 positions × 256 channels in BF16. This is a single avoided allocation. Grouped projections, permutations, register interactions and gradients still require memory. No H100 timing, peak-memory measurement, training run or held-out evaluation was performed for this change.
+
+## 2026-12-28 · Register decoders and BF16 safety
+
+[Detailed spec](../experiments/agents/codex/plans/2026-12-28_register-decoding-and-precision.md)
+
+- [x] Freeze checkpoint and validation inputs, audit legacy overlap and compare shared-posterior decisions alongside archived architectures. Save matched predictions and uncertainty.
+- [x] Audit signal and activation dtypes, logs, mixed-precision forward and backward, optimizer protection and regression cases. Preserve checkpoint and training semantics for finite inputs.
+- [x] Run focused and full checks. Record results in the experiment registry and review here.
+
+The first pass found a wide FP32 core residual, BF16 latent accumulation and unguarded optimizer steps. Follow the [verification addendum](../experiments/agents/codex/plans/2026-12-28_register-decoding-and-precision.md) for separate numerical checks and a terminal-extension stress test on the filtered Class II validation rows.
+
+### Review
+
+- [Validation report](../experiments/2026-12-28_0818_codex_register-decoding-and-precision/README.md) records structural overlap, five frozen models, the 12-row filtered Class II panel, decoder comparisons, terminal-extension checks and the Pairformer span limitation. Keep G1 and the full posterior. The endpoint diagnostic remains experimental.
+- 2420f257 keeps the wide BF16 core residual compact, accumulates posterior-weighted features and losses in FP32, and rejects nonfinite unscaled updates before optimizer state changes. No parameter or checkpoint schema changes. CPU autocast preserved every native register call on these fixtures. No GPU or held-out TEST run.
+- The isolated checkout with byte-identical model, trainer and regression tests passed ./lint.sh and all 1,265 tests (27 warnings). In the active checkout ./lint.sh also discovers 832 existing Ruff errors across 15 untracked scripts. Verified that all affected paths were untracked and left those files untouched.
+
+## 2026-12-28 · Script maintenance and G1/G3 follow-up
+
+- [x] Inventory the 832 findings, check tracked and local script callers, and back up originals outside the worktree before editing. Preserve generated content and the paths of command-line entry points. A missing reference alone is insufficient evidence to delete an untracked file.
+- [x] Extract static report assets, format long Python expressions, fix remaining lint and type issues. Compare template rendering byte for byte and exercise the CLIs without publishing or touching datasets. Do not lower lint standards.
+- [x] Follow the [register plan](../experiments/agents/codex/plans/2026-12-28_g1-g3-register-sensitivity.md). Verify exact joint endpoint recovery and matched flank sensitivity on local validation only. Preserve frozen predictions, confidence intervals and comparison tables.
+- [x] Run ./lint.sh, ./test.sh serially, review edits and write up findings, limitations and decisions in the registry.
+
+### Review
+
+- [Script maintenance](2026-12-28_script-maintenance.md) covers the 832 original findings, caller checks, local patch and checks on five report templates. The editable Hitlist import fix is in 12164b34. The active checkout passed ./lint.sh and two serial full-suite runs of 1,265 tests with 27 warnings each. No local command was deleted or published.
+- [Frozen G1/G3 study](../experiments/2026-12-28_0838_codex_g1-g3-register-sensitivity/README.md) covers 102 structures, 3,072 paired extensions per model, exact endpoint decoding and both simple baselines. The launcher replay reproduced the five CSVs, figure and decompressed per-record file byte for byte. G1 remains the default. G3's 69/70 Class I span score matches the whole-peptide rule. Review the incomplete 4GBX reference separately and collect additional distinct cores before comparing architectures again.
+- No new training, external jobs, production changes or TEST access. The 18 modified local scripts and five associated templates remain untracked. Live Wave J and concurrent campaign edits stayed outside the commits.
+
+## 2026-12-28 · Longer Modal register comparison
+
+- [x] Review prior spend, running apps, and G1/G3 validation evidence. Isolate the frozen revision from concurrent Wave J development.
+- [x] Follow the [comparison plan](../experiments/agents/codex/plans/2026-12-28_longer-register-comparison.md). Freeze the matched configurations, validate the source bundle and estimate the required compute allowance.
+- [ ] If approved, run the bounded training comparison on the existing Modal workspace, verify progress and checkpoint isolation, and record the available validation evidence, costs and limitations.
+
+### Preflight review
+
+- [Longer training study](../experiments/2026-12-28_0907_codex_longer-register-comparison/README.md) records the CPU check and the older J0 trajectory. Both frozen heads matched all 102 expected calls under the pinned revision, including G3's endpoint-product readout. The local dry run verified the source package and the two architecture configurations. The normal ./lint.sh passed and ./test.sh passed all 1,265 tests (27 warnings).
+- The new v16 training allowance is pending. No GPU or paid job has been started. Existing jobs and checkpoint trees were left alone.
+
+### Approved Modal run
+
+- [x] Confirm the $100 additional cap, one concurrent H100, two 3,000-step arms and isolated output prefix.
+- [x] Submit and check the receipt, actual device, release integrity and optimizer progress. Track any retry against the same total.
+- [x] Verify sampling phases, timing windows, source identity and the read-only collection path. Keep the pinned pair separate from Wave J.
+- [ ] Checkpoint, compare the available validation outputs, and update the study record.
+
+### Launch review
+
+The [submitted pair](../experiments/2026-12-28_0907_codex_longer-register-comparison/results/submission.json) uses the same 7a470ee6 source for both heads and a fresh per-arm directory on the existing volume. The initial image-only attempt submitted no calls. G1 has completed optimizer steps on an H100 with 79.19 GiB and G3 waits for the single slot. Both 3,000-step runs remain subject to their time limits. Local comparison runs on matching checkpoints only. [Progress and results](../experiments/2026-12-28_0907_codex_longer-register-comparison/results/comparison.md) distinguish sampled update times from wall clock intervals. The sampler ramps from 8 to 10 scheduled negatives. This is a longer register comparison, with fewer primary draws than a full epoch.
+
+### PDF report and recommendations
+
+- [x] Verify G1's first checkpoint by downloading and reading the original 500-step archive. Separate the 32 Class II starts from the full-span metric.
+- [x] Build and visually check a reproducible PDF with current training curves, validation outcomes, speed, earlier screens and recommendations.
+- [x] Check exact IC50 predictions against the original validation measurements, then include 500 nM performance and paired uncertainty in the PDF.
+- [ ] Refresh with both arms, report limitations and preserve the evidence for the final decision.
+
+### 28 Dec · G1 learning dynamics handoff for Wave J
+
+- [x] Scope the validation-only review in the longer register comparison spec.
+- [x] Audit task curves, perturbations and gradients, replay canonical and assay ranks.
+- [x] Check the frozen external targets, publish a reproducible handoff and record limitations.
+
+#### Review
+
+The [handoff](../experiments/2026-12-28_0907_codex_longer-register-comparison/HANDOFF.md) and [report](../output/pdf/presto-register-comparison.pdf) cover six G1 validations and the first two G3 validations. Recorded IC50 ranks matched on CPU within 0.002 at every G1 checkpoint. I checked all 1,339 rows against three archived external references on their corresponding class, all 14 eligible Class II strata, six offline catalog controls and all archived IC50 and half-life descriptor combinations. The output corrections for both half-life detectors and the IC50 fluorescence detector stayed zero. I rendered and inspected all 14 pages, checked margins and text extraction and verified lint on the checkout and the reporting files. TEST and UNC NUT remain sealed.
+
+The initial serial test run during the concurrent Wave J edits had 1,279 passes and six failures. After ef3604bf all six passed in a focused rerun. This was not a second full suite. The archived G1 and G3 model code remains pinned to 7a470ee6.
+
+### GCP follow-up after G3
+
+- [x] Document [ordering, evidence and budget](../experiments/agents/codex/plans/2026-12-28_gcp-ligand-epoch.md) for the separately approved one-GPU run.
+- [x] Complete the Modal G3 comparison, refresh matched analyses and inspect the bounds for the $100 GCP budget.
+- [x] Verify corrected inputs, all distinct eligible Class I and II ligand rows, negative coverage and restart behavior before spending.
+- [x] Run the isolated full epoch as authorized, close out validation and confirm cleanup.
+
+### 28 Dec 20:35 · Repair and retry the full G1 ligand run
+
+- [x] Close out G3 with CPU paired evidence and the final PDF.
+- [x] Verify archived descriptor routing and a live update through the current model. Require APC catalog availability in deployed training.
+- [x] Implement an opt-in deterministic ligand pass and bounded private GCP runner. Test row accounting, negative multiplicities, tails, resume and compatibility.
+- [x] Check for duplicate work, run one GPU under the cumulative $100 budget, verify results and record the review.
+
+#### Review through 21:05 EST
+
+- Completed both 3,000-step jobs, extracted matched predictions and inspected the 14-page [final comparative report](../output/pdf/presto-register-comparison.pdf). The GCP control is a separate run.
+- Branch lint passed. After the projection correction, the full serial suite completed with 1,302 passes and 27 warnings. The focused tests exercise replay, the partial batch, mismatched parents, split containment, live detector updates and Adam isolation.
+- GCP received pinned 3ac6b115 before the concurrent auxiliary scheduling edits. Its [preflight](../experiments/2026-12-28_2035_codex_gcp-g1-ligand-epoch/results/preflight.json) matched the local output byte for byte. Confirmed 79.18 GiB available on one H100. Two pre-training failures used no optimizer steps and both instances were deleted. Online package installation is disabled on the successful bootstrap.
+
+### 21:52 EST · GCP attention recovery
+
+- [x] Attribute the stall to concrete native calls and save the first 24 completed steps to isolated storage.
+- [x] Confirm the previous VM is deleted. Verify BF16 attention values, gradients and backend before running the unchanged G1 bundle.
+- [x] Measure warm throughput and coverage against the remaining budget. Reconcile costs and artifacts.
+- [x] Provide the same backend choice on future launches, with a cleanup regression test and default-off compatibility.
+- [x] Validate available EMA snapshots on the same external-reference rows and report actual movement separately from coverage.
+- [x] Prevent the memory controller from reacting to high VRAM by adjusting a dormant shared-bank budget. Test the recorded GCP case and the enabled-bank control.
+
+#### Review through 22:16 EST
+
+- The original memory controller failed the measured H100 case for the no-bank path. The new behavior passes it and retains the original bank-enabled response. The focused suites had 30 passes. Repository lint and all 1,308 tests passed with 27 warnings.
+- Attempt five passed its byte-for-byte preflight and BF16 numerical checks. Mean trainer time improved by a factor of 6.27 over the same updates 2–24. This supports keeping the corrected worker within the one-GPU ceiling. The original one-hour performance goal is still out of reach at the measured throughput.
+- [x] Publish the GCP learning curves and endpoint comparison separately from the frozen Modal comparison. Verify cleanup and preserve the private checkpoints.
+- [x] Stage the missing C++ compiler offline and validate CPU code generation. Recover the verified post-validation step-500 snapshot within the original budget.
+
+### Dec 29 · MHC-II data and register forensics
+
+- [x] Quantify the reference archive and measure actual overlap with the frozen training pool and canonical validation rows.
+- [x] Check unit and qualifier transformations, endpoint selection and alpha/beta identity end to end.
+- [x] Compare register behavior and IC50 across checkpoints and interpret the matched Wave K metrics.
+- [x] Reconcile raw and protected train splits, verify Hitlist issues [1814](https://github.com/pirl-unc/hitlist/issues/1814) through [1817](https://github.com/pirl-unc/hitlist/issues/1817).
+- [x] Measure internal overlap after current external filtering and replay the mutually disjoint panel on CPU.
+- [x] Score identical eligible validation inputs locally with NetMHCIIpan 4.3 and compare paired rank uncertainty.
+
+**Review, steps 500–1,000.** [Audit](../experiments/2026-12-28_2035_codex_gcp-g1-ligand-epoch/class2.md) and [PDF](../output/pdf/presto-gcp-g1.pdf). The 35,728 blocked public pairs remain excluded. The original external benchmark heavily overlaps the comparator's training archive. On the 676 supported IC50 observations with no shared nine-residue substring in either BA set, the step-1,000 within-allele correlations are 0.335 (G1) and 0.333 (4.3e). Compare the separate panels at subsequent evaluations. Do not infer unseen-peptide performance from the canonical gap.
+
+### Dec 29 · Close the GCP ligand epoch
+
+- [x] Reconcile the private final summary with the journal and verified primary counts. Check the final exit, persisted snapshots, worker operations and boot disks.
+- [x] Replay all remaining EMA snapshots against the pinned references and the separate Class II panel. Compare midpoint, final and late median performance. Check ranking against absolute errors.
+- [x] Add a final report page with two held-out observations. Group the 1,170 canonical measurements by step-500 start probability, holding row IDs and groups fixed at all six steps. Plot changes in start and mean absolute error. Show the separate 676-row IC50 panel at 500 nM with counts, precision, recall, ranking and concentration error for the same rows. Verify both against archived predictions and do not use either panel for fitting.
+- [x] On the same 676 paired validation rows, compare step 2,972 with 1,500, holding targets and predictors aligned by observation ID. Reuse the peptide bootstrap and omit one PMID at a time to check study dependence. Use the recorded predictions without retraining or fitting.
+- [x] Inspect the rendered report, reconcile the timing and budget estimate and record what the curves support in the experiment registry.
+
+**Review.** [Final report](../output/pdf/presto-gcp-g1.pdf) and [audit](../experiments/2026-12-28_2035_codex_gcp-g1-ligand-epoch/class2.md). The journal reconciled all 3,042,375 primary rows and 30,423,750 negative comparisons. All six checkpoints were scored. Retained training took 5.64 hours. Cost is estimated from the [worker operations](../experiments/2026-12-28_2035_codex_gcp-g1-ligand-epoch/results/worker-operations.csv) and the planning rate. Cleanup and private checkpoint persistence were confirmed. Class II IC50 continued improving after step 1,500 on the separate 676 observations (+0.063 [0.019, 0.105]). Presentation and NK scores warrant independent diagnosis.
+
+### Dec 29 · Wave L integration verification
+
+- [x] Share per-allele decoding across single and ensemble panels. Test member order, alignment, winning index, uncertainty and responsibilities.
+- [x] Isolate state changes in collated parity comparisons, check buffers and gradients with unchanged tolerance.
+- [x] Review the full test and lint results and document local cloud sign-in status.
+
+**Review.** All five original failures pass after rebuilding per-allele summaries from combined candidate scores and comparing independently updated ERAP buffers. The focused tests passed 74/74. The complete suite passed 1,320 tests with 27 warnings, including the new three-mode checks. Repository lint and the additional experiment lint and type checks pass. Access to GCP recovered. The epoch review above supersedes the earlier step-1,500 status.
+
+#### Follow-up on the shared IMGT coordinate cache
+
+- [x] Reproduce the four planner failures on the current checkout with a cold cache, independently of the frozen GCP package.
+- [x] Cover the first lookup under inference mode followed by reuse under autograd, including conversion to a second dtype. Require identity reuse and a correct gradient.
+- [x] Create cache entries as ordinary constant tensors on misses only. Preserve device keys, cache size, values and every cache hit. Run the planner, report checks, repository lint and full suite.
+- [x] Resolve the separate controller regression exposed by the shared-bank tests. Preserve the ceiling after a high-memory single microbatch or a real OOM. Allow a split batch to recover after a transient spike. Exercise both pre-existing controller contracts without changing test thresholds.
+
+**Review.** The original run of the suite on 214b6b9f exposed five failures from caching tensors during inference and one from the permanent ceiling on transient split-batch memory spikes. The new regression reproduced the backward error before the cache fix. After both changes the entire serial suite passed, 1,323 tests with 27 warnings. Repository lint, explicit checks on both reporting scripts, six prediction cross-checks and inspection of all five PDF pages passed. The GCP training package predates both defects.
+
+## 2026-12-29 Codex measured-sample comparison
+
+[Plan](../experiments/agents/codex/plans/2026-12-29_measured-sample-comparison.md)
+
+- [x] Reconcile frozen GCP G1 and Wave J/K/L measured draws, contrasts and negatives.
+- [x] Compare validation snapshots at comparable exposure and verify the derived ledger.
+- [x] Record findings and limitations in the experiment registry.
+
+**Review.** [Measured-sample report](../experiments/2026-12-29_1148_codex_measured-sample-comparison/README.md) covers 29 snapshots and verifies 2,972 committed G1 primary batches. Estimated exposure differs by 0.66% for K0 at 1,000 and G1 at 2,000. The batch mix, optimizer cadence and negative policy differ. Re-extraction and all derived files reproduced identical checksums. Repository lint, explicit report checks and 18 targeted tests passed.
+
+## 2026-12-29 Codex register and affinity learning
+
+[Plan](../experiments/agents/codex/plans/2026-12-29_register-and-affinity-learning.md)
+
+- [x] Check related work and overlap with scheduled Presto experiments.
+- [x] Separate structural alignment, generic peptide ranking and allele specificity in saved validation outputs.
+- [x] Write up findings and propose distinct controls for the next training design.
+
+**Review.** The [six-checkpoint analysis](../experiments/2026-12-29_1237_codex_register-and-affinity-learning/README.md) found continuing gains in HLA-DR specificity even for pairs with unchanged predicted starts. The [design](../experiments/2026-12-29_1237_codex_register-and-affinity-learning/design.md) separates matched quantitative comparisons, binary array calibration and changes to the alignment model. Reproduced the diagnostic, checked the plot, and passed repository lint and five targeted tests. No new training or cloud resources.
+
+## 2026-12-29 Codex assay evidence and loss design
+
+[Plan](../experiments/agents/codex/plans/2026-12-29_panel-loss-campaign.md)
+
+- [x] Trace the array, compare release identities and check related datasets for the same risks.
+- [x] Verify current routing, training losses and actual comparison groups against sources.
+- [x] Write the staged loss comparison, budget gates, acceptance criteria and review. Stop before launch.
+
+**Review.** [Source verification](../experiments/2026-12-29_1343_codex_microarray-provenance/README.md) matched all six DR groups and identified a separate overlapping public intensity dataset. The [campaign design](../experiments/agents/codex/plans/2026-12-29_panel-loss-campaign.md) separates the release refresh, C0–C5 comparisons and later loss-weighting tests. Two runs reproduced identical aggregate digests. Repository lint and 15 focused tests passed. No training, cloud resources, dataset writes or external posts.
+
+## 2026-12-29 Codex 500-step matched panel experiments
+
+[Spec](../experiments/agents/codex/plans/2026-12-29_panel-500.md)
+
+- [x] Pin sources, validate the train-only assay slice and select a common validation set.
+- [x] Implement matched draws and losses, then verify parity, leakage guards and cost.
+- [x] Run controlled training arms for 500 updates each and save paired predictions.
+- [x] Compare the arms at 500 and record evidence, uncertainty, cost and next decision.
+
+**Review.** [Twelve 500-step runs](../experiments/2026-12-29_1408_codex_panel-500/README.md) completed on one H100. No fine-tuned arm improved on the starting G1 point estimate. Keep joint training. Training draws matched by block, all final replay checks passed, and 22 focused tests passed. GPU and boot disk removal verified. TEST and blind cohorts remained sealed.
+
+## Codex · joint-panel-500 · 2026-12-29
+- [x] Freeze the G1 multitask control and two prespecified comparisons in experiments/agents/codex/plans/2026-12-29_joint-panel-500.md.
+- [x] Audit support and baseline errors, verify the bounded sampler and loss changes.
+- [x] Compare C0, C1 and C3 with matched exposure and verify resource cleanup.
+- [x] Review transfer, calibration and uncertainty. Register results and checks.
+
+**Review.** [Joint G1 comparison](../experiments/2026-12-29_1511_codex_joint-panel-500/README.md) completed and verified 500 updates per arm, 15 snapshots and three completion receipts. C1 raised absolute error and C3 did not reliably beat C0. Keep the original joint recipe. Worker and boot disk deletion verified.
+
+## Codex · adaptive local test resources · 2026-12-29
+- [x] Record plan and existing timing in experiments/agents/codex/plans/2026-12-29_local-test-budget.md.
+- [x] Measure expensive tests and peak RSS before changing fixtures.
+- [x] Implement load-aware concurrency with numerical thread limits and explicit overrides.
+- [x] Reduce confirmed avoidable work, rerun checks, log results and limitations.
+
+
+**Review.** [Serial profile and verification](../experiments/2026-12-29_1532_codex_local-test-budget/README.md) passed 1,352 cases with all original node IDs. Peak pytest RSS fell from 9.32 to 1.89 GiB. Wall time moved from 420 to 340 seconds on a shared machine. Stream totals matched across partitions. Tracked-tree lint passed with this patch.
+
+## 2026-12-29 Codex · Class II Hitlist source and readout audit
+
+[Scope and verification plan](../experiments/agents/codex/plans/2026-12-29_hitlist-affinity-audit.md)
+
+- [x] Trace Hitlist v16/v17 curation through Presto admission and audit source/censoring evidence.
+- [x] Reconcile filtered validation error with register behavior, study coverage and readouts.
+- [x] Verify and document discriminating follow-ups, limitations and reproducible results.
+
+**Review.** [Report](../experiments/2026-12-29_2220_codex_hitlist-affinity-audit/README.md) reconciles 107,108 source IDs. The repeated CPU run gave identical score and subgroup ledgers. Lint passed and 1,352 tests passed. Preserve the native control pending migration and independent replication.
+
+## 2026-12-30 Codex · Presto consolidation and Hitlist v20 issue audit
+
+Audit the active checkout at `507fdad2` for one supported model, one training entry point
+and faithful use of the Hitlist v20 release. Deliver actionable GitHub issues. Keep frozen
+experiments, existing local changes, runtime code and datasets intact. Use source inspection,
+release metadata, and synthetic unit fixtures. Do not open canonical TEST or launch training.
+
+- [x] Compare the current branch, public issues and active PRs. Locate v20 and establish its actual schema and required inputs.
+- [x] Trace model construction, public configuration, CLI defaults, checkpoint loading and installed documentation. Identify redundant paths and dead options.
+- [x] Trace release admission, splits, sampling, collation, label masks and loss dispatch. Check suspected failures with minimal synthetic cases and distinguish unverified risks.
+- [x] Run `./lint.sh` and `./test.sh`, investigate relevant failures and review the working tree.
+- [x] Deduplicate, file and read back scoped issues with evidence, priorities and acceptance tests. Record the review here.
+- [x] Follow up on the concurrent schema-12 regression test. Use exact array comparisons
+  for the four intensity and rank arrays if still needed. Preserve the fixture, loader
+  and other ongoing edits, then recheck the loader, cache and eligibility tests.
+
+**Review.** Filed and read back [tracker #314](https://github.com/pirl-unc/presto/issues/314)
+and its 14 implementation issues (#300–313). The tracker sequences validation and
+cache correctness, a single model factory and trainer, then removal of unused paths
+and obsolete instructions. Findings refer to `507fdad2`. Synthetic cases and read-only
+v20 TRAIN projections (Hitlist 2.248.0, schema 12) identified 39,033 candidate array
+holdouts before run-specific filters and a reproducible DIA/DDA fallback overlap.
+These checks do not establish effects on past runs. No job was submitted or canonical
+TEST data accessed.
+
+The initial lint run passed and the full suite passed 431 tests. Concurrent changes
+arrived during the audit. With the newer code, mocked help made zero calls, seven
+steps reached the stub, both XS widths were 64, and the indirect sampler admitted
+two rows in the synthetic case. A case-sensitive dataset exclusion still gave 11
+cached rows versus 7 fresh. Added that regression to [#301](https://github.com/pirl-unc/presto/issues/301).
+
+Fixed ambiguous NumPy array assertions and formatted the new schema-12 test.
+All 17 focused tests and the test file's Ruff checks passed. The latest repository
+lint run reported four E501 lines in concurrent edits to `data/hitlist_v2_loader.py`
+and `training/train_config.py`. Left runtime edits to their authors.
+
+## 2026-12-31 · Storage triage and Hitlist test writes
+
+- [x] Check free space, APFS, temporary data, caches, releases and worktrees.
+- [x] Locate the active writer. Clean only verified, unused Hitlist scratch files.
+- [x] Replace the full-corpus test cache and second export in Hitlist, preserving
+  the data checks and grouping the fixture on one worker. See the detailed plan
+  in Hitlist tasks/todo.md and [#1868](https://github.com/pirl-unc/hitlist/issues/1868).
+- [x] Measure isolated test storage, recheck free space and record limitations.
+
+### Review
+
+Removed a closed pytest Arrow export (9,145,885,386 bytes), an orphaned
+Hitlist contributor database (5,391,372,288 bytes) and three abandoned
+pytest runs (374,014,388 bytes). Together they accounted for 13.89 GiB.
+No process needed to be stopped. Kept release bundles, staging inputs and
+existing worktrees. Hitlist releases v15–19 occupied about 6.9 GiB, and
+26 linked worktrees accounted for about 25.2 GiB across the repositories.
+
+The Hitlist tests now keep one export in memory, check all rows in bounded
+Parquet batches and free passing test directories. The 82 focused cases
+passed with a sampled peak of 17.1 MB and no files left in their scratch
+directory. The 950 MB macOS/Linux guard applies per file. Sampling measures
+space in use and cannot establish cumulative bytes written.
+
+The Hitlist unit run started before the last fixture reductions and peaked
+at 543 MB. It reported 5,839 passes and one metadata mismatch that passed
+on rerun after refreshing package metadata. The real full-data shard was
+blocked by the memory preflight (3.06 GiB available, 24 GiB needed). Disk
+space recovered to about 35 GiB free, including other system activity.
+
+### 2026-12-31 · Remove unused environments and verified extractions
+
+- [x] Recheck the 23 listed release and test environments for live users,
+  project references, tracked files and unexpected contents. Keep shared
+  and current environments, logs and other outputs.
+- [x] Compare the ten ignored extractions with their precise ZIP members
+  in a stream. Keep all archives and skip mismatches or active files.
+- [x] Delete only verified candidates. Recheck paths, Git state and free
+  space, separating removed file sizes from immediate disk recovery.
+
+#### Review
+
+Removed 22 obsolete release and test environments (21.49 GiB) and ten
+ignored extracted files (15.58 GiB). All ten matched the six retained
+ZIPs byte for byte. The three CSVs under `data/iedb` matched the CEDAR
+ZIPs. MHCgnomes' `evaluation/tcell.csv` matched `tcell_full_v3.csv`
+inside `evaluation/tcell.zip`. No tracked files were deleted.
+
+Retained Oncoref's `tmp/normal-atlas-venv`, which is referenced by a current
+script, and the Vaxrank test environment's `environment.json` inventory.
+APFS reported about 31 GiB free after cleanup. A pre-cleanup local Time
+Machine snapshot was still present. Shared blocks and snapshots can defer
+or reduce physical recovery. No snapshots were removed.

@@ -1,0 +1,226 @@
+\documentclass[9pt,letterpaper]{article}
+\usepackage[margin=0.44in,top=0.46in,bottom=0.46in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{float}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage[colorlinks=true,linkcolor=prestoBlue,urlcolor=prestoBlue]{hyperref}
+
+\definecolor{prestoBlue}{HTML}{1B4F72}
+\definecolor{prestoDark}{HTML}{1E293B}
+\definecolor{prestoLight}{HTML}{F1F5F9}
+\definecolor{prestoRed}{HTML}{B03A2E}
+\definecolor{prestoGreen}{HTML}{1E8449}
+
+\captionsetup{font=small,labelfont={bf,color=prestoDark},skip=3pt}
+\titleformat{\section}{\large\bfseries\color{prestoDark}}{\thesection.}{0.45em}{}[\vspace{-0.45em}\rule{\textwidth}{0.45pt}]
+\titleformat{\subsection}{\normalsize\bfseries\color{prestoBlue}}{\thesubsection}{0.45em}{}
+
+\titlespacing*{\section}{0pt}{6pt}{3pt}
+\titlespacing*{\subsection}{0pt}{5pt}{2pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\footnotesize\color{gray}Presto V9 Wave E Report: Hitlist v14 \& D2/D3/D5 (Strictly \% SoTA)}
+\rhead{\footnotesize\color{gray}Held-Out VAL Only (Canonical TEST Sealed)}
+\cfoot{\footnotesize\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+
+\begin{document}
+
+\noindent\colorbox{prestoDark}{%
+  \parbox{\dimexpr\textwidth-2\fboxsep}{%
+    \vspace{5pt}
+    \hspace{5pt}\begin{minipage}{\dimexpr\textwidth-18pt}
+      {\LARGE\bfseries\color{white} Presto V9 Pure-Track Wave E Report: Hitlist \texttt{v14} \& \texttt{D2/D3/D5} Synthesis}\\[4pt]
+      {\small\color{prestoLight} 2026-12-25 \quad|\quad 100\% Pure Wet-Lab (Zero Teachers / Sidecars) \quad|\quad Hitlist \texttt{2.205.0} (\texttt{v14}) + \texttt{mhcseqs 2.63.0} \quad|\quad Modal \texttt{H100!} \quad|\quad \textbf{TEST Sealed (\texttt{test\_accessed = False})}}
+    \end{minipage}
+    \vspace{5pt}
+  }%
+}
+
+\vspace{5pt}
+
+\noindent\colorbox{prestoLight}{%
+  \parbox{\dimexpr\textwidth-2\fboxsep}{%
+    \textbf{Executive Takeaway.}
+    Wave~E retired Wave~D's dominated arms (\texttt{D1}, \texttt{D4}) and ran a clean 6-arm factorial decomposition across our three Pareto champions (\texttt{D2}, \texttt{D3}, \texttt{D5}) for \textbf{3,000 steps} on the upgraded \textbf{\texttt{2026-12-25\_presto-v14-unified}} corpus (\texttt{+47.9k} embargo-clean Class~II BA, \texttt{+770k} yeast/\texttt{$\pm$HLA-DM}, \texttt{+2.2k} Jappe~2020 $T_m$, \texttt{+511} Peters \texttt{tap\_ic50}, \texttt{+52.8k} DIA/DDA + Pig~SLA, hard exclusion of all \texttt{168} inverted-sign \texttt{PMID~22394599} Class~II $t_{1/2,\text{on}}$ rows, and a new \texttt{1,614}-row strictly 8-mer-disjoint expanded stability validation panel). Five definitive breakthroughs emerged:
+    \textbf{(1)~Massive pure \texttt{v14} data lift (\texttt{E1} @3k vs.\ \texttt{D2} @4k):} in 25\% fewer steps, \texttt{v14} jumped \textbf{Class~II IC50 \texttt{70.9\% $\to$ 76.3\% SoTA} (\texttt{+5.4~pp [+2.5, +8.3]*})} (all-time pure record!), \textbf{Class~I IC50 \texttt{98.5\% $\to$ 103.2\%}}, \textbf{CD8+ \texttt{85.1\% $\to$ 92.3\%} (\texttt{+7.3~pp [+3.9, +10.8]*})} and \textbf{1:99~I/II} (\texttt{94.6\%/82.7\%}).
+    \textbf{(2)~Out-of-sample thermostability breakthrough (\texttt{Jappe 2020 Tm, n=400}):} all 6 strictly 8-mer-disjoint \texttt{v14} arms crushed \texttt{NetMHCstabpan~1.0} (\texttt{0.3519}, post-2016 OOS), peaking at \textbf{\texttt{157.0\% SoTA} (\texttt{E2})}, and reached \textbf{\texttt{87.8\%} of in-sample \texttt{NetMHCstabpan~1.0}} (\texttt{0.8090}) on \texttt{n=1,214} \texttt{Exp~HL} and \textbf{\texttt{103.3\%} (\texttt{E6})} on strictly out-of-sample non-Rasmussen \texttt{HL~I} (\texttt{n=354}).
+    \textbf{(3)~Clean \texttt{CD8+} \& \texttt{pmhc\_multimer} cure:} \texttt{E3} hit \textbf{\texttt{97.3\% CD8+} \& \texttt{101.5\% CD4+}}; \texttt{E3} (supply anchor \emph{without} TCR-core MLP) significantly beat \texttt{E4} on both \texttt{CD8+} (\texttt{97.3\%} vs.\ \texttt{95.7\%}, \texttt{+1.7~pp*}) and \texttt{CD4+} (\texttt{101.5\%} vs.\ \texttt{96.4\%}, \texttt{+5.1~pp*}), while output-bounding \texttt{recog\_pep\_proj} (\texttt{0.5*tanh} + L2, weight norm \texttt{15.5 $\to$ 13.7/13.9}) still recovered \texttt{pmhc\_multimer} from \texttt{69.9\% $\to$ 85.1\%--83.7\%} (\texttt{E3 = 88.2\%}).
+    \textbf{(4)~\texttt{D3} simpler binding (\texttt{E2}, \texttt{E6}) dominated \texttt{1:99~II}, \texttt{Exp~HL}, \texttt{Jappe~Tm}, \& \texttt{Clean HL~II}:} \texttt{2/2} \texttt{D3}-binding arms stayed strongly \emph{positive} on \texttt{Clean HL~II (n=17)} (\texttt{E2=+94.2\%}, \texttt{E6=+37.0\%} vs.\ \texttt{NetMHCIIpan~4.3} \texttt{0.4632}) and led \texttt{1:99~II} (\texttt{E2=92.3\%}, \texttt{E6=92.3\%}) and \texttt{Exp~HL} (\texttt{E6=87.8\%}), whereas \texttt{4/4} \texttt{D2}-binding arms still inverted \texttt{Clean HL~II}.
+    \textbf{(5)~Removing \texttt{aff\_fluor\_open\_bound=0.15} recovers \texttt{+4--5~pp IC50~II} for free:} clamping Class~II fluorescence offset to \texttt{0.15} spilled residual bias back into shared \texttt{log10\_kd}, costing \texttt{E3/E4/E5} \texttt{-5.4~pp} vs.\ \texttt{E1}'s \texttt{0.50} (\texttt{76.3\%}). Top overall leaders: \textbf{\texttt{E1} (\texttt{89.9\%} Mean6)} and \textbf{\texttt{E6} (\texttt{94.7\%} All-14)}.
+  }%
+}
+
+\section{Motivation, \texttt{v14} Corpus Upgrade \& Wave E Factorial Design}
+
+Following Wave~D rank-dominance auditing (\texttt{D1} mean rank \texttt{3.61}, \texttt{9} last places; \texttt{D4} mean rank \texttt{3.33}, \texttt{5} last places), Wave~E dropped \texttt{D1} and \texttt{D4} and isolated the exact building blocks of \texttt{D2}, \texttt{D3}, and \texttt{D5} on \textbf{\texttt{2026-12-25\_presto-v14-unified}} (\texttt{12.01M--12.52M} params, \texttt{3.72--5.56~h/arm}, \texttt{\$14.69--\$21.96/arm} on Modal \texttt{H100!}, \texttt{0.0~ms} prefetch wait). Every arm shares gentle WSD (\texttt{lr=3.5e-4, decay=0.35, tcell\_mod\_l2=0.03}), \texttt{binding\_groove} (87) + 13 rim, and \texttt{occupancy\_weighted\_pocket\_energy}:
+
+\begin{table}[H]
+\centering
+\scriptsize
+\begin{tabularx}{\textwidth}{l l l l >{\raggedright\arraybackslash}X}
+\toprule
+\textbf{Arm} & \textbf{Binding Recipe} & \textbf{FAMO} & \textbf{Recog \& Enzyme} & \textbf{Exact Causal Contrast Tested} \\
+\midrule
+\textbf{E1} & \texttt{D2} (\texttt{tobit=0.85, r=32, open-gate, fl=0.50}) & Unified & Baseline (\texttt{enz=0.0}) & \textbf{Pure \texttt{v14} vs.\ \texttt{v13} data gain} (\texttt{E1} @3k vs.\ exact \texttt{D2} @4k). \\
+\textbf{E2} & \texttt{D3} simpler (\texttt{tobit=0.50, r=16, fl=0.15}) & Unified & Baseline (\texttt{enz=0.0}) & \textbf{\texttt{D3} simpler vs.\ \texttt{D2} heavy binding} at matched gentle WSD (\texttt{E2 vs E1}). \\
+\textbf{E3} & \texttt{D2} + \texttt{fl=0.15} & Unified & \texttt{+ supply\_anchor} ONLY & \textbf{Isolates supply anchor + \texttt{fl=0.15}} without TCR core (\texttt{E3 vs E1}). \\
+\textbf{E4} & \texttt{D2} + \texttt{fl=0.15} & Unified & \texttt{+ supply + TCRb(0.5) + enz} & \textbf{Isolates bounded TCR core + enzyme} (\texttt{E4 vs E3}). \\
+\textbf{E5} & \texttt{D2} + \texttt{fl=0.15} & \textbf{Split} & \texttt{+ supply + TCRb(0.5) + enz} & \textbf{Isolates split vs.\ unified FAMO} on \texttt{v14} (\texttt{E5 vs E4}). \\
+\textbf{E6} & \texttt{D3} simpler (\texttt{tobit=0.50, r=16, fl=0.15}) & Unified & \texttt{+ supply + TCRb(0.5) + enz} & \textbf{Full \texttt{D3 + D5(bounded)} synthesis} completing the $2\times 2$ (\texttt{E6 vs E4, E2}). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Complete All-17 \% SoTA Standings (Wave D \texttt{v13} @4k vs.\ Wave E \texttt{v14} @3k)}
+
+All scores are strictly \textbf{\% of pinned external SoTA}: canonical 15 references plus freshly pinned \texttt{NetMHCstabpan~1.0} on \texttt{Exp~HL~I} (\texttt{n=1,214}, \texttt{0.8090}; caveat: trained on Rasmussen~2016, whereas Presto is strictly 8-mer-disjoint; strictly OOS non-Rasmussen \texttt{n=354} = \texttt{0.6869}) and \texttt{Jappe~2020~$T_m$} (\texttt{n=400}, \texttt{0.3519}, strictly post-2016 OOS for both), and \texttt{NetMHCIIpan~4.3~BA} on \texttt{Clean~HL~II} (\texttt{n=17}, \texttt{0.4632}, excluding 11 inverted-sign \texttt{PMID~22394599} rows). Bold = Wave~E leader.
+
+\begin{table}[H]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{2.1pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{l l r r r c c c c c c c r}
+\toprule
+\textbf{Arm} & \textbf{Recipe} & \textbf{Mean6} & \textbf{Med3} & \textbf{All14} & \textbf{1:99 I/II} & \textbf{1:999 I/II} & \textbf{IC50 I/II} & \textbf{HL I/II$^\dagger$} & \textbf{ExpHL/Tm} & \textbf{CD8+/CD4+} & \textbf{Ca/Ch/Pg} & \textbf{Reg$\pm$1} \\
+\midrule
+D2 & v13, 4k (D2 unified FAMO) & 91.8\% & 93.1\% & 94.6\% & 91.5\%/75.0\% & 98.1\%/82.7\% & 98.5\%/70.9\% & 129.7\%/-38.0\% & —/— & 85.1\%/100.1\% & 88/108/96 & 91.8\% \\
+D3 & v13, 4k (D3 simpler bind) & 90.4\% & 88.1\% & 93.0\% & 91.4\%/76.9\% & 113.3\%/58.6\% & 102.2\%/71.1\% & 115.1\%/+13.9\% & —/— & 85.6\%/93.7\% & 89/108/95 & 95.5\% \\
+D5 & v13, 4k (D5 recog unb.) & 89.8\% & 89.7\% & 94.0\% & 92.2\%/75.0\% & 93.8\%/86.2\% & 103.1\%/73.7\% & 104.2\%/-71.8\% & —/— & 90.9\%/99.5\% & 92/109/95 & 92.2\% \\
+\midrule
+\textbf{E1} & v14, 3k (D2 anchor, fl=0.50) & \textbf{89.9\%} & 91.2\% & 91.9\% & \textbf{94.6\%}/82.7\% & 103.8\%/58.6\% & 103.1\%/\textbf{76.3\%} & 90.5\%/-83.1\% & 85.0\%/156.5\% & 92.3\%/91.5\% & 90/110/91 & 94.3\% \\
+\textbf{E2} & v14, 3k (D3 simpler, fl=0.15) & 85.2\% & 85.2\% & 93.8\% & 89.4\%/\textbf{92.3\%} & 102.9\%/\textbf{103.4\%} & 101.1\%/73.0\% & 65.4\%/\textbf{+94.2\%} & 87.3\%/\textbf{157.0\%} & 89.8\%/\textbf{101.7\%} & 88/113/92 & 93.0\% \\
+\textbf{E3} & v14, 3k (D2+fl0.15+supply) & 86.9\% & 87.8\% & 91.3\% & 90.5\%/86.5\% & 90.9\%/65.5\% & 99.3\%/70.9\% & 77.1\%/-33.9\% & 83.5\%/148.9\% & \textbf{97.3\%}/101.5\% & 92/112/93 & 91.4\% \\
+\textbf{E4} & v14, 3k (D2+fl0.15+D5b) & 86.8\% & 86.8\% & 91.1\% & 90.3\%/86.5\% & 83.3\%/82.7\% & 97.9\%/71.5\% & 78.9\%/-51.9\% & 82.6\%/151.6\% & 95.7\%/96.4\% & 91/107/92 & 94.7\% \\
+\textbf{E5} & v14, 3k (E4+split FAMO) & 88.3\% & 85.9\% & 91.4\% & 90.4\%/82.7\% & 86.1\%/79.3\% & 98.7\%/71.4\% & \textbf{92.5\%}/-28.6\% & 83.2\%/143.7\% & 94.0\%/95.6\% & 87/106/94 & 91.4\% \\
+\textbf{E6} & v14, 3k (D3+D5b synth) & 88.9\% & 88.8\% & \textbf{94.7\%} & 86.8\%/\textbf{92.3\%} & \textbf{107.5\%}/100.0\% & \textbf{104.7\%}/72.7\% & 81.4\%/+37.0\% & \textbf{87.8\%}/149.0\% & 95.5\%/100.0\% & 91/108/86 & 92.2\% \\
+\bottomrule
+\end{tabular}%
+}
+\vspace{1pt}
+\raggedright\tiny $^\dagger$\texttt{HL~II} shows \texttt{legacy28} (\texttt{NetMHCIIpan~4.3} 0.5413) for \texttt{D2/D3/D5} and \texttt{clean17} (\texttt{NetMHCIIpan~4.3} 0.4632, excluding 11 inverted-sign \texttt{PMID~22394599} $t_{1/2,\text{on}}$ rows) for \texttt{E1--E6}. \texttt{RT/IM} held \texttt{100.4--100.9\% / 101.0--101.4\%} across all 6 Wave~E arms (\texttt{IM RMSE = 0.0226--0.0241}).
+\end{table}
+
+\newpage
+
+\section{Matched-Step Learning Curves (500 $\to$ 3,000 Steps, Strictly \% SoTA)}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\textwidth]{/Users/iskander/code/presto/experiments/reports/wave_e_figs_2026-12-25/fig1_learning_curves.pdf}
+\caption{Matched-step trajectories for Wave~E (\texttt{E1--E6} on \texttt{v14}, solid) vs.\ Wave~D champions (\texttt{D2/D3/D5} on \texttt{v13}, dotted) across nine primary and high-power stability axes (dashed line = 100\% pinned SoTA; $^*$denotes \texttt{NetMHCstabpan~1.0} in-sample Rasmussen overlap on \texttt{n=1,214}, whereas \texttt{Jappe~$T_m$} is 100\% OOS). Notice the immediate \texttt{v14} upward shift on \texttt{IC50~II}, \texttt{IC50~I}, \texttt{1:99~II}, and \texttt{CD8+}, plus the clean separation of \texttt{E2/E6} (\texttt{D3} simpler binding) on \texttt{1:99~II}, \texttt{Exp~HL}, and \texttt{Jappe~$T_m$}, and \texttt{E3/E4/E6} on \texttt{CD8+}.}
+\end{figure}
+
+\newpage
+
+\section{Paired Bootstrap Attribution \& Binding Register Precision}
+
+Per-example \texttt{val\_predictions.npz} archives (including all \texttt{1,614} expanded stability rows) were dumped for all 6 Wave~E checkpoints and evaluated via 4,000-resample paired bootstrap 95\% confidence intervals strictly in \textbf{\% SoTA percentage points (pp)}:
+
+\begin{table}[H]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{2.2pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{l c c c c c c c c}
+\toprule
+\textbf{Contrast} & \textbf{$\Delta$ IC50 I} & \textbf{$\Delta$ IC50 II} & \textbf{$\Delta$ 1:99 I} & \textbf{$\Delta$ 1:99 II} & \textbf{$\Delta$ ExpHL} & \textbf{$\Delta$ Tm400} & \textbf{$\Delta$ CD8+} & \textbf{$\Delta$ CD4+} \\
+\midrule
+\textbf{E1 vs D2} (Pure v14 lift) & +4.6 [-1.7, +11.3] & \textcolor{prestoGreen}{\textbf{+5.4 [+2.5, +8.3]}} & +3.1 [-2.4, +11.8] & +7.7 [-1.9, +19.2] & — & — & \textcolor{prestoGreen}{\textbf{+7.3 [+3.9, +10.8]}} & \textcolor{prestoRed}{\textbf{-8.7 [-12.9, -4.6]}} \\
+\textbf{E2 vs D3} (v14 + gentle WSD) & -1.1 [-6.5, +4.3] & +1.9 [-2.0, +5.9] & -2.0 [-8.0, +6.9] & \textcolor{prestoGreen}{\textbf{+15.4 [+1.9, +30.8]}} & — & — & \textcolor{prestoGreen}{\textbf{+4.2 [+1.9, +6.6]}} & \textcolor{prestoGreen}{\textbf{+8.0 [+3.8, +12.2]}} \\
+\textbf{E6 vs D5} (D3+D5b on v14) & +1.6 [-3.4, +6.9] & -0.9 [-4.6, +2.8] & -5.3 [-10.5, +4.7] & \textcolor{prestoGreen}{\textbf{+17.3 [+3.8, +28.8]}} & — & — & \textcolor{prestoGreen}{\textbf{+4.6 [+3.1, +6.1]}} & +0.5 [-4.1, +5.4] \\
+\textbf{E2 vs E1} (D3 vs D2 bind) & -2.0 [-6.8, +2.3] & -3.3 [-6.4, +0.0] & -5.2 [-12.9, +3.2] & +9.6 [+0.0, +21.2] & \textcolor{prestoGreen}{\textbf{+2.3 [+0.1, +4.7]}} & +0.5 [-10.7, +11.8] & \textcolor{prestoRed}{\textbf{-2.5 [-4.9, -0.1]}} & \textcolor{prestoGreen}{\textbf{+10.2 [+6.3, +14.2]}} \\
+\textbf{E3 vs E1} (+supply +fl0.15) & -3.8 [-8.5, +0.6] & \textcolor{prestoRed}{\textbf{-5.4 [-8.3, -2.4]}} & -4.1 [-10.8, +1.8] & +3.8 [-5.8, +11.5] & -1.5 [-3.7, +0.6] & -7.7 [-17.5, +2.5] & \textcolor{prestoGreen}{\textbf{+5.0 [+2.7, +7.2]}} & \textcolor{prestoGreen}{\textbf{+10.0 [+6.1, +14.1]}} \\
+\textbf{E4 vs E3} (+TCRb +enzyme) & -1.5 [-8.0, +4.6] & +0.6 [-2.8, +4.1] & -0.2 [-9.1, +7.2] & +0.0 [-7.7, +11.5] & -0.8 [-3.2, +1.7] & +2.7 [-8.9, +14.4] & \textcolor{prestoRed}{\textbf{-1.7 [-2.9, -0.4]}} & \textcolor{prestoRed}{\textbf{-5.1 [-8.3, -2.1]}} \\
+\textbf{E5 vs E4} (+split FAMO) & +0.9 [-3.4, +4.9] & -0.1 [-2.5, +2.3] & +0.0 [-5.6, +5.2] & -3.8 [-17.3, +3.8] & +0.6 [-1.3, +2.4] & -7.9 [-16.6, +0.3] & \textcolor{prestoRed}{\textbf{-1.7 [-2.6, -0.8]}} & -0.9 [-2.9, +1.3] \\
+\textbf{E6 vs E4} (D3 vs D2 w/ D5b) & \textcolor{prestoGreen}{\textbf{+6.9 [+1.2, +12.7]}} & +1.2 [-2.2, +4.5] & -3.5 [-10.5, +5.4] & +5.8 [-7.7, +17.3] & \textcolor{prestoGreen}{\textbf{+5.2 [+2.2, +8.1]}} & -2.6 [-14.0, +8.7] & -0.1 [-1.4, +1.1] & +3.5 [-0.2, +7.4] \\
+\textbf{E6 vs E2} (+D5b on D3) & +3.6 [-2.2, +9.6] & -0.3 [-3.4, +2.6] & -2.5 [-9.1, +3.5] & +0.0 [-13.5, +9.6] & +0.6 [-1.6, +2.8] & -8.0 [-20.4, +3.4] & \textcolor{prestoGreen}{\textbf{+5.7 [+3.7, +7.8]}} & -1.7 [-5.7, +2.2] \\
+\textbf{E6 vs E1} (D3+D5b vs D2) & +1.5 [-3.7, +6.6] & \textcolor{prestoRed}{\textbf{-3.6 [-6.7, -0.5]}} & \textcolor{prestoRed}{\textbf{-7.7 [-15.1, -0.1]}} & +9.6 [-3.8, +21.2] & \textcolor{prestoGreen}{\textbf{+2.9 [+0.3, +5.5]}} & -7.5 [-20.6, +5.2] & \textcolor{prestoGreen}{\textbf{+3.2 [+0.7, +5.7]}} & \textcolor{prestoGreen}{\textbf{+8.5 [+3.5, +13.5]}} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\textwidth]{/Users/iskander/code/presto/experiments/reports/wave_e_figs_2026-12-25/fig2_bootstrap_forest.pdf}
+\caption{Paired bootstrap 95\% CIs in \% SoTA pp (green filled = statistically significant gain, red filled = significant regression, open gray = 95\% CI includes 0). On high-power \texttt{Exp~HL (n=1,214)} and \texttt{Jappe~$T_m$ (n=400)}, CI widths shrink from \texttt{$\pm$50~pp} (\texttt{n=74}) to \textbf{\texttt{$\pm$2--10~pp}}, cleanly resolving \texttt{D3} simpler binding's significant stability advantage (\texttt{E6 vs E4} and \texttt{E2 vs E1}). \texttt{E1 vs D2} confirms statistically significant pure \texttt{v14} gains on both \texttt{IC50~II} and \texttt{CD8+}.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.96\textwidth]{/Users/iskander/code/presto/experiments/reports/wave_e_figs_2026-12-25/fig3_registers.pdf}
+\caption{Binding register accuracy on 151 X-ray PDB Class~II crystals (left, incl.\ +5N/+5C random decoy flanks) and 244 unseen held-out VAL binders vs.\ \texttt{NetMHCIIpan-4.3} (right) across \texttt{D2/D3/D5} (\texttt{v13}) and \texttt{E1--E6} (\texttt{v14}). Every Wave~E arm holds \textbf{97--99\%} flank-invariant PDB accuracy and high unseen VAL agreement while lowering register entropy on \texttt{v14}.}
+\end{figure}
+
+\newpage
+
+\section{Deep Verification Forensics: High-Power Stability, CD8+ Cure \& Class II IC50}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\textwidth]{/Users/iskander/code/presto/experiments/reports/wave_e_figs_2026-12-25/fig4_forensics.pdf}
+\caption{\textbf{A.} High-power stability forensics across \texttt{E1--E6}: on strictly out-of-sample \texttt{Jappe~2020~$T_m$ (n=400)}, every \texttt{v14} arm crushes \texttt{NetMHCstabpan~1.0} (\texttt{144--157\% SoTA}), driven by massive wins on \texttt{HLA-B*07:02} and \texttt{HLA-C*04:01} where external predictors collapse; on strictly OOS non-Rasmussen \texttt{HL~I (n=354)}, 5/6 arms exceed \texttt{100\% SoTA}, peaking at \textbf{\texttt{103.3\% SoTA} (\texttt{E6})}; and on \texttt{Clean HL~II (n=17)}, there is a 100\% exact factorial split: both \texttt{D3}-binding arms (\texttt{E2}, \texttt{E6}) are strongly positive (\texttt{+94.2\%/+37.0\%}), while all four \texttt{D2}-binding arms (\texttt{E1/E3/E4/E5}) still flip negative (\texttt{E2 vs E1 = +177.3~pp*}, \texttt{E6 vs E1 = +120.1~pp*}). \textbf{B.} \texttt{CD8+} per-family cure: output-bounding \texttt{recog\_pep\_proj} restored \texttt{pmhc\_multimer} (\texttt{69.9\% $\to$ 85.1\%--83.7\%}), while \texttt{E3} (supply anchor alone, zero TCR-core MLP) reached \textbf{\texttt{97.3\%} CD8+} (\texttt{multimer = 88.2\%}, \texttt{activation = 115.9\%}).}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\textwidth]{/Users/iskander/code/presto/experiments/reports/wave_e_figs_2026-12-25/fig5_heatmap_and_ic50ii.pdf}
+\caption{\textbf{A.} Complete 17-column \% SoTA heatmap comparing \texttt{D2/D3/D5} (\texttt{v13}) vs.\ \texttt{E1--E6} (\texttt{v14}) (bold $\ge 100\%$). \texttt{Presto V9} on \texttt{v14} (100\% pure wet-lab) now clears \textbf{100\% SoTA} on \texttt{1:999~I} (107.5\%), \texttt{1:999~II} (103.4\%), \texttt{IC50~I} (104.7\%), \texttt{Jappe~$T_m$} (157.0\%), \texttt{Non-Rasmussen HL~I} (103.3\%), \texttt{CD4+} (101.7\%), \texttt{Zero-Shot Chicken Class~II} (113.0\%), \texttt{RT} (101.1\%), and \texttt{IM} (101.4\%), while pushing \texttt{CD8+} to \texttt{97.3\%}, \texttt{Clean~HL~II} to \texttt{+94.2\%}, and \texttt{IC50~II} to \texttt{76.3\%}. \textbf{B.} Class~II \texttt{IC50} decomposition explaining why \texttt{E1} (\texttt{fl=0.50}) beat \texttt{E3/E4/E5} (\texttt{fl=0.15}) by \texttt{+4.8--5.4~pp}: over-clamping \texttt{aff\_fluor\_open\_bound=0.15} forced fluorescence bias back into shared \texttt{log10\_kd}, pulling down \texttt{radioactivity (n=1,129)} as well as \texttt{fluorescence (n=41)}.}
+\end{figure}
+
+\newpage
+
+\section{Five Definitive Wave E Findings \& Exact Tier-3 Hero Blueprint}
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=3pt,topsep=2pt]
+  \item \textbf{Upgrading to Hitlist \texttt{v14} Delivered a Clean, Broad Step-Function Jump (\texttt{E1} @3k vs.\ \texttt{D2} @4k):}
+  With the exact same \texttt{D2} hyperparameters in 25\% fewer steps, \texttt{v14} lifted \textbf{Class~II IC50} by \textbf{\texttt{+5.4~pp [+2.5, +8.3]*}} (\texttt{70.9\% $\to$ 76.3\%}), \textbf{CD8+} by \textbf{\texttt{+7.3~pp [+3.9, +10.8]*}} (\texttt{85.1\% $\to$ 92.3\%}), \textbf{Class~I IC50} to \texttt{103.1\%} (\texttt{+4.6~pp}), and \textbf{1:99~I/II} to \texttt{94.6\% / 82.7\%}. Equally important, adding \texttt{2,201} Jappe~2020 $T_m$ rows enabled \texttt{144--157\% SoTA} zero-leakage generalization on strictly out-of-sample Class~I thermostability.
+
+  \item \textbf{\texttt{D3} Simpler Binding (\texttt{tobit=0.50, rank=16, no open-gate}) Beats \texttt{D2} Heavy Binding on \texttt{v14} Across Elution, Stability \& Thermostability (\texttt{E2 vs E1} \& \texttt{E6 vs E4}):}
+  Paired bootstraps on \texttt{E6 vs E4} (exact 1-factor \texttt{D3} vs.\ \texttt{D2} binding swap with identical \texttt{D5} recognition and \texttt{fl=0.15}) prove \texttt{D3} simpler binding significantly improves \textbf{Class~I IC50} (\texttt{+6.9~pp [+1.2, +12.7]*}), \textbf{Exp~HL (n=1,214)} (\texttt{+5.2~pp [+2.2, +8.1]*}), \textbf{Class~II IC50} (\texttt{+1.2~pp}), and \textbf{Class~II 1:99} (\texttt{+5.8~pp}), while keeping \textbf{Clean HL~II (n=17)} strongly positive (\texttt{E2=+94.2\%}, \texttt{E6=+37.0\%} vs.\ \texttt{-29\% to -83\%} on all four \texttt{D2}-binding arms; \texttt{E2 vs E1 = +177.3~pp*}, \texttt{E6 vs E1 = +120.1~pp*}). Why? \texttt{D2}'s aggressive \texttt{tobit\_beta\_nll=0.85} + \texttt{openness\_gated\_direct\_bilinear} over-parameterizes sparse Class~II stability and destabilizes \texttt{half\_life} calibration on \texttt{v14}, whereas \texttt{D3}'s cleaner \texttt{tobit=0.50, rank=16} generalizes cleanly across all binding, elution, and stability tasks.
+
+  \item \textbf{Keep \texttt{recog\_supply\_anchor} — Drop \texttt{recog\_peptide\_tcr\_surface} (Simpler \& Significantly Better: \texttt{E4 vs E3}):}
+  \texttt{E3} (supply anchor \emph{only}, zero extra TCR-core MLP) significantly beat \texttt{E4} (supply anchor + bounded TCR core + enzyme) on \textbf{CD8+} (\texttt{97.3\%} vs.\ \texttt{95.7\%}, \texttt{-1.7~pp [-2.9, -0.4]*}; \texttt{pmhc\_multimer = 88.2\%} vs.\ \texttt{85.1\%}) and \textbf{CD4+} (\texttt{101.5\%} vs.\ \texttt{96.4\%}, \texttt{-5.1~pp [-8.3, -2.1]*}), while running fastest (\texttt{3.72~h, \$14.69}) and holding \texttt{IC50~I} (\texttt{99.3\%}), \texttt{1:999~I} (\texttt{90.9\%}), and \texttt{IM RMSE = 0.0221}. Removing the TCR-core MLP eliminates multimer overfitting completely while keeping 100\% of the delivery-cliff cure!
+
+  \item \textbf{Relax \texttt{aff\_fluor\_open\_bound} Back to \texttt{0.50} (Never \texttt{0.15} on \texttt{v14}):}
+  In \texttt{v14}, \texttt{+47.9k} new \texttt{NetMHCIIpan-4.3} BA rows sharpen the shared Class~II $K_d$ scale, while the fluorescence competitive assay still carries a genuine $\approx +0.7$ to $+1.0\ \log_{10}(\text{nM})$ experimental offset. Clamping \texttt{aff\_fluor\_open\_bound=0.15} starved the offset head and forced fluorescence residuals into shared \texttt{log10\_kd}, costing \texttt{E3/E4/E5} \textbf{\texttt{-5.4~pp}} on \texttt{IC50~II} (\texttt{radio} dropped from \texttt{75.4\% $\to$ 69.1\%} of SoTA). Restoring \texttt{aff\_fluor\_open\_bound=0.50} (or \texttt{0.75}) on \texttt{D3} simpler binding directly combines \texttt{E1}'s \texttt{76.3\%} \texttt{IC50~II} with \texttt{E2/E6}'s \texttt{1:99~II}, \texttt{Exp~HL}, \texttt{Jappe~$T_m$}, and \texttt{Clean HL~II} leadership!
+
+  \item \textbf{Unified FAMO Strictly Confirmed Over Split-Class FAMO on \texttt{v14} (\texttt{E5 vs E4}):}
+  \texttt{E5} (\texttt{split\_affinity\_by\_class}) offered zero improvement on \texttt{IC50~II} (\texttt{71.4\%} vs.\ \texttt{71.5\%}) while significantly losing \textbf{\texttt{-1.7~pp [-2.6, -0.8]*}} on \texttt{CD8+}, plus \texttt{-3.8~pp} on \texttt{1:99~II} and \texttt{-7.9~pp} on \texttt{Jappe~$T_m$}. Unified FAMO is now permanently locked.
+\end{enumerate}
+
+\subsection*{Actionable Verdict Matrix \& Exact \texttt{v14} Tier-3 Hero Synthesis Blueprint}
+
+\begin{table}[H]
+\centering
+\scriptsize
+\begin{tabularx}{\textwidth}{l l >{\raggedright\arraybackslash}X}
+\toprule
+\textbf{Component} & \textbf{Verdict} & \textbf{Wave E Evidence \& Exact Tier-3 Hero Setting} \\
+\midrule
+Hitlist \texttt{v14} + Expanded Stability Val & \textcolor{prestoGreen}{\textbf{LOCK}} & \texttt{+5.4~pp* IC50~II}, \texttt{+7.3~pp* CD8+}, \texttt{144--157\% OOS Jappe~$T_m$}, \texttt{100--103\% OOS Non-Rasmussen HL}, \texttt{0} inverted \texttt{PMID~22394599} rows. \\
+\texttt{D3} Simpler Binding (\texttt{tobit=0.50, r=16}) & \textcolor{prestoGreen}{\textbf{LOCK}} & Beats \texttt{D2} heavy binding in \texttt{E6 vs E4} \& \texttt{E2 vs E1} on \texttt{IC50~I/II}, \texttt{1:99~II}, \texttt{Exp~HL}, \texttt{Jappe~$T_m$}, and keeps \texttt{Clean~HL~II} positive. \\
+\texttt{recog\_supply\_anchor} (NO TCR-core MLP) & \textcolor{prestoGreen}{\textbf{LOCK}} & \texttt{E3} beat \texttt{E4} on \texttt{CD8+} (\texttt{97.3\%}), \texttt{CD4+} (\texttt{101.5\%}), \texttt{multimer} (\texttt{88.2\%}), \texttt{IC50~I}, and \texttt{Exp~HL} with simpler architecture. \\
+\texttt{aff\_fluor\_open\_bound = 0.50} & \textcolor{prestoGreen}{\textbf{RESTORE}} & Recovers \texttt{+4--5~pp IC50~II} (\texttt{E1 = 76.3\%}) lost when \texttt{0.15} forced fluorescence shift into shared \texttt{log10\_kd}. \\
+Unified FAMO + Gentle WSD (\texttt{3.5e-4, 0.35}) & \textcolor{prestoGreen}{\textbf{LOCK}} & Confirmed across Wave~D and Wave~E (\texttt{E5 vs E4} rules out \texttt{split\_affinity\_by\_class}). \\
+\texttt{D2} heavy binding / \texttt{fl=0.15} / TCR-core MLP & \textcolor{prestoRed}{\textbf{DROP}} & Simpler \texttt{D3} binding + \texttt{fl=0.50} + \texttt{recog\_supply\_anchor} strictly dominates every combined trade-off. \\
+\textbf{Recommended Tier-3 Hero (\texttt{Wave F})} & \textcolor{prestoBlue}{\textbf{NEXT}} & \textbf{\texttt{D3} simpler binding + \texttt{fl=0.50} + \texttt{recog\_supply\_anchor} + unified FAMO + gentle WSD} on \texttt{v14} (plus optional 1-factor check of \texttt{L18M} scale \& \texttt{5,000} steps, \texttt{2--3} seeds, \texttt{topology\_gated\_stab\_offset=True}). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\end{document}

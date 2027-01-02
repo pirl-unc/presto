@@ -1,0 +1,38 @@
+{
+  "agent": "Codex (GPT-6)",
+  "revision": "1fd75acb23950042921b09c75b6cbd3d390bf4bb",
+  "dirty": true,
+  "baseline": "bash reproduce/launch.sh baseline",
+  "after": "bash reproduce/launch.sh after",
+  "partitioned": "bash reproduce/launch.sh partitioned",
+  "checks": [
+    "python reproduce/check_projection.py 1",
+    "python reproduce/check_projection.py 6",
+    "python reproduce/summary.py"
+  ],
+  "test_accessed": false,
+  "device": "local CPU",
+  "cases": "all discovered pytest cases",
+  "settings": {
+    "TEST_SH_MAX": 1,
+    "OMP_NUM_THREADS": 1,
+    "VECLIB_MAXIMUM_THREADS": 1,
+    "OPENBLAS_NUM_THREADS": 1,
+    "MKL_NUM_THREADS": 1,
+    "NUMEXPR_NUM_THREADS": 1
+  },
+  "results": {
+    "baseline": {
+      "pytest": "1338 passed, 27 warnings in 420.02s (0:07:00)",
+      "launcher": "[test.sh] platform=macos cpus=10 cpu_cap=8 ram_avail=0.0GB swap_used=19.0GB(throttled->1) mem_cap=1 per_worker=3.0GB"
+    },
+    "after": {
+      "pytest": "1350 passed, 27 warnings in 244.87s (0:04:04)",
+      "launcher": "[test.sh] platform=macos cpus=10 load1=9.95 cpu_cap=1 ram_avail=8.1GB swap_used=8.3GB(throttled->1) mem_cap=1 per_worker=3.0GB omp=1"
+    },
+    "partitioned": {
+      "pytest": "1352 passed, 27 warnings in 339.92s (0:05:39)",
+      "launcher": "[test.sh] platform=macos cpus=10 load1=26.77 cpu_cap=1 ram_avail=0.0GB swap_used=11.7GB(throttled->1) mem_cap=1 per_worker=3.0GB omp=1"
+    }
+  }
+}

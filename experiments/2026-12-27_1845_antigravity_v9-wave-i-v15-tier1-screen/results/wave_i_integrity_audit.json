@@ -1,0 +1,249 @@
+{
+  "I0": {
+    "arm": "I0",
+    "app_id": "ap-U6fpGoPHhcH6cgZtb3Gc7M",
+    "run_name": "I0_anchor_G1_v15_1k_bs1024_s42",
+    "full_run_id": "I0_anchor_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0",
+    "remote_dir": "runplz/d65608f358704e5fa9d69ff0d70ade2e/I0_anchor_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0",
+    "ckpt_rel_path": "runplz/d65608f358704e5fa9d69ff0d70ade2e/I0_anchor_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0/last.pt",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+    "test_accessed": false,
+    "schema_version": 6,
+    "has_nan_in_log": false,
+    "has_traceback_in_log": false,
+    "downloaded_files": [
+      "summary.json",
+      "telemetry.jsonl",
+      "val_trajectory.jsonl"
+    ],
+    "last_eval_step": 1000
+  },
+  "I1": {
+    "arm": "I1",
+    "app_id": "ap-PtqZwPxI8yYaGZYNV24OJ0",
+    "run_name": "I1_arch_G3_pairformer_v15_1k_bs1024_s42",
+    "full_run_id": "I1_arch_G3_pairformer_v15_1k_bs1024_s42__M_5.3M__s42__7258d96e",
+    "remote_dir": "runplz/483cc9bbd8a249b4a2360922cd855a12/I1_arch_G3_pairformer_v15_1k_bs1024_s42__M_5.3M__s42__7258d96e",
+    "ckpt_rel_path": "runplz/483cc9bbd8a249b4a2360922cd855a12/I1_arch_G3_pairformer_v15_1k_bs1024_s42__M_5.3M__s42__7258d96e/last.pt",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+    "test_accessed": false,
+    "schema_version": 6,
+    "has_nan_in_log": false,
+    "has_traceback_in_log": false,
+    "downloaded_files": [
+      "summary.json",
+      "telemetry.jsonl",
+      "val_trajectory.jsonl"
+    ],
+    "last_eval_step": 1000
+  },
+  "I2": {
+    "arm": "I2",
+    "app_id": "ap-K0aRe7XKLjW1NoryyWhXrx",
+    "run_name": "I2_arch_G0_sliding_v15_1k_bs1024_s42",
+    "full_run_id": "I2_arch_G0_sliding_v15_1k_bs1024_s42__M_5.3M__s42__a0bfd075",
+    "remote_dir": "runplz/c8ce931a199d43c2a8ef4a059f61924a/I2_arch_G0_sliding_v15_1k_bs1024_s42__M_5.3M__s42__a0bfd075",
+    "ckpt_rel_path": "runplz/c8ce931a199d43c2a8ef4a059f61924a/I2_arch_G0_sliding_v15_1k_bs1024_s42__M_5.3M__s42__a0bfd075/last.pt",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+    "test_accessed": false,
+    "schema_version": 6,
+    "has_nan_in_log": false,
+    "has_traceback_in_log": false,
+    "downloaded_files": [
+      "summary.json",
+      "telemetry.jsonl",
+      "val_trajectory.jsonl"
+    ],
+    "last_eval_step": 1000
+  },
+  "I3": {
+    "arm": "I3",
+    "app_id": "ap-UbgXUyVFvdx4LU8tdAAeNp",
+    "run_name": "I3_scale_L15M_G1_v15_1k_bs1024_s42",
+    "full_run_id": "I3_scale_L15M_G1_v15_1k_bs1024_s42__L_15M__s42__ce694112",
+    "remote_dir": "runplz/3a3ad60951334f22847f9df1cc49915a/I3_scale_L15M_G1_v15_1k_bs1024_s42__L_15M__s42__ce694112",
+    "ckpt_rel_path": "runplz/3a3ad60951334f22847f9df1cc49915a/I3_scale_L15M_G1_v15_1k_bs1024_s42__L_15M__s42__ce694112/last.pt",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+    "test_accessed": false,
+    "schema_version": 6,
+    "has_nan_in_log": false,
+    "has_traceback_in_log": false,
+    "downloaded_files": [
+      "summary.json",
+      "telemetry.jsonl",
+      "val_trajectory.jsonl"
+    ],
+    "last_eval_step": 1000
+  },
+  "I4": {
+    "arm": "I4",
+    "app_id": "ap-jzQKe1swAzrC7TN7Expqm9",
+    "run_name": "I4_shared_enc_G1_v15_1k_bs1024_s42",
+    "full_run_id": "I4_shared_enc_G1_v15_1k_bs1024_s42__M_5.3M__s42__e2df8fdb",
+    "remote_dir": "runplz/20db825a9de04ad1983fec315710e5c4/I4_shared_enc_G1_v15_1k_bs1024_s42__M_5.3M__s42__e2df8fdb",
+    "ckpt_rel_path": "runplz/20db825a9de04ad1983fec315710e5c4/I4_shared_enc_G1_v15_1k_bs1024_s42__M_5.3M__s42__e2df8fdb/last.pt",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+    "test_accessed": false,
+    "schema_version": 6,
+    "has_nan_in_log": false,
+    "has_traceback_in_log": false,
+    "downloaded_files": [
+      "summary.json",
+      "telemetry.jsonl",
+      "val_trajectory.jsonl"
+    ],
+    "last_eval_step": 1000
+  },
+  "I5": {
+    "arm": "I5",
+    "app_id": "ap-0Kr0QEUwnq3fg4Kj8zPuLB",
+    "run_name": "I5_mech_erap_G1_v15_1k_bs1024_s42",
+    "full_run_id": "I5_mech_erap_G1_v15_1k_bs1024_s42__M_5.3M__s42__42c2624c",
+    "remote_dir": "runplz/5725694e61df41f897d53e2cfd0af98d/I5_mech_erap_G1_v15_1k_bs1024_s42__M_5.3M__s42__42c2624c",
+    "ckpt_rel_path": "runplz/5725694e61df41f897d53e2cfd0af98d/I5_mech_erap_G1_v15_1k_bs1024_s42__M_5.3M__s42__42c2624c/last.pt",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+    "test_accessed": false,
+    "schema_version": 6,
+    "has_nan_in_log": false,
+    "has_traceback_in_log": false,
+    "downloaded_files": [
+      "summary.json",
+      "telemetry.jsonl",
+      "val_trajectory.jsonl"
+    ],
+    "last_eval_step": 1000
+  },
+  "I6": {
+    "arm": "I6",
+    "app_id": "ap-YriLDd3oJsTtd8wzczDuUw",
+    "run_name": "I6_src_expr_G1_v15_1k_bs1024_s42",
+    "full_run_id": "I6_src_expr_G1_v15_1k_bs1024_s42__M_5.3M__s42__896fa25f",
+    "remote_dir": "runplz/e6d667a001494f6b9d435f2f54daee8a/I6_src_expr_G1_v15_1k_bs1024_s42__M_5.3M__s42__896fa25f",
+    "ckpt_rel_path": "runplz/e6d667a001494f6b9d435f2f54daee8a/I6_src_expr_G1_v15_1k_bs1024_s42__M_5.3M__s42__896fa25f/last.pt",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+    "test_accessed": false,
+    "schema_version": 6,
+    "has_nan_in_log": false,
+    "has_traceback_in_log": false,
+    "downloaded_files": [
+      "summary.json",
+      "telemetry.jsonl",
+      "val_trajectory.jsonl"
+    ],
+    "last_eval_step": 1000
+  },
+  "I7": {
+    "arm": "I7",
+    "app_id": "ap-OtIdXUh2FVO0cAl0Dxi2da",
+    "run_name": "I7_ind_ms_243_G1_v15_1k_bs1024_s42",
+    "full_run_id": "I7_ind_ms_243_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0",
+    "remote_dir": "runplz/f063dbabdb57467f9c2252c754c9083e/I7_ind_ms_243_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0",
+    "ckpt_rel_path": "runplz/f063dbabdb57467f9c2252c754c9083e/I7_ind_ms_243_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0/last.pt",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+    "test_accessed": false,
+    "schema_version": 6,
+    "has_nan_in_log": false,
+    "has_traceback_in_log": false,
+    "downloaded_files": [
+      "summary.json",
+      "telemetry.jsonl",
+      "val_trajectory.jsonl"
+    ],
+    "last_eval_step": 1000
+  },
+  "I8": {
+    "arm": "I8",
+    "app_id": "ap-wlZRg1HlnBFcSoRlmPxKtW",
+    "run_name": "I8_ind_proc_278_G1_v15_1k_bs1024_s42",
+    "full_run_id": "I8_ind_proc_278_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0",
+    "remote_dir": "runplz/9bb65262cf7f4b65b83f2d844b543848/I8_ind_proc_278_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0",
+    "ckpt_rel_path": "runplz/9bb65262cf7f4b65b83f2d844b543848/I8_ind_proc_278_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0/last.pt",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+    "test_accessed": false,
+    "schema_version": 6,
+    "has_nan_in_log": false,
+    "has_traceback_in_log": false,
+    "downloaded_files": [
+      "summary.json",
+      "telemetry.jsonl",
+      "val_trajectory.jsonl"
+    ],
+    "last_eval_step": 1000
+  },
+  "I9": {
+    "arm": "I9",
+    "app_id": "ap-oeT0YWsnu53yfbR2r6CikT",
+    "run_name": "I9_ind_yeast_278_G1_v15_1k_bs1024_s42",
+    "full_run_id": "I9_ind_yeast_278_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0",
+    "remote_dir": "runplz/7723a20731834800be1cdaa2adc9e2ba/I9_ind_yeast_278_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0",
+    "ckpt_rel_path": "runplz/7723a20731834800be1cdaa2adc9e2ba/I9_ind_yeast_278_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0/last.pt",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+    "test_accessed": false,
+    "schema_version": 6,
+    "has_nan_in_log": false,
+    "has_traceback_in_log": false,
+    "downloaded_files": [
+      "summary.json",
+      "telemetry.jsonl",
+      "val_trajectory.jsonl"
+    ],
+    "last_eval_step": 1000
+  },
+  "I10": {
+    "arm": "I10",
+    "app_id": "ap-YzvTIWPb5Y2gEH6iLPHjnl",
+    "run_name": "I10_ind_nk_278_G1_v15_1k_bs1024_s42",
+    "full_run_id": "I10_ind_nk_278_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0",
+    "remote_dir": "runplz/effa6ae051384add8a563ee5e7543bea/I10_ind_nk_278_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0",
+    "ckpt_rel_path": "runplz/effa6ae051384add8a563ee5e7543bea/I10_ind_nk_278_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0/last.pt",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+    "test_accessed": false,
+    "schema_version": 6,
+    "has_nan_in_log": false,
+    "has_traceback_in_log": false,
+    "downloaded_files": [
+      "summary.json",
+      "telemetry.jsonl",
+      "val_trajectory.jsonl"
+    ],
+    "last_eval_step": 1000
+  },
+  "I11": {
+    "arm": "I11",
+    "app_id": "ap-44i6UgF36qJHhmPTATChcF",
+    "run_name": "I11_tcr_2x_G1_v15_1k_bs1024_s42",
+    "full_run_id": "I11_tcr_2x_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0",
+    "remote_dir": "runplz/1dd11f79375f46808aa5f13359b91003/I11_tcr_2x_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0",
+    "ckpt_rel_path": "runplz/1dd11f79375f46808aa5f13359b91003/I11_tcr_2x_G1_v15_1k_bs1024_s42__M_5.3M__s42__0a113db0/last.pt",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+    "test_accessed": false,
+    "schema_version": 6,
+    "has_nan_in_log": false,
+    "has_traceback_in_log": false,
+    "downloaded_files": [
+      "summary.json",
+      "telemetry.jsonl",
+      "val_trajectory.jsonl"
+    ],
+    "last_eval_step": 1000
+  },
+  "I12": {
+    "arm": "I12",
+    "app_id": "ap-MVtUega15NF7trCFKgrpb3",
+    "run_name": "I12_wide_flank_G1_v15_1k_bs1024_s42",
+    "full_run_id": "I12_wide_flank_G1_v15_1k_bs1024_s42__M_5.3M__s42__f7b158ee",
+    "remote_dir": "runplz/a09f104e269e42a48e949ce0a98bdbfe/I12_wide_flank_G1_v15_1k_bs1024_s42__M_5.3M__s42__f7b158ee",
+    "ckpt_rel_path": "runplz/a09f104e269e42a48e949ce0a98bdbfe/I12_wide_flank_G1_v15_1k_bs1024_s42__M_5.3M__s42__f7b158ee/last.pt",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+    "test_accessed": false,
+    "schema_version": 6,
+    "has_nan_in_log": false,
+    "has_traceback_in_log": false,
+    "downloaded_files": [
+      "summary.json",
+      "telemetry.jsonl",
+      "val_trajectory.jsonl"
+    ],
+    "last_eval_step": 1000
+  }
+}

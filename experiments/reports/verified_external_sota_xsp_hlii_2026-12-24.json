@@ -1,0 +1,46 @@
+{
+  "test_accessed": false,
+  "cross_species_val_v2": {
+    "cattle_clsI_BoLA_6_013_01": {
+      "tool": "NetMHCpan_4.2",
+      "n": 540,
+      "n_pos": 27,
+      "el_auroc": 0.9455,
+      "el_ppv": 0.5185,
+      "ba_auroc": 0.9377,
+      "ba_ppv": 0.5926,
+      "best_auroc": 0.9455,
+      "best_mode": "EL"
+    },
+    "chicken_clsII_BLB_02_01": {
+      "tool": "NetMHCIIpan_4.3",
+      "n": 4000,
+      "n_pos": 200,
+      "el_auroc": 0.5591,
+      "el_ppv": 0.08,
+      "ba_auroc": 0.6029,
+      "ba_ppv": 0.105,
+      "best_auroc": 0.6029,
+      "best_mode": "BA"
+    },
+    "pig_clsI_SLA_1_04_01_bag15": {
+      "tool": "NetMHCpan_4.2",
+      "n": 2220,
+      "n_pos": 111,
+      "el_auroc": 0.8922,
+      "el_ppv": 0.4775,
+      "ba_auroc": 0.8356,
+      "ba_ppv": 0.3063,
+      "best_auroc": 0.8922,
+      "best_mode": "EL"
+    }
+  },
+  "half_life_class_ii_n28": {
+    "tool": "NetMHCIIpan_4.3",
+    "n": 28,
+    "ba_spearman": 0.5413,
+    "el_spearman": 0.4023,
+    "best_spearman": 0.5413,
+    "best_mode": "BA"
+  }
+}

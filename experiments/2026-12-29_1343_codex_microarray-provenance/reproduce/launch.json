@@ -1,0 +1,42 @@
+{
+  "agent": "Codex (GPT-6)",
+  "date": "2026-12-29",
+  "analysis_commit": "6caf316e",
+  "dirty": true,
+  "hitlist_checkout": "ed66508",
+  "test_accessed": false,
+  "blind_accessed": false,
+  "split": "train",
+  "overrides": {},
+  "gpu_hours": 0,
+  "mode": "read-only source verification",
+  "command": "sh reproduce/launch.sh",
+  "inputs": {
+    "current": {
+      "root": "~/.hitlist/releases/v16",
+      "manifest_sha256": "89553a1bc703cc1cf9516cddbfa73c3d838a063c4064f2fbbca50346e0e7d263",
+      "schema": 9,
+      "hitlist": "2.230.0"
+    },
+    "binding_sha256": "b58a9cdbc808b2c1c5339172ae9189cc405de9f3aa91fd8560a7f060d701eb4d",
+    "g1": {
+      "root": "/private/tmp/presto-ligand-gcp-20261228/inputs/2026-12-28_hitlist-v16-open-release",
+      "manifest_sha256": "b26248bc6db889bd5838160f109083b7fe5eeb89b689ce06423a936ee63414ca",
+      "schema": 8,
+      "hitlist": "2.223.0"
+    },
+    "embargo_sha256": "e75bb1b36724822f5cf0561abf1b3f2e46f5653bf2be2b91b8b9efef22892025",
+    "arrays": {
+      "0101": {
+        "url": "https://zenodo.org/records/3978922/files/HD_Peptide_array_16439.DRB1_0101.txt?download=1",
+        "sha256": "cb7af3d78d9f02cccfbcd9db48a2ce94db117977279e5e1ca6c7959a3bbdcb1c",
+        "path": "/private/tmp/presto-3978922-array0101.txt"
+      },
+      "0301": {
+        "url": "https://zenodo.org/records/3978922/files/HD-peptide_array_16439.DRB1_0301.txt?download=1",
+        "sha256": "cea176829855322637c4223aee8fc2fad8649ae4414c68d4d67b7c4a9a77c9a4",
+        "path": "/private/tmp/presto-3978922-array0301.txt"
+      }
+    }
+  }
+}

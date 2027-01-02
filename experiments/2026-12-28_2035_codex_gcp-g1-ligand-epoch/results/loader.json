@@ -1,0 +1,146 @@
+{
+  "loader": "hitlist_v2_open_release",
+  "schema_version": 8,
+  "test_accessed": false,
+  "samples_loaded": 32225,
+  "mhc_catalog_size": 882,
+  "primary_peptide_mappings": 2494359,
+  "stream_row_counts": {
+    "class1_elution_ms": 2157332,
+    "class2_elution_ms": 885043,
+    "untyped_elution_ms": 301880,
+    "quantitative_ms_abundance": 3467424,
+    "ms_retention_time": 1838251,
+    "ms_ion_mobility": 755369,
+    "ms1_detectability": 72177,
+    "mapp_proteasome_ms": 164648,
+    "bulk_proteomics_digests": 1873754,
+    "peptide_mhc_stability": 19625,
+    "class1_qualitative_binding": 45106,
+    "class1_quantitative_affinity": 219581,
+    "class2_quantitative_affinity": 107108,
+    "class2_qualitative_binding": 457821,
+    "yeast_display_binding": 728695,
+    "antigen_processing_cleavage": 342654,
+    "nk_receptor_binding": 46493,
+    "class1_tcell_response": 96415,
+    "class2_tcell_response": 56856,
+    "paired_tcr_recognition": 20814
+  },
+  "bulk_ms_protocol_split": {
+    "lab_enzymatic_digests": 1873754,
+    "mapp_proteasome_ms": 164648,
+    "synthetic_ms1_pos": 66725,
+    "synthetic_ms1_neg": 5452
+  },
+  "reported_lloq_censored_kept": 170,
+  "dda_empirical_missing_excluded_from_presence": 1824045,
+  "parity": {
+    "status": "ok",
+    "checked_rows": 3789,
+    "streams": {
+      "class1_elution_ms": {
+        "total_rows": 2157332,
+        "strata_checked": 1,
+        "rows_checked": 32
+      },
+      "class2_elution_ms": {
+        "total_rows": 885043,
+        "strata_checked": 1,
+        "rows_checked": 32
+      },
+      "untyped_elution_ms": {
+        "total_rows": 301880,
+        "strata_checked": 1,
+        "rows_checked": 32
+      },
+      "quantitative_ms_abundance": {
+        "total_rows": 3467424,
+        "strata_checked": 8,
+        "rows_checked": 230
+      },
+      "ms_retention_time": {
+        "total_rows": 1838251,
+        "strata_checked": 1,
+        "rows_checked": 32
+      },
+      "ms_ion_mobility": {
+        "total_rows": 755369,
+        "strata_checked": 1,
+        "rows_checked": 32
+      },
+      "ms1_detectability": {
+        "total_rows": 72177,
+        "strata_checked": 2,
+        "rows_checked": 64
+      },
+      "mapp_proteasome_ms": {
+        "total_rows": 164648,
+        "strata_checked": 1,
+        "rows_checked": 32
+      },
+      "bulk_proteomics_digests": {
+        "total_rows": 1873754,
+        "strata_checked": 1,
+        "rows_checked": 32
+      },
+      "peptide_mhc_stability": {
+        "total_rows": 19625,
+        "strata_checked": 7,
+        "rows_checked": 172
+      },
+      "class1_qualitative_binding": {
+        "total_rows": 45106,
+        "strata_checked": 4,
+        "rows_checked": 98
+      },
+      "class1_quantitative_affinity": {
+        "total_rows": 219581,
+        "strata_checked": 10,
+        "rows_checked": 320
+      },
+      "class2_quantitative_affinity": {
+        "total_rows": 107108,
+        "strata_checked": 10,
+        "rows_checked": 291
+      },
+      "class2_qualitative_binding": {
+        "total_rows": 457821,
+        "strata_checked": 4,
+        "rows_checked": 99
+      },
+      "yeast_display_binding": {
+        "total_rows": 728695,
+        "strata_checked": 6,
+        "rows_checked": 192
+      },
+      "antigen_processing_cleavage": {
+        "total_rows": 342654,
+        "strata_checked": 16,
+        "rows_checked": 482
+      },
+      "nk_receptor_binding": {
+        "total_rows": 46493,
+        "strata_checked": 1,
+        "rows_checked": 32
+      },
+      "class1_tcell_response": {
+        "total_rows": 96415,
+        "strata_checked": 27,
+        "rows_checked": 764
+      },
+      "class2_tcell_response": {
+        "total_rows": 56856,
+        "strata_checked": 28,
+        "rows_checked": 789
+      },
+      "paired_tcr_recognition": {
+        "total_rows": 20814,
+        "strata_checked": 1,
+        "rows_checked": 32
+      }
+    }
+  },
+  "runtime": "Runtime NVIDIA H100 80GB HBM3 79.1787109375 2.9.1+cu129 12.9",
+  "run_id": "g1_v16_exact_ce8f__M_5.3M__s42__23a756f5"
+}

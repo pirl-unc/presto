@@ -1,0 +1,12 @@
+{
+  "r1": {
+    "budget_reserve_usd": 30,
+    "estimate_vm_only_usd": 1.0017672944444445,
+    "hardware": "one H100 80 GB",
+    "log_sha256": "480692b9c532a2d23331eb31926d3b4c8d4275be571bae37ae497b6340d8959f",
+    "seconds_to_exit": 752.894,
+    "start": "2026-12-29T11:48:55.106-08:00",
+    "status": 0,
+    "worker_exit": "2026-12-29T20:01:28Z"
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "experiment_id": "2026-12-15_1925_antigravity_v85-groove-geom-attn-h100",
+  "agent": "antigravity",
+  "requested_gpu": "H100!",
+  "script": "scripts/runplz_v84_class2_ablation.py",
+  "outputs_dir": "modal_runs/2026-12-15_v85_groove_geom_attn_2arm_h100",
+  "arms": [
+    "G_geom_attn_base",
+    "H_geom_attn_bootstrap"
+  ],
+  "config": {
+    "q0_arch": "poly_grid_geom_attn",
+    "readout_mode": "split_linear",
+    "interaction_mode": "add_proj",
+    "d_model": 192,
+    "n_layers": 3,
+    "n_heads": 6,
+    "d_ff": 768,
+    "n_core_slots": 10,
+    "n_core_candidates": 4,
+    "steps": 500,
+    "eval_every": 250,
+    "lr": 0.00035,
+    "warmup_steps": 50,
+    "seed": 42,
+    "max_elut_cls2": 200000,
+    "test_accessed": false
+  }
+}

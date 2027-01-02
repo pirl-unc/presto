@@ -1,0 +1,68 @@
+{
+  "agent": "Codex GPT-6",
+  "date": "2026-12-29",
+  "analysis_commit": "16eace3cf576cd652b46f2fdfb3aec9f535a3f36",
+  "dirty": true,
+  "test_accessed": false,
+  "blind_accessed": false,
+  "new_gpu_hours": 0,
+  "command": "sh reproduce/launch.sh",
+  "environment_overrides": [],
+  "input": "Existing v16 schema 8 training recipes and EMA validation summaries. No experiment launched.",
+  "sources": {
+    "G": {
+      "directory": "2026-12-28_2035_codex_gcp-g1-ligand-epoch",
+      "revision": "3ac6b115d9116dae508560484732425bb8de23eb",
+      "dirty": true,
+      "through": {
+        "G1": 2972
+      }
+    },
+    "J": {
+      "directory": "2026-12-28_1430_antigravity_v9-wave-j-v16-500step-screen",
+      "revision": "c70db3120d569c969e212a0de2cbe38fc376110e",
+      "dirty": true,
+      "through": {
+        "J0": 500,
+        "J1": 500,
+        "J2": 500,
+        "J3": 500,
+        "J4": 500,
+        "J5": 500,
+        "J6": 500,
+        "J7": 500
+      }
+    },
+    "K": {
+      "directory": "2026-12-29_0115_antigravity_v9-wave-k-v16-tier2-synthesis",
+      "revision": "3ce4457cecaf524d77457606827f179a91d2459f",
+      "dirty": true,
+      "through": {
+        "K0": 1000,
+        "K1": 500,
+        "K2": 500,
+        "K3": 500,
+        "K4": 500
+      }
+    },
+    "L": {
+      "directory": "2026-12-29_0145_antigravity_v9-wave-l-v16-unified-register-affinity",
+      "revision": "fc6714e3585f80a7c6079dcd7c7fd27e9cfae715",
+      "dirty": true,
+      "through": {
+        "L0": 500
+      }
+    }
+  },
+  "intensity_rows_per_run": {
+    "5": 4,
+    "6": 2,
+    "9": 3,
+    "10": 2,
+    "11": 2,
+    "12": 1,
+    "13": 1,
+    "14": 1,
+    "16": 2168
+  }
+}

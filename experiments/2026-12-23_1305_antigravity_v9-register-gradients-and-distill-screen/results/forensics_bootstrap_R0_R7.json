@@ -1,0 +1,465 @@
+{
+  "ic50_detailed_500nM": {
+    "R0": {
+      "I": {
+        "n": 169,
+        "spearman": 0.7425,
+        "pure_q0_spearman": 0.6362,
+        "pearson": 0.7687,
+        "rmse_log10_nM": 1.04,
+        "acc_500nM": 0.8462,
+        "bal_acc_500nM": 0.8462,
+        "prec_500nM": 0.968,
+        "rec_500nM": 0.8462,
+        "f1_500nM": 0.903,
+        "auroc_500nM": 0.932,
+        "auprc_500nM": 0.9863
+      },
+      "II": {
+        "n": 1170,
+        "spearman": 0.5441,
+        "pure_q0_spearman": 0.5546,
+        "pearson": 0.5552,
+        "rmse_log10_nM": 0.9378,
+        "acc_500nM": 0.6923,
+        "bal_acc_500nM": 0.6992,
+        "prec_500nM": 0.5849,
+        "rec_500nM": 0.7309,
+        "f1_500nM": 0.6498,
+        "auroc_500nM": 0.7717,
+        "auprc_500nM": 0.7049,
+        "cross_allele_delta_spearman": 0.473
+      }
+    },
+    "R1": {
+      "I": {
+        "n": 169,
+        "spearman": 0.7161,
+        "pure_q0_spearman": 0.6547,
+        "pearson": 0.7365,
+        "rmse_log10_nM": 1.0578,
+        "acc_500nM": 0.858,
+        "bal_acc_500nM": 0.8217,
+        "prec_500nM": 0.9542,
+        "rec_500nM": 0.8741,
+        "f1_500nM": 0.9124,
+        "auroc_500nM": 0.9018,
+        "auprc_500nM": 0.9795
+      },
+      "II": {
+        "n": 1170,
+        "spearman": 0.5509,
+        "pure_q0_spearman": 0.5619,
+        "pearson": 0.5636,
+        "rmse_log10_nM": 0.9144,
+        "acc_500nM": 0.6795,
+        "bal_acc_500nM": 0.6832,
+        "prec_500nM": 0.5735,
+        "rec_500nM": 0.7002,
+        "f1_500nM": 0.6305,
+        "auroc_500nM": 0.7737,
+        "auprc_500nM": 0.7111,
+        "cross_allele_delta_spearman": 0.4852
+      }
+    },
+    "R2": {
+      "I": {
+        "n": 169,
+        "spearman": 0.7419,
+        "pure_q0_spearman": 0.633,
+        "pearson": 0.7714,
+        "rmse_log10_nM": 1.0461,
+        "acc_500nM": 0.8698,
+        "bal_acc_500nM": 0.8601,
+        "prec_500nM": 0.969,
+        "rec_500nM": 0.8741,
+        "f1_500nM": 0.9191,
+        "auroc_500nM": 0.9489,
+        "auprc_500nM": 0.9902
+      },
+      "II": {
+        "n": 1170,
+        "spearman": 0.5293,
+        "pure_q0_spearman": 0.5369,
+        "pearson": 0.5457,
+        "rmse_log10_nM": 1.0079,
+        "acc_500nM": 0.7231,
+        "bal_acc_500nM": 0.6982,
+        "prec_500nM": 0.6658,
+        "rec_500nM": 0.5842,
+        "f1_500nM": 0.6224,
+        "auroc_500nM": 0.7735,
+        "auprc_500nM": 0.7012,
+        "cross_allele_delta_spearman": 0.415
+      }
+    },
+    "R3": {
+      "I": {
+        "n": 169,
+        "spearman": 0.7111,
+        "pure_q0_spearman": 0.6479,
+        "pearson": 0.7315,
+        "rmse_log10_nM": 1.0644,
+        "acc_500nM": 0.8402,
+        "bal_acc_500nM": 0.8112,
+        "prec_500nM": 0.9531,
+        "rec_500nM": 0.8531,
+        "f1_500nM": 0.9004,
+        "auroc_500nM": 0.8911,
+        "auprc_500nM": 0.9766
+      },
+      "II": {
+        "n": 1170,
+        "spearman": 0.5359,
+        "pure_q0_spearman": 0.546,
+        "pearson": 0.5527,
+        "rmse_log10_nM": 0.9344,
+        "acc_500nM": 0.7017,
+        "bal_acc_500nM": 0.6959,
+        "prec_500nM": 0.6071,
+        "rec_500nM": 0.6696,
+        "f1_500nM": 0.6368,
+        "auroc_500nM": 0.7652,
+        "auprc_500nM": 0.6941,
+        "cross_allele_delta_spearman": 0.4737
+      }
+    },
+    "R4": {
+      "I": {
+        "n": 169,
+        "spearman": 0.7606,
+        "pure_q0_spearman": 0.6843,
+        "pearson": 0.7651,
+        "rmse_log10_nM": 1.064,
+        "acc_500nM": 0.8107,
+        "bal_acc_500nM": 0.7622,
+        "prec_500nM": 0.937,
+        "rec_500nM": 0.8322,
+        "f1_500nM": 0.8815,
+        "auroc_500nM": 0.8924,
+        "auprc_500nM": 0.9787
+      },
+      "II": {
+        "n": 1170,
+        "spearman": 0.5717,
+        "pure_q0_spearman": 0.5835,
+        "pearson": 0.6002,
+        "rmse_log10_nM": 0.8688,
+        "acc_500nM": 0.7145,
+        "bal_acc_500nM": 0.7124,
+        "prec_500nM": 0.6185,
+        "rec_500nM": 0.7024,
+        "f1_500nM": 0.6578,
+        "auroc_500nM": 0.7922,
+        "auprc_500nM": 0.7325,
+        "cross_allele_delta_spearman": 0.4944
+      }
+    },
+    "R5": {
+      "I": {
+        "n": 169,
+        "spearman": 0.7306,
+        "pure_q0_spearman": 0.6526,
+        "pearson": 0.7485,
+        "rmse_log10_nM": 1.0439,
+        "acc_500nM": 0.8462,
+        "bal_acc_500nM": 0.8147,
+        "prec_500nM": 0.9535,
+        "rec_500nM": 0.8601,
+        "f1_500nM": 0.9044,
+        "auroc_500nM": 0.9344,
+        "auprc_500nM": 0.9872
+      },
+      "II": {
+        "n": 1170,
+        "spearman": 0.545,
+        "pure_q0_spearman": 0.5526,
+        "pearson": 0.5554,
+        "rmse_log10_nM": 1.082,
+        "acc_500nM": 0.7222,
+        "bal_acc_500nM": 0.6939,
+        "prec_500nM": 0.6719,
+        "rec_500nM": 0.5646,
+        "f1_500nM": 0.6136,
+        "auroc_500nM": 0.7873,
+        "auprc_500nM": 0.7219,
+        "cross_allele_delta_spearman": 0.4554
+      }
+    },
+    "R6": {
+      "I": {
+        "n": 169,
+        "spearman": 0.7671,
+        "pure_q0_spearman": 0.6822,
+        "pearson": 0.7962,
+        "rmse_log10_nM": 0.9713,
+        "acc_500nM": 0.8876,
+        "bal_acc_500nM": 0.8706,
+        "prec_500nM": 0.9697,
+        "rec_500nM": 0.8951,
+        "f1_500nM": 0.9309,
+        "auroc_500nM": 0.9602,
+        "auprc_500nM": 0.9923
+      },
+      "II": {
+        "n": 1170,
+        "spearman": 0.5407,
+        "pure_q0_spearman": 0.5511,
+        "pearson": 0.5552,
+        "rmse_log10_nM": 0.9471,
+        "acc_500nM": 0.7265,
+        "bal_acc_500nM": 0.7124,
+        "prec_500nM": 0.6505,
+        "rec_500nM": 0.6477,
+        "f1_500nM": 0.6491,
+        "auroc_500nM": 0.7821,
+        "auprc_500nM": 0.7207,
+        "cross_allele_delta_spearman": 0.4622
+      }
+    },
+    "R7": {
+      "I": {
+        "n": 169,
+        "spearman": 0.734,
+        "pure_q0_spearman": 0.6417,
+        "pearson": 0.7781,
+        "rmse_log10_nM": 1.0148,
+        "acc_500nM": 0.9112,
+        "bal_acc_500nM": 0.9161,
+        "prec_500nM": 0.9848,
+        "rec_500nM": 0.9091,
+        "f1_500nM": 0.9455,
+        "auroc_500nM": 0.9755,
+        "auprc_500nM": 0.9955
+      },
+      "II": {
+        "n": 1170,
+        "spearman": 0.5235,
+        "pure_q0_spearman": 0.5327,
+        "pearson": 0.5373,
+        "rmse_log10_nM": 0.9844,
+        "acc_500nM": 0.7308,
+        "bal_acc_500nM": 0.7056,
+        "prec_500nM": 0.6784,
+        "rec_500nM": 0.5908,
+        "f1_500nM": 0.6316,
+        "auroc_500nM": 0.7703,
+        "auprc_500nM": 0.7023,
+        "cross_allele_delta_spearman": 0.4533
+      }
+    },
+    "B1": {
+      "I": {
+        "n": 169,
+        "spearman": 0.7943,
+        "pure_q0_spearman": 0.7943,
+        "pearson": 0.8186,
+        "rmse_log10_nM": 0.9402,
+        "acc_500nM": 0.9112,
+        "bal_acc_500nM": 0.8846,
+        "prec_500nM": 0.9706,
+        "rec_500nM": 0.9231,
+        "f1_500nM": 0.9462,
+        "auroc_500nM": 0.9711,
+        "auprc_500nM": 0.9944
+      },
+      "II": {
+        "n": 1170,
+        "spearman": 0.6171,
+        "pure_q0_spearman": 0.6171,
+        "pearson": 0.6448,
+        "rmse_log10_nM": 0.7583,
+        "acc_500nM": 0.7179,
+        "bal_acc_500nM": 0.7301,
+        "prec_500nM": 0.6074,
+        "rec_500nM": 0.7856,
+        "f1_500nM": 0.6851,
+        "auroc_500nM": 0.8186,
+        "auprc_500nM": 0.7555,
+        "cross_allele_delta_spearman": 0.5626
+      }
+    }
+  },
+  "paired_bootstrap_4000": {
+    "R1_minus_R0": {
+      "ic50_I": {
+        "delta": -0.0265,
+        "ci95": [
+          -0.0601,
+          0.0074
+        ],
+        "p": 0.115
+      },
+      "ic50_II": {
+        "delta": 0.0068,
+        "ci95": [
+          -0.0097,
+          0.0236
+        ],
+        "p": 0.413
+      }
+    },
+    "R2_minus_R0": {
+      "ic50_I": {
+        "delta": -0.0006,
+        "ci95": [
+          -0.04,
+          0.039
+        ],
+        "p": 0.9895
+      },
+      "ic50_II": {
+        "delta": -0.0148,
+        "ci95": [
+          -0.0473,
+          0.0171
+        ],
+        "p": 0.356
+      }
+    },
+    "R4_minus_R1": {
+      "ic50_I": {
+        "delta": 0.0445,
+        "ci95": [
+          -0.0112,
+          0.1071
+        ],
+        "p": 0.123
+      },
+      "ic50_II": {
+        "delta": 0.0208,
+        "ci95": [
+          -0.0062,
+          0.0489
+        ],
+        "p": 0.132
+      }
+    },
+    "R4_minus_R2": {
+      "ic50_I": {
+        "delta": 0.0187,
+        "ci95": [
+          -0.037,
+          0.0763
+        ],
+        "p": 0.4895
+      },
+      "ic50_II": {
+        "delta": 0.0424,
+        "ci95": [
+          0.0155,
+          0.0692
+        ],
+        "p": 0.0015
+      }
+    },
+    "R5_minus_R2": {
+      "ic50_I": {
+        "delta": -0.0113,
+        "ci95": [
+          -0.0489,
+          0.0268
+        ],
+        "p": 0.567
+      },
+      "ic50_II": {
+        "delta": 0.0156,
+        "ci95": [
+          -0.0049,
+          0.0349
+        ],
+        "p": 0.1345
+      }
+    },
+    "R5_minus_R1": {
+      "ic50_I": {
+        "delta": 0.0146,
+        "ci95": [
+          -0.0353,
+          0.0667
+        ],
+        "p": 0.5455
+      },
+      "ic50_II": {
+        "delta": -0.006,
+        "ci95": [
+          -0.0351,
+          0.0237
+        ],
+        "p": 0.6765
+      }
+    },
+    "R6_minus_R2": {
+      "ic50_I": {
+        "delta": 0.0252,
+        "ci95": [
+          -0.0107,
+          0.061
+        ],
+        "p": 0.1475
+      },
+      "ic50_II": {
+        "delta": 0.0114,
+        "ci95": [
+          -0.0107,
+          0.0342
+        ],
+        "p": 0.3245
+      }
+    },
+    "R7_minus_R6": {
+      "ic50_I": {
+        "delta": -0.0331,
+        "ci95": [
+          -0.0763,
+          0.0074
+        ],
+        "p": 0.1
+      },
+      "ic50_II": {
+        "delta": -0.0173,
+        "ci95": [
+          -0.0386,
+          0.0043
+        ],
+        "p": 0.115
+      }
+    },
+    "R4_minus_B1": {
+      "ic50_I": {
+        "delta": -0.0337,
+        "ci95": [
+          -0.0958,
+          0.0304
+        ],
+        "p": 0.283
+      },
+      "ic50_II": {
+        "delta": -0.0454,
+        "ci95": [
+          -0.0755,
+          -0.0169
+        ],
+        "p": 0.0015
+      }
+    },
+    "R5_minus_B1": {
+      "ic50_I": {
+        "delta": -0.0637,
+        "ci95": [
+          -0.1274,
+          -0.002
+        ],
+        "p": 0.0425
+      },
+      "ic50_II": {
+        "delta": -0.0722,
+        "ci95": [
+          -0.1046,
+          -0.0387
+        ],
+        "p": 0.0
+      }
+    }
+  }
+}

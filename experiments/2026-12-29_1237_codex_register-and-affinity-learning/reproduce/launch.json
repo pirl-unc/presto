@@ -1,0 +1,29 @@
+{
+  "date": "2026-12-29",
+  "agent": "Codex GPT-6",
+  "analysis_head": "2c890984f7acded0fa6299b3407e6de79b37040a",
+  "dirty": true,
+  "command": "sh reproduce/launch.sh",
+  "gcp": "2026-12-28_2035_codex_gcp-g1-ligand-epoch",
+  "references": "2026-12-28_0907_codex_longer-register-comparison",
+  "validation_sha256": "00de6ca8c87eed3e0643bcac6afb46479121adeb967d51329fd55aa45a33bf54",
+  "reference_sha256": "5b9fae863e02574b2874b4b6d16489aaaaeb596a76fa31ca06ad302ed91d2eb1",
+  "steps": [
+    500,
+    1000,
+    1500,
+    2000,
+    2500,
+    2972
+  ],
+  "test_accessed": false,
+  "blind_accessed": false,
+  "seed": 42,
+  "resamples": 4000,
+  "environment_overrides": {
+    "OPENBLAS_NUM_THREADS": 1,
+    "VECLIB_MAXIMUM_THREADS": 1,
+    "OMP_NUM_THREADS": 1
+  },
+  "gpu_hours": 0
+}

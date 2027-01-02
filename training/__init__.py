@@ -1,70 +1,44 @@
-"""Training utilities for Presto.
+"""Presto training engine, optimizer, checkpointing, and evaluation helpers."""
 
-Exports canonical unified-training components.
-"""
+from __future__ import annotations
 
-from .config import (
-    Config,
-    OptimizerConfig,
-    LRSchedule,
-    default_config,
-    muon_config,
-    fast_config,
-    binding_only_config,
-)
+import importlib
+from typing import Any
 
-from .losses import (
-    censor_aware_loss,
-    mil_bag_loss,
-    UncertaintyWeighting,
-    CombinedLoss,
-    safe_bce_with_logits,
-    focal_loss,
-)
-from .checkpointing import (
-    CHECKPOINT_FORMAT,
-    CHECKPOINT_FORMAT_VERSION,
-    MODEL_CLASS,
-    build_model_config,
-    infer_model_config_from_state_dict,
-    save_model_checkpoint,
-    load_model_from_checkpoint,
-)
-from .trainer import Trainer
-from .tasks import (
-    # Core classes
-    Task,
-    TaskSpec,
-    TASK_REGISTRY,
-    get_task,
-    register_task,
-    route_sample,
-    # MHC parsing (using mhcgnomes when available)
-    parse_mhc_allele,
-    generate_shuffled_negatives,
-    generate_random_negatives,
-    # Chain classification
-    MHCChainTypeTask,
-    ReceptorChainTypeTask,
-    SpeciesTask,
-    MHC_CHAIN_TYPE_MAP,
-    RECEPTOR_CHAIN_TYPE_MAP,
-    SPECIES_MAP,
-    # Pairing
-    MHCPairingTask,
-    MHC_VALID_PAIRINGS,
-    # Binding and presentation support
-    BindingTask,
-    ElutionTask,
-    ProcessingTask,
-    StabilityTask,
-    # Recognition and immunogenicity
-    ImmunogenicityTask,
-    TcellAssayTask,
-    # Task balancing
-    TaskBalancer,
-    StaticBalancer,
-    UncertaintyBalancer,
-    RandomBalancer,
-    TaskTracker,
-)
+__all__ = [
+    "AdaptiveMicrobatchController",
+    "EMA",
+    "UNIFIED_FAMO_FAMILIES",
+    "build_optimizer",
+    "build_param_groups",
+    "build_v8_optimizer",
+    "build_v8_param_groups",
+    "train_step",
+    "train_step_v8",
+]
+
+_EXPORTS = {
+    "AdaptiveMicrobatchController": (".helpers", "AdaptiveMicrobatchController"),
+    "EMA": (".helpers", "EMA"),
+    "UNIFIED_FAMO_FAMILIES": (".helpers", "UNIFIED_FAMO_FAMILIES"),
+    "build_optimizer": (".optimizer", "build_optimizer"),
+    "build_param_groups": (".optimizer", "build_param_groups"),
+    "build_v8_optimizer": (".optimizer", "build_optimizer"),
+    "build_v8_param_groups": (".optimizer", "build_param_groups"),
+    "train_step": (".step", "train_step"),
+    "train_step_v8": (".step", "train_step"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    if name in _EXPORTS:
+        module_name, attr_name = _EXPORTS[name]
+        module = importlib.import_module(module_name, __name__)
+        value = getattr(module, attr_name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *__all__})

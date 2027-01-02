@@ -1,0 +1,23 @@
+{
+  "filtered_II": {
+    "median_unique_quant_by_allele": 221.0,
+    "median_unique_quant_by_detector_allele": 77.0,
+    "total": 676,
+    "unseen_quant_allele": 110,
+    "unseen_quant_detector_allele": 113
+  },
+  "historical_I": {
+    "median_unique_quant_by_allele": 63.0,
+    "median_unique_quant_by_detector_allele": 21.0,
+    "total": 169,
+    "unseen_quant_allele": 5,
+    "unseen_quant_detector_allele": 5
+  },
+  "historical_II": {
+    "median_unique_quant_by_allele": 158.0,
+    "median_unique_quant_by_detector_allele": 137.0,
+    "total": 1170,
+    "unseen_quant_allele": 0,
+    "unseen_quant_detector_allele": 0
+  }
+}

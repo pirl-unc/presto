@@ -53,29 +53,6 @@ class TestSequenceEncoder:
         assert p1.shape == p2.shape == (2, 64)
 
 
-class TestProjectionHead:
-    """Test projection/L2 normalization."""
-
-    def test_l2_normalize(self):
-        from presto.models.encoders import l2_normalize
-
-        x = torch.randn(4, 128)
-        x_norm = l2_normalize(x)
-        norms = x_norm.norm(dim=-1)
-        assert torch.allclose(norms, torch.ones(4), atol=1e-5)
-
-    def test_projection_head(self):
-        from presto.models.encoders import ProjectionHead
-
-        proj = ProjectionHead(d_in=128, d_out=64, hidden=256)
-        x = torch.randn(4, 128)
-        y = proj(x)
-        assert y.shape == (4, 64)
-        # Output should be L2 normalized
-        norms = y.norm(dim=-1)
-        assert torch.allclose(norms, torch.ones(4), atol=1e-5)
-
-
 class TestPositionalEncoding:
     """Test positional encoding."""
 
@@ -88,14 +65,6 @@ class TestPositionalEncoding:
         assert y.shape == x.shape
         # Position encoding should add to input
         assert not torch.allclose(x, y)
-
-    def test_learnable_pe(self):
-        from presto.models.encoders import LearnablePE
-
-        pe = LearnablePE(d_model=64, max_len=100)
-        x = torch.randn(4, 50, 64)
-        y = pe(x)
-        assert y.shape == x.shape
 
 
 class TestEncoderGradients:

@@ -1,987 +1,1009 @@
-"""High-level predictor API for Presto.
+"""Unified Presto V9 Sample / Question / Measurement / Answer inference interface.
 
-User-friendly interface for making predictions without dealing with tokenization.
+Wraps any standalone trained Presto V9 / V8 checkpoint directly in the streamlined, causal
+``Sample`` vs ``Measurement`` contract with zero sidecars and zero required ``run_id`` lookup
+tables:
+
+  - **Generalizing instrument physics:** ``retention_time`` predicts standardized iRT and
+    ``ion_mobility`` predicts physical ``1/K0`` (supporting both recorded and missing
+    ``precursor_charge``) on arbitrary unseen labs/runs. Optional few-shot affine per-run
+    calibration (``calibrate_run_rt`` / ``calibrate_run_im``) can be layered on top without
+    ever causing unseen runs to abstain.
+  - **Honest endpoint gating:** ``tm`` / ``thermostability`` (deg C), ``td50`` (deg C), and
+    ``thermal_survival`` (folded fraction in ``(0, 1)`` at ``Measurement(temperature_c=T)``)
+    expose pMHC thermostability directly; ``tcr_binding`` and ``individual_response``
+    explicitly require paired ``tcr_a`` + ``tcr_b`` sequences and never silently fall back to
+    population T-cell estimates.
+  - **Strict causal boundary:** ``Sample`` carries biological inputs (peptide, MHC, flanks,
+    coreceptor, TCR, cell_state); ``Measurement`` carries terminal readout protocol descriptors
+    (binding preparation/mechanism/detector, MS acquisition/analyzer/charge, T-cell family/method).
 """
 
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Union, Any, ClassVar
-from pathlib import Path
+from __future__ import annotations
 
+from dataclasses import dataclass, field
+import hashlib
+import math
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import numpy as np
 import torch
 
-from ..models.presto import Presto
-from ..models.pmhc import stable_noisy_or
-from ..models.affinity import (
-    DEFAULT_BINDING_LOG10_SCALE,
-    DEFAULT_BINDING_MIDPOINT_NM,
-    DEFAULT_MAX_AFFINITY_NM,
-    binding_prob_from_kd_log10,
+from ..data.assay_measurement import AssayMethod
+from ..data.modular import (
+    Context,
+    ContextAssertion,
+    Exposure,
+    MHCInput,
+    Observation,
+    QuantitativeDomain,
+    TCellTrack,
 )
-from ..data.collate import DEFAULT_MAX_FLANK_LEN
-from ..data.allele_resolver import (
-    class_ii_default_dra_allele,
-    infer_species,
-    infer_mhc_class_optional,
-    is_class_ii_dr_beta_allele,
-    normalize_allele_name,
-    normalize_mhc_class,
-    normalize_species_label,
+from ..data.tensor_batch import collate_observations_to_v8_batch
+from ..models.execution_policy import (
+    iter_inference_chunks,
+    HardwareRuntimePlanner,
+    InferenceExecutionPlan,
+    V8CompileRegistry,
 )
-from ..data.tokenizer import Tokenizer
-from ..data.groove import prepare_mhc_input
-from ..data.mhc_index import build_mhc_sequence_lookup, load_mhc_index
-from ..data.mhc_sequence_resolver import lookup_exact_mhc_input, resolve_class_i_groove_halves
-from ..training.checkpointing import load_model_from_checkpoint
+from ..models.presto import (
+    Presto,
+    _extract_reg_info_cpu,
+    decode_binding_register,
+)
+
+V9_OUTPUT_UNITS: dict[str, str] = {
+    "ic50": "log10_nM",
+    "kd": "log10_nM",
+    "kd_via_ic50": "log10_nM",
+    "kd_via_ec50": "log10_nM",
+    "ec50": "log10_nM",
+    "qualitative_binding": "logit",
+    "binding_register": "offset_0based",
+    "half_life": "log10_min",
+    "td50": "C",
+    "koff": "log10_1_per_s",
+    "kon": "log10_1_per_Ms",
+    "tm": "C",
+    "thermal_survival": "fraction",
+    "processing_cleavage": "logit",
+    "processing_transport": "logit",
+    "surface_presentation": "logit",
+    "apc_ms_observation": "logit",
+    "elution_intensity": "log10_intensity",
+    "retention_time": "irt",
+    "ion_mobility": "inv_k0",
+    "detectability": "logit",
+    "multimer": "logit",
+    "tcell_response": "logit",
+    "tcr_binding": "logit",
+    "individual_response": "logit",
+}
+
+V9_ENDPOINT_ALIASES: dict[str, str] = {
+    "cleavage": "processing_cleavage",
+    "transport": "processing_transport",
+    "ms_elution": "apc_ms_observation",
+    "tcr_response": "individual_response",
+    "thermostability": "tm",
+    "melting_temp": "tm",
+    "melting_temperature": "tm",
+}
 
 
-@dataclass
-class PresentationResult:
-    """Result from presentation prediction."""
+def resolve_v9_endpoint(endpoint: str) -> str:
+    """Resolve plain-English V9 endpoint aliases to canonical catalog names."""
+    return V9_ENDPOINT_ALIASES.get(str(endpoint), str(endpoint))
 
+
+_REQUIRES_MHC: frozenset[str] = frozenset(
+    (
+        "ic50",
+        "kd",
+        "kd_via_ic50",
+        "kd_via_ec50",
+        "ec50",
+        "qualitative_binding",
+        "binding_register",
+        "half_life",
+        "td50",
+        "tm",
+        "thermal_survival",
+        "koff",
+        "kon",
+        "surface_presentation",
+        "apc_ms_observation",
+        "elution_intensity",
+        "multimer",
+        "tcell_response",
+        "tcr_binding",
+        "individual_response",
+    )
+)
+
+_REQUIRES_PAIRED_TCR: frozenset[str] = frozenset(("tcr_binding", "individual_response"))
+
+_REQUIRES_RECEPTORS: frozenset[str] = frozenset(
+    ("multimer", "tcell_response", "tcr_binding", "individual_response")
+)
+
+
+@dataclass(frozen=True)
+class CellState:
+    """Biological APC / cellular state (exact zero modulation at wild-type defaults)."""
+
+    cell_type: str | None = None
+    delivery: str = "unknown"
+    interventions: Mapping[str, str] = field(default_factory=dict)
+    cytokines: Mapping[str, float | str] = field(default_factory=dict)
+    enzyme: str | None = None
+
+
+@dataclass(frozen=True)
+class Sample:
+    """Pure biological sample inputs (strictly separated from terminal measurement protocol)."""
+
+    observation_id: str
     peptide: str
-    mhc_class: str
-    processing_prob: float
-    binding_prob: float
-    presentation_prob: float
-    binding_latents: Dict[str, float]
-    assays: Dict[str, float]
-    tcr_evidence_prob: Optional[float] = None
-    tcr_evidence_method_probs: Optional[Dict[str, float]] = None
+    mhc: tuple[MHCInput, ...] = ()
+    source_n: str | None = None
+    source_c: str | None = None
+    n_terminus: bool | None = None
+    c_terminus: bool | None = None
+    coreceptor: str = "unknown"
+    tcr_a: str = ""
+    tcr_b: str = ""
+    cell_state: CellState = field(default_factory=CellState)
+    n_flank: str | None = field(default=None, kw_only=True)
+    c_flank: str | None = field(default=None, kw_only=True)
+    tcr_alpha: str = field(default="", kw_only=True)
+    tcr_beta: str = field(default="", kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.n_flank is not None and self.source_n is not None and self.n_flank != self.source_n:
+            raise ValueError(f"Conflicting n_flank={self.n_flank!r} vs source_n={self.source_n!r}")
+        if self.n_flank is not None and self.source_n is None:
+            object.__setattr__(self, "source_n", self.n_flank)
+        elif self.source_n is not None and self.n_flank is None:
+            object.__setattr__(self, "n_flank", self.source_n)
+
+        if self.c_flank is not None and self.source_c is not None and self.c_flank != self.source_c:
+            raise ValueError(f"Conflicting c_flank={self.c_flank!r} vs source_c={self.source_c!r}")
+        if self.c_flank is not None and self.source_c is None:
+            object.__setattr__(self, "source_c", self.c_flank)
+        elif self.source_c is not None and self.c_flank is None:
+            object.__setattr__(self, "c_flank", self.source_c)
+
+        if self.tcr_alpha and self.tcr_a and self.tcr_alpha != self.tcr_a:
+            raise ValueError(f"Conflicting tcr_alpha={self.tcr_alpha!r} vs tcr_a={self.tcr_a!r}")
+        if self.tcr_alpha and not self.tcr_a:
+            object.__setattr__(self, "tcr_a", self.tcr_alpha)
+        elif self.tcr_a and not self.tcr_alpha:
+            object.__setattr__(self, "tcr_alpha", self.tcr_a)
+
+        if self.tcr_beta and self.tcr_b and self.tcr_beta != self.tcr_b:
+            raise ValueError(f"Conflicting tcr_beta={self.tcr_beta!r} vs tcr_b={self.tcr_b!r}")
+        if self.tcr_beta and not self.tcr_b:
+            object.__setattr__(self, "tcr_b", self.tcr_beta)
+        elif self.tcr_b and not self.tcr_beta:
+            object.__setattr__(self, "tcr_beta", self.tcr_b)
 
 
-@dataclass
-class RecognitionResult:
-    """Result from repertoire-level recognition/immunogenicity prediction."""
+@dataclass(frozen=True)
+class Measurement:
+    """Terminal assay / instrument protocol descriptors (zero leak into biological latents)."""
 
-    peptide: str
-    mhc_class: str
-    presentation_prob: float
-    recognition_prob: float
-    immunogenicity_prob: float
-
-
-@dataclass
-class TiledPresentationHit:
-    """One tiled peptide prediction."""
-
-    peptide: str
-    start: int
-    end: int
-    flank_n: str
-    flank_c: str
-    processing_prob: float
-    binding_prob: float
-    presentation_prob: float
-    assays: Dict[str, float]
+    preparation: str = "unknown"
+    mechanism: str = "unknown"
+    detector: str = "unknown"
+    acquisition_scheme: str | None = None
+    analyzer_family: str | None = None
+    ion_mobility: str | None = None
+    fragmentation_mode: str | None = None
+    search_mode: str | None = None
+    precursor_charge: int | None = None
+    run_id: str | None = None
+    temperature_c: float | None = None
+    ph: float | None = None
+    tcell_family: str = "soluble_factor_release"
+    tcell_response: str = "ifng"
+    tcell_method: str = "elispot"
 
 
-@dataclass
-class TiledPresentationResult:
-    """Protein tiling prediction result."""
+@dataclass(frozen=True)
+class Question:
+    """Single requested V9 output endpoint paired with its terminal measurement protocol."""
 
-    protein_length: int
-    total_candidates: int
-    min_length: int
-    max_length: int
-    flank_size: int
-    mhc_class: str
-    sort_by: str
-    hits: List[TiledPresentationHit]
+    endpoint: str
+    measurement: Measurement = field(default_factory=Measurement)
 
 
-class Predictor:
-    """High-level predictor for Presto model.
+@dataclass(frozen=True)
+class Answer:
+    """Structured V9 prediction with explicit unit, status, uncertainty, and provenance."""
 
-    Example usage:
-        predictor = Predictor.from_checkpoint("model.pt")
+    observation_id: str
+    endpoint: str
+    value: float | None
+    unit: str
+    status: str
+    uncertainty_log_var: float | None = None
+    used: tuple[str, ...] = ()
+    missing: tuple[str, ...] = ()
+    issues: tuple[str, ...] = ()
+    checkpoint: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
 
-        # Predict presentation
-        result = predictor.predict_presentation(
-            peptide="SIINFEKL",
-            allele="HLA-A*02:01",  # or mhc_sequence="..."
+    @property
+    def log_variance(self) -> float | None:
+        """Plain-English alias for ``uncertainty_log_var``."""
+        return self.uncertainty_log_var
+
+    def short(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "observation_id": self.observation_id,
+            "endpoint": self.endpoint,
+            "value": self.value,
+            "unit": self.unit,
+            "status": self.status,
+            "checkpoint": self.checkpoint,
+        }
+        if self.metadata:
+            if "core" in self.metadata:
+                out["core"] = self.metadata["core"]
+                out["core_start"] = self.metadata["core_start"]
+                out["core_end"] = self.metadata["core_end"]
+                out["core_prob"] = self.metadata["core_prob"]
+        return out
+
+
+def _build_context(sample: Sample, meas: Measurement) -> Context:
+    cs = sample.cell_state
+    ms_assay: dict[str, str] = {}
+    for k in (
+        "acquisition_scheme",
+        "analyzer_family",
+        "ion_mobility",
+        "fragmentation_mode",
+        "search_mode",
+    ):
+        val = getattr(meas, k)
+        if val:
+            ms_assay[k] = str(val)
+    interventions = {
+        str(k): ContextAssertion(state=str(v)) for k, v in (cs.interventions or {}).items()
+    }
+    cytokines: dict[str, Exposure] = {}
+    for k, v in (cs.cytokines or {}).items():
+        if isinstance(v, str):
+            cytokines[str(k)] = Exposure(state=v)
+        else:
+            fv = float(v)
+            if fv > 0.0:
+                cytokines[str(k)] = Exposure(state="present", dose=fv, unit="ng/mL")
+            else:
+                cytokines[str(k)] = Exposure(state="absent")
+    prep_vals: dict[str, float] = {}
+    prep_units: dict[str, str] = {}
+    if meas.temperature_c is not None and math.isfinite(float(meas.temperature_c)):
+        prep_vals["temperature_c"] = float(meas.temperature_c)
+        prep_units["temperature_c"] = "C"
+    if meas.ph is not None and math.isfinite(float(meas.ph)):
+        prep_vals["ph"] = float(meas.ph)
+        prep_units["ph"] = "pH"
+    return Context(
+        source_n=sample.source_n,
+        source_c=sample.source_c,
+        n_terminus=sample.n_terminus,
+        c_terminus=sample.c_terminus,
+        enzyme=cs.enzyme,
+        delivery=cs.delivery,
+        coreceptor=sample.coreceptor,
+        cell_type=cs.cell_type,
+        interventions=interventions,
+        cytokines=cytokines,
+        ms_assay=ms_assay,
+        preparation=prep_vals,
+        preparation_units=prep_units,
+    )
+
+
+def _sample_question_to_observation(sample: Sample, q: Question) -> tuple[Observation, str]:
+    """Translate ``(Sample, Question)`` into an internal V8/V9 ``Observation`` + readout target."""
+    ep = resolve_v9_endpoint(q.endpoint)
+    meas = q.measurement
+    ctx = _build_context(sample, meas)
+    prov: dict[str, Any] = {}
+    if meas.run_id:
+        prov["run_group_id"] = str(meas.run_id)
+    if meas.precursor_charge is not None:
+        prov["precursor_charge"] = int(meas.precursor_charge)
+
+    am: AssayMethod | None = None
+    if any(x != "unknown" for x in (meas.preparation, meas.mechanism, meas.detector)):
+        am = AssayMethod(
+            preparation=meas.preparation,
+            mechanism=meas.mechanism,
+            detector=meas.detector,
         )
-        print(f"Presentation probability: {result.presentation_prob:.3f}")
-    """
 
-    _AA_SEQUENCE_CHARS: ClassVar[set[str]] = set("ACDEFGHIKLMNPQRSTVWYX")
-    _ALLELE_INDEX_CACHE: ClassVar[Dict[str, Dict[str, str]]] = {}
-    _MAX_MHC_INPUT_LEN: ClassVar[int] = 120
+    if ep in (
+        "ic50",
+        "kd",
+        "kd_via_ic50",
+        "kd_via_ec50",
+        "ec50",
+        "qualitative_binding",
+        "half_life",
+        "td50",
+        "tm",
+        "koff",
+        "kon",
+    ):
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint=ep,
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                assay_method=am,
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    if ep == "thermal_survival":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="tm",
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                assay_method=am,
+                context=ctx,
+                provenance=prov,
+            ),
+            "thermal_survival",
+        )
+    if ep == "binding_register":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="ic50",
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                assay_method=am,
+                context=ctx,
+                provenance=prov,
+            ),
+            "binding_register",
+        )
+    if ep == "processing_cleavage":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="digest_observation",
+                peptide=sample.peptide,
+                mhc=(),
+                context=ctx,
+                provenance=prov,
+            ),
+            "q1_mu",
+        )
+    if ep == "processing_transport":
+        prov["processing_mechanism"] = "tap_transport"
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="digest_observation",
+                peptide=sample.peptide,
+                mhc=(),
+                context=ctx,
+                provenance=prov,
+            ),
+            "q1_mu",
+        )
+    if ep == "surface_presentation":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="elution_observation",
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                context=ctx,
+                provenance=prov,
+            ),
+            "row_log_n_surface",
+        )
+    if ep == "apc_ms_observation":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="elution_observation",
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    if ep == "elution_intensity":
+        qd = QuantitativeDomain(
+            quantity="dia_peak_area",
+            unit="log10_intensity",
+            transform="identity",
+            normalization="within_run_zscore",
+            reference="run_median",
+        )
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="elution_quantity:dia_peak_area",
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                quantity_contract=qd,
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    if ep == "retention_time":
+        qd = QuantitativeDomain(
+            quantity="retention_time",
+            unit="irt",
+            transform="identity",
+            normalization="within_run_zscore",
+            reference="run_median",
+        )
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="ms_quantity:retention_time",
+                peptide=sample.peptide,
+                mhc=(),
+                quantity_contract=qd,
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    if ep == "ion_mobility":
+        qd = QuantitativeDomain(
+            quantity="ion_mobility",
+            unit="inv_k0",
+            transform="identity",
+            normalization="physical",
+            reference="ccs_calibration",
+        )
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="ms_quantity:ion_mobility",
+                peptide=sample.peptide,
+                mhc=(),
+                quantity_contract=qd,
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    if ep == "detectability":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="ms_response",
+                peptide=sample.peptide,
+                mhc=(),
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    if ep == "multimer":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="tcell_response",
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                tcell_track=TCellTrack(
+                    family="pmhc_multimer", response="binding", method="multimer"
+                ),
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    if ep == "tcell_response":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="tcell_response",
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                tcell_track=TCellTrack(
+                    family=meas.tcell_family,
+                    response=meas.tcell_response,
+                    method=meas.tcell_method,
+                ),
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    if ep == "tcr_binding":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="tcr_binding",
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                tcr_a=sample.tcr_a,
+                tcr_b=sample.tcr_b,
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    if ep == "individual_response":
+        return (
+            Observation(
+                observation_id=sample.observation_id,
+                source="v9_query",
+                split="predict",
+                endpoint="tcr_response",
+                peptide=sample.peptide,
+                mhc=sample.mhc,
+                tcr_a=sample.tcr_a,
+                tcr_b=sample.tcr_b,
+                context=ctx,
+                provenance=prov,
+            ),
+            "primary_mu",
+        )
+    raise ValueError(f"Unsupported V9 endpoint: {ep!r}")
+
+
+class PrestoPredictor:
+    """Unified standalone Presto v9 predictor wrapping a single trained ``Presto`` checkpoint."""
 
     def __init__(
         self,
         model: Presto,
-        tokenizer: Optional[Tokenizer] = None,
-        allele_sequences: Optional[Dict[str, str]] = None,
-        index_csv: Optional[Union[str, Path]] = None,
-        auto_load_index_csv: bool = True,
-        strict_allele_resolution: bool = True,
-        device: Optional[str] = None,
-        binding_midpoint_nM: Optional[float] = None,
-        binding_log10_scale: Optional[float] = None,
-    ):
-        """Initialize predictor.
+        *,
+        checkpoint_id: str = "in_memory",
+        execution_plan: InferenceExecutionPlan | None = None,
+    ) -> None:
+        self.model = model.eval()
+        self.checkpoint_id = str(checkpoint_id)
+        self._explicit_execution_plan: InferenceExecutionPlan | None = execution_plan
+        # Optional few-shot affine calibration (slope, intercept, unit) per run_id
+        self._rt_calibrations: dict[str, tuple[float, float, str]] = {}
+        self._im_calibrations: dict[str, tuple[float, float]] = {}
 
-        Args:
-            model: Trained Presto model
-            tokenizer: Tokenizer (created if not provided)
-            allele_sequences: Dict mapping allele names to sequences
-            index_csv: Optional MHC index CSV for allele->sequence lookup
-            auto_load_index_csv: Auto-load default `data/mhc_index.csv` when
-                explicit `allele_sequences` are not provided
-            strict_allele_resolution: If True, unresolved allele names raise
-                instead of being tokenized as amino-acid text
-            device: Device to run on
-            binding_midpoint_nM: KD value (nM) mapped to ~0.5 binding probability.
-                Defaults to model calibration when available.
-            binding_log10_scale: Logistic scale in log10(nM) space.
-                Defaults to model calibration when available.
-        """
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.model = model.to(self.device)
-        self.model.eval()
-        self.tokenizer = tokenizer or Tokenizer()
-        # Must match PrestoCollator.max_flank_len. A second literal here
-        # meant serving kept 30 residues while training kept 25, so the
-        # last five clamped onto one positional row training never used.
-        self._flank_len = DEFAULT_MAX_FLANK_LEN
-        self.strict_allele_resolution = bool(strict_allele_resolution)
-        self.allele_sequences = self._resolve_allele_sequence_lookup(
-            allele_sequences=allele_sequences,
-            index_csv=index_csv,
-            auto_load_index_csv=auto_load_index_csv,
+    @property
+    def execution_plan(self) -> InferenceExecutionPlan:
+        """Hardware- and model-aware inference execution plan (auto-refreshed on device moves)."""
+        if self._explicit_execution_plan is not None:
+            return self._explicit_execution_plan
+        return HardwareRuntimePlanner.plan_inference(self.model)
+
+    def enable_compile(self, *, mode: str = "default", dynamic: bool = True) -> list[str]:
+        """Compile pure-tensor hot paths when supported by the target device."""
+        return V8CompileRegistry.compile_model(
+            self.model, mode=mode, dynamic=dynamic, respect_hardware_policy=True
         )
-        self.max_affinity_nM = float(getattr(model, "max_affinity_nM", DEFAULT_MAX_AFFINITY_NM))
-        resolved_midpoint = (
-            float(binding_midpoint_nM)
-            if binding_midpoint_nM is not None
-            else float(getattr(model, "binding_midpoint_nM", DEFAULT_BINDING_MIDPOINT_NM))
-        )
-        resolved_scale = (
-            float(binding_log10_scale)
-            if binding_log10_scale is not None
-            else float(getattr(model, "binding_log10_scale", DEFAULT_BINDING_LOG10_SCALE))
-        )
-        self.binding_midpoint_nM = resolved_midpoint
-        self.binding_log10_scale = max(resolved_scale, 1e-6)
-
-    @classmethod
-    def _default_index_candidates(cls) -> List[Path]:
-        """Default MHC index locations searched when autoloading."""
-        candidates = [
-            Path.cwd() / "data" / "mhc_index.csv",
-            Path(__file__).resolve().parents[1] / "data" / "mhc_index.csv",
-            Path.home() / ".cache" / "presto" / "mhc_index.csv",
-        ]
-        uniq: List[Path] = []
-        seen: set[str] = set()
-        for candidate in candidates:
-            key = (
-                str(candidate.expanduser().resolve())
-                if candidate.exists()
-                else str(candidate.expanduser())
-            )
-            if key in seen:
-                continue
-            seen.add(key)
-            uniq.append(candidate)
-        return uniq
-
-    @classmethod
-    def _normalize_allele_lookup(cls, allele_sequences: Dict[str, str]) -> Dict[str, str]:
-        """Normalize lookup keys and sequences for robust matching."""
-        normalized: Dict[str, str] = {}
-        for allele, sequence in (allele_sequences or {}).items():
-            key = str(allele or "").strip()
-            seq = str(sequence or "").strip().upper()
-            if not key or not seq:
-                continue
-            variants = {key}
-            try:
-                variants.add(normalize_allele_name(key))
-            except Exception:
-                pass
-            for variant in variants:
-                normalized[variant] = seq
-                normalized[variant.upper()] = seq
-        return normalized
-
-    @classmethod
-    def _load_allele_sequences_from_index_csv(
-        cls,
-        index_csv: Union[str, Path],
-    ) -> Dict[str, str]:
-        """Load allele->sequence mapping (including prefix aliases) from index CSV."""
-        index_path = Path(index_csv).expanduser()
-        if not index_path.exists():
-            return {}
-        cache_key = str(index_path.resolve())
-        if cache_key in cls._ALLELE_INDEX_CACHE:
-            return dict(cls._ALLELE_INDEX_CACHE[cache_key])
-
-        records = load_mhc_index(str(index_path))
-        resolved = build_mhc_sequence_lookup(records)
-        cls._ALLELE_INDEX_CACHE[cache_key] = dict(resolved)
-        return resolved
-
-    @classmethod
-    def _resolve_allele_sequence_lookup(
-        cls,
-        allele_sequences: Optional[Dict[str, str]],
-        index_csv: Optional[Union[str, Path]],
-        auto_load_index_csv: bool,
-    ) -> Dict[str, str]:
-        """Resolve the final allele lookup map from explicit + indexed sources."""
-        resolved: Dict[str, str] = {}
-        if index_csv is not None:
-            resolved.update(cls._load_allele_sequences_from_index_csv(index_csv))
-        elif auto_load_index_csv:
-            for candidate in cls._default_index_candidates():
-                loaded = cls._load_allele_sequences_from_index_csv(candidate)
-                if loaded:
-                    resolved.update(loaded)
-                    break
-        if allele_sequences:
-            resolved.update(cls._normalize_allele_lookup(allele_sequences))
-        return resolved
-
-    @classmethod
-    def _looks_like_amino_acid_sequence(cls, value: str) -> bool:
-        """Heuristic check for direct amino-acid sequence inputs."""
-        seq = str(value or "").strip().upper()
-        return bool(seq) and all(ch in cls._AA_SEQUENCE_CHARS for ch in seq)
 
     @classmethod
     def from_checkpoint(
         cls,
-        checkpoint_path: Union[str, Path],
-        d_model: Optional[int] = None,
-        n_layers: Optional[int] = None,
-        n_heads: Optional[int] = None,
-        device: Optional[str] = None,
-        **kwargs,
-    ) -> "Predictor":
-        """Load predictor from checkpoint.
-
-        Args:
-            checkpoint_path: Path to model checkpoint
-            d_model, n_layers, n_heads: Model architecture params
-            device: Device to run on
-            **kwargs: Additional args for Predictor.__init__
-
-        Returns:
-            Initialized Predictor
-        """
-        model, _ = load_model_from_checkpoint(
-            checkpoint_path,
-            map_location="cpu",
-            d_model=d_model,
-            n_layers=n_layers,
-            n_heads=n_heads,
-            strict=True,
-        )
-
-        return cls(model, device=device, **kwargs)
-
-    def _get_mhc_sequence(
-        self, allele: Optional[str] = None, mhc_sequence: Optional[str] = None
-    ) -> str:
-        """Resolve MHC sequence from allele name or direct sequence."""
-        if mhc_sequence:
-            return str(mhc_sequence).strip().upper()
-
-        if not allele:
-            return ""
-
-        key = str(allele).strip()
-        lookup_keys = [key, key.upper()]
-        try:
-            normalized = normalize_allele_name(key)
-        except Exception:
-            normalized = ""
-        if normalized:
-            lookup_keys.extend([normalized, normalized.upper()])
-        for lookup_key in lookup_keys:
-            if lookup_key in self.allele_sequences:
-                return self.allele_sequences[lookup_key]
-
-        key_upper = key.upper()
-        if self._looks_like_amino_acid_sequence(key_upper):
-            return key_upper
-
-        if self.strict_allele_resolution:
-            raise ValueError(
-                f"Could not resolve allele '{allele}' to an amino-acid sequence. "
-                "Provide `mhc_sequence`, pass `index_csv`, or supply `allele_sequences`."
-            )
-
-        return ""
-
-    def _infer_mhc_class(self, allele: Optional[str] = None) -> str:
-        """Infer MHC class from allele name via mhcgnomes."""
-        normalized = normalize_mhc_class(allele)
-        if normalized is not None:
-            return normalized
-        if not allele:
-            return "I"
-        inferred = infer_mhc_class_optional(allele)
-        if inferred is None:
-            raise ValueError(f"mhcgnomes failed to infer MHC class for allele: {allele!r}")
-        return inferred
-
-    def _resolve_species(
-        self, allele: Optional[str] = None, species: Optional[str] = None
-    ) -> Optional[str]:
-        """Resolve species from explicit value or allele prefix."""
-        explicit = normalize_species_label(species)
-        if explicit is not None:
-            return explicit
-        if allele:
-            return normalize_species_label(infer_species(allele))
-        return None
-
-    def _resolve_explicit_mhc_b_input(self, mhc_b_value: Optional[str]) -> str:
-        """Resolve an explicit class-II beta-chain input as sequence or allele."""
-        if not mhc_b_value:
-            return ""
-        clean = str(mhc_b_value).strip()
-        if not clean:
-            return ""
-        upper = clean.upper()
-        if self._looks_like_amino_acid_sequence(upper):
-            return upper
-        return self._get_mhc_sequence(clean, None)
-
-    def _resolve_mhc_pair_sequences(
-        self,
+        path: str | Path,
         *,
-        allele: Optional[str],
-        mhc_sequence: Optional[str],
-        mhc_b_sequence: Optional[str],
-        mhc_class: str,
-        species: Optional[str],
-        require_species_for_class_i_b2m: bool,
-    ) -> tuple[str, str]:
-        """Resolve groove-half model inputs `(mhc_a, mhc_b)` for prediction."""
-        explicit_mhc_b = self._resolve_explicit_mhc_b_input(mhc_b_sequence)
-        if not mhc_sequence and not explicit_mhc_b and allele:
-            if mhc_class == "II" and is_class_ii_dr_beta_allele(allele):
-                alpha_allele = class_ii_default_dra_allele(species=species, beta_allele=allele)
-                if alpha_allele is None:
-                    raise ValueError(
-                        f"No native default DRA mapping is available for DR beta allele {allele!r}."
-                    )
-                alpha_exact = lookup_exact_mhc_input(alpha_allele)
-                beta_exact = lookup_exact_mhc_input(allele)
-                if (
-                    alpha_exact is not None
-                    and beta_exact is not None
-                    and str(alpha_exact.groove1 or "").strip()
-                    and str(beta_exact.groove2 or "").strip()
-                ):
-                    return (
-                        str(alpha_exact.groove1).strip().upper(),
-                        str(beta_exact.groove2).strip().upper(),
-                    )
-            else:
-                resolved = resolve_class_i_groove_halves(
-                    allele=allele,
-                    allele_sequences=self.allele_sequences,
-                )
-                if resolved is not None:
-                    return resolved
-        if (
-            mhc_class == "II"
-            and allele
-            and is_class_ii_dr_beta_allele(allele)
-            and not explicit_mhc_b
-        ):
-            alpha_allele = class_ii_default_dra_allele(species=species, beta_allele=allele)
-            if alpha_allele is None:
-                raise ValueError(
-                    f"No native default DRA mapping is available for DR beta allele {allele!r}."
-                )
-            alpha_seq = self._get_mhc_sequence(alpha_allele, None)
-            beta_seq = self._get_mhc_sequence(allele, mhc_sequence)
-            prepared = prepare_mhc_input(
-                mhc_a=alpha_seq,
-                mhc_b=beta_seq,
-                mhc_class="II",
-                allow_fallback_truncation=True,
-            )
-            return prepared.groove_half_1, prepared.groove_half_2
+        device: str | torch.device = "cpu",
+        use_ema: bool = True,
+    ) -> PrestoPredictor:
+        """Load a standalone Presto ``.pt`` checkpoint (supports ``device='auto'``)."""
+        from ..models.ensemble import load_checkpoint_strict
 
-        mhc_a_seq = self._get_mhc_sequence(allele, mhc_sequence)
-        mhc_b_seq = explicit_mhc_b if mhc_class == "II" else ""
-        prepared = prepare_mhc_input(
-            mhc_a=mhc_a_seq,
-            mhc_b=mhc_b_seq,
-            mhc_class=mhc_class,
-            allow_fallback_truncation=True,
-        )
-        return prepared.groove_half_1, prepared.groove_half_2
+        p = Path(path)
+        target_dev = HardwareRuntimePlanner.resolve_device(device)
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()[:12]
+        model, meta = load_checkpoint_strict(p, device=target_dev, use_ema=use_ema)
+        run_tag = str(meta.get("run_id") or p.stem)
+        return cls(model, checkpoint_id=f"{run_tag}@{digest}")
 
-    def _tokenize(self, seq: str, max_len: int, truncate: str = "right") -> torch.Tensor:
-        """Tokenize a sequence. `truncate` chooses which end survives."""
-        return self.tokenizer.batch_encode([seq], max_len=max_len, pad=True, truncate=truncate).to(
-            self.device
-        )
+    def _fit_calibration(
+        self, run_id: str, pairs: Sequence[tuple[Sample, Question]], observed: Sequence[float]
+    ) -> tuple[float, float]:
+        """Validate every raw anchor before updating a run-specific calibration."""
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("Calibration requires a nonempty run_id")
+        if len(pairs) < 2 or len(pairs) != len(observed):
+            raise ValueError("Calibration requires at least two paired anchors")
+        y = np.asarray(observed, dtype=np.float64)
+        if y.shape != (len(pairs),) or not np.isfinite(y).all():
+            raise ValueError("Calibration requires finite observations")
+        answers = self.batch(pairs)
+        if len(answers) != len(pairs) or any(a.status != "ok" or a.value is None for a in answers):
+            raise ValueError("Calibration requires a valid raw prediction for every anchor")
+        x = np.asarray([a.value for a in answers], dtype=np.float64)
+        if not np.isfinite(x).all() or np.all(x == x[0]):
+            raise ValueError("Calibration requires distinct finite predictions")
+        try:
+            with np.errstate(over="raise", invalid="raise", divide="raise"):
+                coefficients, _, rank, _, _ = np.polyfit(x, y, 1, full=True)
+        except (np.linalg.LinAlgError, FloatingPointError) as exc:
+            raise ValueError("Calibration fit failed") from exc
+        if rank != 2 or not np.isfinite(coefficients).all():
+            raise ValueError("Calibration fit is degenerate or nonfinite")
+        return float(coefficients[0]), float(coefficients[1])
 
-    def _binding_prob_from_kd_log10(self, kd_log10_nM: float) -> float:
-        """Map log10(KD nM) to a calibrated [0,1] binding probability.
-
-        Lower KD => higher probability. Values in the 50k-100k nM range map near 0.
-        """
-        return float(
-            binding_prob_from_kd_log10(
-                float(kd_log10_nM),
-                midpoint_nM=self.binding_midpoint_nM,
-                log10_scale=self.binding_log10_scale,
-            )
-        )
-
-    @staticmethod
-    def _label_from_class_probs(class_probs_row: torch.Tensor) -> str:
-        """Convert a [pI, pII] row into a hard label for reporting."""
-        return "I" if float(class_probs_row[0].item()) >= float(class_probs_row[1].item()) else "II"
-
-    @torch.no_grad()
-    def predict_presentation(
+    def calibrate_run_rt(
         self,
-        peptide: str,
-        allele: Optional[str] = None,
-        mhc_sequence: Optional[str] = None,
-        mhc_b_sequence: Optional[str] = None,
-        mhc_class: Optional[str] = None,
-        species: Optional[str] = None,
-        mhc_species: Optional[str] = None,
-        immune_species: Optional[str] = None,
-        species_of_origin: Optional[str] = None,
-        flank_n: Optional[str] = None,
-        flank_c: Optional[str] = None,
-        require_species_for_class_i_b2m: bool = True,
-        flank_n_is_terminus: bool = False,
-        flank_c_is_terminus: bool = False,
-    ) -> PresentationResult:
-        """Predict presentation probability for a peptide-MHC pair.
+        run_id: str,
+        peptides: Sequence[str],
+        observed_rt: Sequence[float],
+        *,
+        unit: str = "min",
+    ) -> tuple[float, float]:
+        """Optional few-shot affine calibration mapping standardized iRT -> run-specific RT."""
+        question = Question("retention_time")
+        pairs = [(Sample(f"cal_{i}", peptide=p), question) for i, p in enumerate(peptides)]
+        fit = self._fit_calibration(run_id, pairs, observed_rt)
+        self._rt_calibrations[run_id] = (*fit, str(unit))
+        return fit
 
-        Args:
-            peptide: Peptide sequence
-            allele: MHC allele name (e.g., "HLA-A*02:01")
-            mhc_sequence: MHC alpha chain sequence (alternative to allele)
-            mhc_b_sequence: Class-II beta-chain sequence or allele override
-            mhc_class: Optional hard class override, "I"/"II"
-            species: Host species label
-            mhc_species: Optional override for MHC species latent path
-            immune_species: Optional override for host immune-system context
-            species_of_origin: Optional override for peptide source organism latent
-            flank_n: N-terminal processing flank
-            flank_c: C-terminal processing flank
-            flank_n_is_terminus: Observed protein N terminus, not an unknown flank
-            flank_c_is_terminus: Observed protein C terminus, not an unknown flank
-            require_species_for_class_i_b2m: Deprecated compatibility flag. Ignored in
-                groove-half mode because class-I beta2m is not part of the model input.
-
-        Returns:
-            PresentationResult with probabilities
-        """
-        explicit_mhc_class = normalize_mhc_class(mhc_class)
-        class_for_chain_resolution = explicit_mhc_class or self._infer_mhc_class(allele)
-        model_class_input = explicit_mhc_class
-
-        mhc_a_seq, mhc_b_seq = self._resolve_mhc_pair_sequences(
-            allele=allele,
-            mhc_sequence=mhc_sequence,
-            mhc_b_sequence=mhc_b_sequence,
-            mhc_class=class_for_chain_resolution,
-            species=species or immune_species or mhc_species,
-            require_species_for_class_i_b2m=require_species_for_class_i_b2m,
-        )
-
-        # Tokenize
-        pep_tok = self._tokenize(peptide, max_len=max(50, len(peptide), 1))
-        mhc_a_tok = self._tokenize(mhc_a_seq, max_len=self._MAX_MHC_INPUT_LEN)
-        mhc_b_tok = self._tokenize(mhc_b_seq, max_len=self._MAX_MHC_INPUT_LEN)
-        # Same contract as the tiled path below and as the collator: keep
-        # `_flank_len` residues and truncate the N-flank from the left, so the
-        # residues nearest the junction survive. This path kept a hard-coded 30
-        # and the default right-truncation after the tiled one was fixed,
-        # because the test that pinned it inspected only the tiled call site.
-        flank_n_tok = (
-            self._tokenize(flank_n, max_len=self._flank_len, truncate="left") if flank_n else None
-        )
-        flank_c_tok = self._tokenize(flank_c, max_len=self._flank_len) if flank_c else None
-
-        # Forward pass
-        outputs = self.model(
-            pep_tok=pep_tok,
-            mhc_a_tok=mhc_a_tok,
-            mhc_b_tok=mhc_b_tok,
-            mhc_class=model_class_input,
-            species=species,
-            mhc_species=mhc_species,
-            immune_species=immune_species,
-            species_of_origin=species_of_origin,
-            flank_n_tok=flank_n_tok,
-            flank_c_tok=flank_c_tok,
-            flank_n_is_terminus=torch.tensor([flank_n_is_terminus], device=self.device),
-            flank_c_is_terminus=torch.tensor([flank_c_is_terminus], device=self.device),
-        )
-
-        # Extract results
-        proc_prob = torch.sigmoid(outputs["processing_logit"]).item()
-        bind_prob = None
-        if (
-            "assays" in outputs
-            and isinstance(outputs["assays"], dict)
-            and "KD_nM" in outputs["assays"]
-        ):
-            kd_log10 = outputs["assays"]["KD_nM"].item()
-            bind_prob = self._binding_prob_from_kd_log10(kd_log10)
-        else:
-            bind_prob = torch.sigmoid(outputs["binding_logit"]).item()
-        pres_prob = torch.sigmoid(outputs["presentation_logit"]).item()
-
-        latents = {k: v.item() for k, v in outputs["binding_latents"].items()}
-        assays = {k: v.item() for k, v in outputs["assays"].items()}
-
-        if explicit_mhc_class is not None:
-            reported_mhc_class = explicit_mhc_class
-        else:
-            inferred_probs = outputs.get("mhc_class_probs")
-            if (
-                isinstance(inferred_probs, torch.Tensor)
-                and inferred_probs.ndim == 2
-                and inferred_probs.shape[-1] == 2
-            ):
-                reported_mhc_class = self._label_from_class_probs(inferred_probs[0])
-            else:
-                reported_mhc_class = class_for_chain_resolution
-
-        return PresentationResult(
-            peptide=peptide,
-            mhc_class=reported_mhc_class,
-            processing_prob=proc_prob,
-            binding_prob=bind_prob,
-            presentation_prob=pres_prob,
-            binding_latents=latents,
-            assays=assays,
-            tcr_evidence_prob=float(torch.sigmoid(outputs["tcr_evidence_logit"]).item())
-            if "tcr_evidence_logit" in outputs
-            else None,
-            tcr_evidence_method_probs={
-                "multimer_binding": float(outputs["tcr_evidence_method_probs"][0, 0].item()),
-                "target_cell_functional": float(outputs["tcr_evidence_method_probs"][0, 1].item()),
-                "functional_readout": float(outputs["tcr_evidence_method_probs"][0, 2].item()),
-            }
-            if isinstance(outputs.get("tcr_evidence_method_probs"), torch.Tensor)
-            else None,
-        )
-
-    @torch.no_grad()
-    def predict_tiled_presentation(
+    def calibrate_run_im(
         self,
-        protein_sequence: str,
-        allele: Optional[str] = None,
-        mhc_sequence: Optional[str] = None,
-        mhc_b_sequence: Optional[str] = None,
-        mhc_class: Optional[str] = None,
-        species: Optional[str] = None,
-        mhc_species: Optional[str] = None,
-        immune_species: Optional[str] = None,
-        species_of_origin: Optional[str] = None,
-        min_length: int = 8,
-        max_length: int = 15,
-        flank_size: int = 15,
-        batch_size: int = 128,
-        top_k: int = 100,
-        sort_by: str = "presentation",
-        require_species_for_class_i_b2m: bool = True,
-    ) -> TiledPresentationResult:
-        """Tile presentation predictions across all subsequences of a protein.
+        run_id: str,
+        peptides: Sequence[str],
+        observed_inv_k0: Sequence[float],
+        *,
+        charges: Sequence[int | None] | None = None,
+    ) -> tuple[float, float]:
+        """Optional few-shot affine calibration refining physical ``1/K0`` on a target run."""
+        chgs = list(charges) if charges is not None else [None] * len(peptides)
+        pairs = [
+            (
+                Sample(f"cal_{i}", peptide=p),
+                Question("ion_mobility", Measurement(precursor_charge=z)),
+            )
+            for i, (p, z) in enumerate(zip(peptides, chgs, strict=True))
+        ]
+        fit = self._fit_calibration(run_id, pairs, observed_inv_k0)
+        self._im_calibrations[run_id] = fit
+        return fit
 
-        Override controls:
-            mhc_species: Optional override for MHC species latent path
-            immune_species: Optional override for host immune-system context
-            species_of_origin: Optional override for peptide source organism latent
+    @torch.inference_mode()
+    def batch(
+        self,
+        requests: Sequence[tuple[Sample, Question]],
+        *,
+        batch_size: int | None = None,
+        use_autocast: bool | None = None,
+        use_collated: bool | None = None,
+    ) -> list[Answer]:
+        """Score an ordered batch of ``(Sample, Question)`` pairs with hardware-aware execution.
+
+        Uses ``HardwareRuntimePlanner.plan_inference`` for hardware-sized chunking, portable
+        AMP autocast (BF16/FP16 on CUDA, FP32 on CPU/MPS), collated tensor execution, automatic
+        receptor gating (skipping receptor encoding/docking when no T-cell/receptor endpoint is
+        requested), and lossless OOM chunk backoff.
         """
-        sequence = (protein_sequence or "").strip().upper()
-        if not sequence:
-            raise ValueError("protein_sequence must be non-empty")
-        if min_length < 1 or max_length < min_length:
-            raise ValueError(
-                f"Invalid tiling length range: min_length={min_length}, max_length={max_length}"
-            )
-        if flank_size < 0:
-            raise ValueError("flank_size must be >= 0")
-        if batch_size < 1:
-            raise ValueError("batch_size must be >= 1")
-        if sort_by not in {"presentation", "binding", "processing"}:
-            raise ValueError("sort_by must be one of {'presentation', 'binding', 'processing'}")
+        out: list[Answer | None] = [None] * len(requests)
+        active_pos: list[int] = []
+        active_obs: list[Observation] = []
+        active_key: list[str] = []
+        active_ep: list[str] = []
 
-        explicit_mhc_class = normalize_mhc_class(mhc_class)
-        class_for_chain_resolution = explicit_mhc_class or self._infer_mhc_class(allele)
-        model_class_input = explicit_mhc_class
-        reported_mhc_class = explicit_mhc_class
-        fallback_mhc_class = reported_mhc_class or class_for_chain_resolution
-
-        mhc_a_seq, mhc_b_seq = self._resolve_mhc_pair_sequences(
-            allele=allele,
-            mhc_sequence=mhc_sequence,
-            mhc_b_sequence=mhc_b_sequence,
-            mhc_class=class_for_chain_resolution,
-            species=species or immune_species or mhc_species,
-            require_species_for_class_i_b2m=require_species_for_class_i_b2m,
-        )
-
-        tiles: List[Dict[str, Union[str, int]]] = []
-        seq_len = len(sequence)
-        for start in range(seq_len):
-            max_here = min(max_length, seq_len - start)
-            for length in range(min_length, max_here + 1):
-                end = start + length
-                flank_n = sequence[max(0, start - flank_size) : start] if flank_size > 0 else ""
-                flank_c = sequence[end : min(seq_len, end + flank_size)] if flank_size > 0 else ""
-                tiles.append(
-                    {
-                        "peptide": sequence[start:end],
-                        "start": start,
-                        "end": end,
-                        "flank_n": flank_n,
-                        "flank_c": flank_c,
-                    }
+        for idx, (sample, q) in enumerate(requests):
+            req_ep = q.endpoint
+            ep = resolve_v9_endpoint(req_ep)
+            if ep not in V9_OUTPUT_UNITS:
+                raise ValueError(f"Unknown V9 endpoint: {req_ep!r}")
+            unit = V9_OUTPUT_UNITS[ep]
+            missing: list[str] = []
+            if not sample.peptide:
+                missing.append("peptide")
+            if ep in _REQUIRES_MHC and not sample.mhc:
+                missing.append("mhc")
+            if ep in _REQUIRES_PAIRED_TCR and not (sample.tcr_a and sample.tcr_b):
+                missing.append("tcr_a_and_tcr_b")
+            if missing:
+                out[idx] = Answer(
+                    observation_id=sample.observation_id,
+                    endpoint=req_ep,
+                    value=None,
+                    unit=unit,
+                    status="missing_context",
+                    missing=tuple(missing),
+                    checkpoint=self.checkpoint_id,
                 )
+                continue
+            obs, key = _sample_question_to_observation(sample, q)
+            active_pos.append(idx)
+            active_obs.append(obs)
+            active_key.append(key)
+            active_ep.append(ep)
 
-        if not tiles:
-            return TiledPresentationResult(
-                protein_length=seq_len,
-                total_candidates=0,
-                min_length=min_length,
-                max_length=max_length,
-                flank_size=flank_size,
-                mhc_class=fallback_mhc_class,
-                sort_by=sort_by,
-                hits=[],
+        if active_obs:
+            plan = self.execution_plan
+            cur_bs = (
+                max(1, int(batch_size))
+                if (batch_size is not None and int(batch_size) > 0)
+                else max(1, int(plan.row_batch_size))
             )
+            eff_collated = plan.use_collated if use_collated is None else bool(use_collated)
 
-        mhc_a_tok_single = self._tokenize(mhc_a_seq, max_len=self._MAX_MHC_INPUT_LEN)
-        mhc_b_tok_single = self._tokenize(mhc_b_seq, max_len=self._MAX_MHC_INPUT_LEN)
+            def evaluate(start: int, end: int) -> dict[str, Any]:
+                chunk_obs = active_obs[start:end]
+                need_receptors = any(ep in _REQUIRES_RECEPTORS for ep in active_ep[start:end])
+                with plan.autocast_context(use_autocast):
+                    if eff_collated:
+                        coll = collate_observations_to_v8_batch(
+                            chunk_obs,
+                            self.model,
+                            compute_receptors=need_receptors,
+                            training=False,
+                            pin_memory=plan.pin_memory,
+                        )
+                        return self.model.forward_collated(
+                            coll, compute_tcell_candidates=need_receptors
+                        )
+                    return self.model.forward_batch(
+                        chunk_obs,
+                        compute_receptors=need_receptors,
+                        compute_tcell_candidates=need_receptors,
+                    )
 
-        hits: List[TiledPresentationHit] = []
-        max_pep_len = max(max_length, 1)
-        for i in range(0, len(tiles), batch_size):
-            batch_tiles = tiles[i : i + batch_size]
-            pep_tok = self.tokenizer.batch_encode(
-                [str(tile["peptide"]) for tile in batch_tiles],
-                max_len=max_pep_len,
-                pad=True,
-            ).to(self.device)
-
-            flank_n_list = [str(tile["flank_n"]) for tile in batch_tiles]
-            flank_c_list = [str(tile["flank_c"]) for tile in batch_tiles]
-            flank_n_tok = None
-            flank_c_tok = None
-            if any(flank_n_list):
-                # Must match the collator: the N-flank's *last* residue is P1
-                # of the N-terminal junction, which is what the excision head
-                # reads. Right-truncating here while training left-truncates
-                # would silently score a different residue at serving time.
-                flank_n_tok = self.tokenizer.batch_encode(
-                    flank_n_list, max_len=self._flank_len, pad=True, truncate="left"
-                ).to(self.device)
-            if any(flank_c_list):
-                flank_c_tok = self.tokenizer.batch_encode(
-                    flank_c_list, max_len=self._flank_len, pad=True
-                ).to(self.device)
-
-            mhc_a_tok = mhc_a_tok_single.expand(pep_tok.shape[0], -1)
-            mhc_b_tok = mhc_b_tok_single.expand(pep_tok.shape[0], -1)
-
-            outputs = self.model(
-                pep_tok=pep_tok,
-                mhc_a_tok=mhc_a_tok,
-                mhc_b_tok=mhc_b_tok,
-                mhc_class=model_class_input,
-                species=species,
-                mhc_species=mhc_species,
-                immune_species=immune_species,
-                species_of_origin=species_of_origin,
-                flank_n_tok=flank_n_tok,
-                flank_c_tok=flank_c_tok,
-                flank_n_is_terminus=torch.tensor(
-                    [int(tile["start"]) == len(str(tile["flank_n"])) for tile in batch_tiles],
-                    device=self.device,
-                ),
-                flank_c_is_terminus=torch.tensor(
-                    [
-                        int(tile["end"]) + len(str(tile["flank_c"])) == seq_len
-                        for tile in batch_tiles
-                    ],
-                    device=self.device,
-                ),
-            )
-
-            if reported_mhc_class is None:
-                inferred_probs = outputs.get("mhc_class_probs")
-                if (
-                    isinstance(inferred_probs, torch.Tensor)
-                    and inferred_probs.ndim == 2
-                    and inferred_probs.shape[-1] == 2
-                ):
-                    reported_mhc_class = self._label_from_class_probs(inferred_probs[0])
-
-            proc_probs = torch.sigmoid(outputs["processing_logit"]).view(-1).tolist()
-            pres_probs = torch.sigmoid(outputs["presentation_logit"]).view(-1).tolist()
-
-            if (
-                "assays" in outputs
-                and isinstance(outputs["assays"], dict)
-                and "KD_nM" in outputs["assays"]
-            ):
-                kd_log10 = outputs["assays"]["KD_nM"].view(-1)
-                bind_probs = [self._binding_prob_from_kd_log10(float(v.item())) for v in kd_log10]
-            else:
-                bind_probs = torch.sigmoid(outputs["binding_logit"]).view(-1).tolist()
-
-            assays_by_name: Dict[str, List[float]] = {}
-            for assay_name, assay_tensor in outputs.get("assays", {}).items():
-                assays_by_name[assay_name] = assay_tensor.view(-1).tolist()
-
-            for idx, tile in enumerate(batch_tiles):
-                assays = {
-                    assay_name: float(values[idx]) for assay_name, values in assays_by_name.items()
+            for start, end, fb in iter_inference_chunks(len(active_obs), cur_bs, evaluate):
+                chunk_pos = active_pos[start:end]
+                chunk_key = active_key[start:end]
+                chunk_ep = active_ep[start:end]
+                vals_by_key = {
+                    k: fb[k].detach().float().cpu().tolist()
+                    for k in (
+                        "primary_mu",
+                        "primary_log_var",
+                        "q1_mu",
+                        "row_log_n_surface",
+                        "row_thermal_log_survival",
+                    )
+                    if k in fb and isinstance(fb[k], torch.Tensor)
                 }
-                hits.append(
-                    TiledPresentationHit(
-                        peptide=str(tile["peptide"]),
-                        start=int(tile["start"]),
-                        end=int(tile["end"]),
-                        flank_n=str(tile["flank_n"]),
-                        flank_c=str(tile["flank_c"]),
-                        processing_prob=float(proc_probs[idx]),
-                        binding_prob=float(bind_probs[idx]),
-                        presentation_prob=float(pres_probs[idx]),
-                        assays=assays,
-                    )
+                tau_c_val = float(
+                    self.model._thermal_melt_tau(
+                        device=torch.device("cpu"), dtype=torch.float32
+                    ).item()
                 )
+                need_reg = any(k == "binding_register" for k in chunk_key)
+                reg_cpu = _extract_reg_info_cpu(fb.get("q0")) if need_reg else None
+                for j, pos in enumerate(chunk_pos):
+                    sample, q = requests[pos]
+                    req_ep = q.endpoint
+                    ep = chunk_ep[j]
+                    meas = q.measurement
+                    unit = V9_OUTPUT_UNITS[ep]
+                    status = "ok"
+                    used = ["peptide"]
+                    if sample.mhc and ep in _REQUIRES_MHC:
+                        used.append("mhc")
+                    if chunk_key[j] == "binding_register":
+                        bc = fb["row_best_q0"][j]
+                        reg_d = (
+                            decode_binding_register(
+                                sample.peptide,
+                                fb.get("q0"),
+                                fb["cand_pair_ids"][bc],
+                                cached_cpu=reg_cpu,
+                            )
+                            if bc >= 0
+                            else None
+                        )
+                        if reg_d is None:
+                            out[pos] = Answer(
+                                observation_id=sample.observation_id,
+                                endpoint=req_ep,
+                                value=None,
+                                unit=unit,
+                                status="unavailable",
+                                issues=("binding_register_unavailable",),
+                                used=tuple(used),
+                                checkpoint=self.checkpoint_id,
+                            )
+                        else:
+                            out[pos] = Answer(
+                                observation_id=sample.observation_id,
+                                endpoint=req_ep,
+                                value=float(reg_d["core_start"]),
+                                unit=unit,
+                                status=status,
+                                used=tuple(used),
+                                checkpoint=self.checkpoint_id,
+                                metadata=reg_d,
+                            )
+                        continue
+                    if chunk_key[j] == "thermal_survival":
+                        temp_q = (
+                            float(meas.temperature_c)
+                            if (
+                                meas.temperature_c is not None
+                                and math.isfinite(float(meas.temperature_c))
+                            )
+                            else 37.0
+                        )
+                        tm_c = float(vals_by_key["primary_mu"][j])
+                        z_t = (tm_c - temp_q) / max(tau_c_val, 1e-3)
+                        z_37 = (tm_c - 37.0) / max(tau_c_val, 1e-3)
+                        # Numerically stable logistic folded fraction S(T) in (0, 1)
+                        s_t = (
+                            1.0 / (1.0 + math.exp(-z_t))
+                            if z_t >= 0.0
+                            else math.exp(z_t) / (1.0 + math.exp(z_t))
+                        )
+                        s_37 = (
+                            1.0 / (1.0 + math.exp(-z_37))
+                            if z_37 >= 0.0
+                            else math.exp(z_37) / (1.0 + math.exp(z_37))
+                        )
+                        rel_37 = (
+                            math.exp(float(vals_by_key["row_thermal_log_survival"][j]))
+                            if "row_thermal_log_survival" in vals_by_key
+                            else (s_t / max(s_37, 1e-12))
+                        )
+                        if meas.temperature_c is not None:
+                            used.append("temperature_c")
+                        out[pos] = Answer(
+                            observation_id=sample.observation_id,
+                            endpoint=req_ep,
+                            value=float(s_t),
+                            unit=unit,
+                            status=status,
+                            used=tuple(used),
+                            checkpoint=self.checkpoint_id,
+                            metadata={
+                                "temperature_c": temp_q,
+                                "tm_c": tm_c,
+                                "tau_c": tau_c_val,
+                                "relative_to_37c": float(rel_37),
+                            },
+                        )
+                        continue
+                    raw_v = float(vals_by_key[chunk_key[j]][j])
+                    lv = (
+                        float(vals_by_key["primary_log_var"][j])
+                        if chunk_key[j] == "primary_mu" and "primary_log_var" in vals_by_key
+                        else None
+                    )
+                    if ep in _REQUIRES_PAIRED_TCR:
+                        used.extend(("tcr_a", "tcr_b"))
+                    if ep == "ion_mobility" and meas.precursor_charge is not None:
+                        used.append("precursor_charge")
+                    if (
+                        ep == "retention_time"
+                        and meas.run_id
+                        and meas.run_id in self._rt_calibrations
+                    ):
+                        sl, ic, cal_u = self._rt_calibrations[meas.run_id]
+                        raw_v = sl * raw_v + ic
+                        unit = cal_u
+                        status = "calibrated"
+                        used.append("run_calibration")
+                    elif (
+                        ep == "ion_mobility"
+                        and meas.run_id
+                        and meas.run_id in self._im_calibrations
+                    ):
+                        sl, ic = self._im_calibrations[meas.run_id]
+                        raw_v = sl * raw_v + ic
+                        status = "calibrated"
+                        used.append("run_calibration")
+                    out[pos] = Answer(
+                        observation_id=sample.observation_id,
+                        endpoint=req_ep,
+                        value=raw_v,
+                        unit=unit,
+                        status=status,
+                        uncertainty_log_var=lv,
+                        used=tuple(used),
+                        checkpoint=self.checkpoint_id,
+                    )
+                del fb
 
-        if sort_by == "binding":
-            hits.sort(key=lambda item: item.binding_prob, reverse=True)
-        elif sort_by == "processing":
-            hits.sort(key=lambda item: item.processing_prob, reverse=True)
-        else:
-            hits.sort(key=lambda item: item.presentation_prob, reverse=True)
+        return [a for a in out if a is not None]
 
-        if top_k > 0:
-            hits = hits[:top_k]
+    def answer(self, sample: Sample, question: Question) -> Answer:
+        return self.batch([(sample, question)])[0]
 
-        return TiledPresentationResult(
-            protein_length=seq_len,
-            total_candidates=len(tiles),
-            min_length=min_length,
-            max_length=max_length,
-            flank_size=flank_size,
-            mhc_class=reported_mhc_class or fallback_mhc_class,
-            sort_by=sort_by,
-            hits=hits,
-        )
+    def predict_register(self, sample: Sample) -> Answer:
+        """Return the predicted binding core, offset, flanks, and candidate distribution."""
+        return self.answer(sample, Question("binding_register"))
 
-    @torch.no_grad()
-    def predict_presentation_multi_allele(
+    def predict_thermostability(
         self,
-        peptide: str,
-        alleles: Optional[List[str]] = None,
-        mhc_sequences: Optional[List[str]] = None,
-        mhc_class: Optional[str] = None,
-        species: Optional[str] = None,
-        mhc_species: Optional[str] = None,
-        immune_species: Optional[str] = None,
-        species_of_origin: Optional[str] = None,
-        require_species_for_class_i_b2m: bool = True,
-    ) -> Dict[str, Any]:
-        """Predict presentation with multiple alleles (MS/EL scenario).
-
-        Uses Noisy-OR aggregation over alleles.
-
-        Args:
-            peptide: Peptide sequence
-            alleles: List of MHC allele names
-            mhc_sequences: List of MHC sequences (alternative)
-            mhc_class: "I" or "II"
-            species: Host species label
-            mhc_species: Optional override for MHC species latent path
-            immune_species: Optional override for host immune-system context
-            species_of_origin: Optional override for peptide source organism latent
-            require_species_for_class_i_b2m: Deprecated compatibility flag. Ignored in
-                groove-half mode.
-
-        Returns:
-            Dict with bag probability and per-allele results
-        """
-        alleles = alleles or []
-        mhc_sequences = mhc_sequences or []
-
-        if not alleles and not mhc_sequences:
-            raise ValueError("Must provide alleles or mhc_sequences")
-
-        # Use alleles or sequences
-        seqs = mhc_sequences if mhc_sequences else [self._get_mhc_sequence(a) for a in alleles]
-
-        per_allele = []
-        probs = []
-
-        for i, seq in enumerate(seqs):
-            allele = alleles[i] if i < len(alleles) else None
-            result = self.predict_presentation(
-                peptide=peptide,
-                allele=allele,
-                mhc_sequence=seq,
-                mhc_class=mhc_class,
-                species=species,
-                mhc_species=mhc_species,
-                immune_species=immune_species,
-                species_of_origin=species_of_origin,
-                require_species_for_class_i_b2m=require_species_for_class_i_b2m,
-            )
-            per_allele.append(
-                {
-                    "allele": allele if allele is not None else f"seq_{i}",
-                    "presentation_prob": result.presentation_prob,
-                }
-            )
-            probs.append(result.presentation_prob)
-
-        # Noisy-OR aggregation
-        probs_tensor = torch.tensor(probs)
-        bag_prob = stable_noisy_or(probs_tensor).item()
-
+        sample: Sample,
+        *,
+        temperatures_c: Sequence[float] = (37.0, 45.0, 55.0, 65.0, 73.0),
+    ) -> dict[str, Any]:
+        """Return pMHC melting temperatures (``tm``, ``td50`` in C) and folded curve ``S(T)``."""
+        reqs: list[tuple[Sample, Question]] = [
+            (sample, Question("tm")),
+            (sample, Question("td50")),
+        ]
+        temps = [float(t) for t in temperatures_c]
+        for t in temps:
+            reqs.append((sample, Question("thermal_survival", Measurement(temperature_c=t))))
+        ans = self.batch(reqs)
         return {
-            "peptide": peptide,
-            "bag_presentation_prob": bag_prob,
-            "per_allele": per_allele,
+            "tm": ans[0],
+            "td50": ans[1],
+            "survival_curve": {t: a for t, a in zip(temps, ans[2:], strict=True)},
         }
 
-    @torch.no_grad()
-    def predict_recognition(
+    def panel(self, sample: Sample, questions: Sequence[Question]) -> dict[str, Answer]:
+        """Key answers by requested spelling, including aliases. Use batch for repeats."""
+        if len({q.endpoint for q in questions}) != len(questions):
+            raise ValueError("Duplicate endpoint in panel. Use batch for repeated measurements.")
+        ans = self.batch([(sample, q) for q in questions])
+        return {q.endpoint: a for q, a in zip(questions, ans, strict=True)}
+
+    def measure(
         self,
-        peptide: str,
-        allele: Optional[str] = None,
-        mhc_sequence: Optional[str] = None,
-        mhc_b_sequence: Optional[str] = None,
-        mhc_class: Optional[str] = None,
-        species: Optional[str] = None,
-        mhc_species: Optional[str] = None,
-        immune_species: Optional[str] = None,
-        species_of_origin: Optional[str] = None,
-        require_species_for_class_i_b2m: bool = True,
-    ) -> RecognitionResult:
-        """Predict repertoire-level recognition and immunogenicity.
+        sample: Sample,
+        *,
+        precursor_charge: int | None = None,
+        run_id: str | None = None,
+        include_detectability: bool = True,
+    ) -> dict[str, Answer]:
+        """Return generalizing instrument readings (RT + IM + optional detectability)."""
+        meas = Measurement(precursor_charge=precursor_charge, run_id=run_id)
+        qs = [Question("retention_time", meas), Question("ion_mobility", meas)]
+        if include_detectability:
+            qs.append(Question("detectability", meas))
+        return self.panel(sample, qs)
 
-        Args:
-            peptide: Peptide sequence
-            allele: MHC allele name
-            mhc_sequence: MHC sequence (alternative)
-            mhc_b_sequence: Class-II beta-chain sequence or allele override
-            mhc_class: "I" or "II"
-            species: Host species label
-            mhc_species: Optional override for MHC species latent path
-            immune_species: Optional override for host immune-system context
-            species_of_origin: Optional override for peptide source organism latent
-            require_species_for_class_i_b2m: Deprecated compatibility flag. Ignored in
-                groove-half mode.
 
-        Returns:
-            RecognitionResult with probabilities
-        """
-        explicit_mhc_class = normalize_mhc_class(mhc_class)
-        class_for_chain_resolution = explicit_mhc_class or self._infer_mhc_class(allele)
-        model_class_input = explicit_mhc_class
+# Backward-compatibility alias
+PrestoV9Unified = PrestoPredictor
 
-        mhc_a_seq, mhc_b_seq = self._resolve_mhc_pair_sequences(
-            allele=allele,
-            mhc_sequence=mhc_sequence,
-            mhc_b_sequence=mhc_b_sequence,
-            mhc_class=class_for_chain_resolution,
-            species=species or immune_species or mhc_species,
-            require_species_for_class_i_b2m=require_species_for_class_i_b2m,
-        )
-
-        pep_tok = self._tokenize(peptide, max_len=max(50, len(peptide), 1))
-        mhc_a_tok = self._tokenize(mhc_a_seq, max_len=self._MAX_MHC_INPUT_LEN)
-        mhc_b_tok = self._tokenize(mhc_b_seq, max_len=self._MAX_MHC_INPUT_LEN)
-
-        outputs = self.model(
-            pep_tok=pep_tok,
-            mhc_a_tok=mhc_a_tok,
-            mhc_b_tok=mhc_b_tok,
-            mhc_class=model_class_input,
-            species=species,
-            mhc_species=mhc_species,
-            immune_species=immune_species,
-            species_of_origin=species_of_origin,
-        )
-        reported_mhc_class = explicit_mhc_class or class_for_chain_resolution
-        return RecognitionResult(
-            peptide=peptide,
-            mhc_class=reported_mhc_class,
-            presentation_prob=float(torch.sigmoid(outputs["presentation_logit"]).item()),
-            recognition_prob=float(torch.sigmoid(outputs["recognition_repertoire_logit"]).item()),
-            immunogenicity_prob=float(torch.sigmoid(outputs["immunogenicity_logit"]).item()),
-        )
-
-    @torch.no_grad()
-    def embed_pmhc(
-        self,
-        peptide: str,
-        allele: Optional[str] = None,
-        mhc_sequence: Optional[str] = None,
-        mhc_b_sequence: Optional[str] = None,
-        mhc_class: Optional[str] = None,
-        species: Optional[str] = None,
-        mhc_species: Optional[str] = None,
-        immune_species: Optional[str] = None,
-        species_of_origin: Optional[str] = None,
-        require_species_for_class_i_b2m: bool = True,
-    ) -> torch.Tensor:
-        """Get pMHC embedding.
-
-        Args:
-            peptide: Peptide sequence
-            allele: MHC allele name
-            mhc_sequence: MHC sequence
-            mhc_b_sequence: Class-II beta-chain sequence or allele override
-            mhc_class: "I" or "II"
-            species: Host species label
-            mhc_species: Optional override for MHC species latent path
-            immune_species: Optional override for host immune-system context
-            species_of_origin: Optional override for peptide source organism latent
-            require_species_for_class_i_b2m: Deprecated compatibility flag. Ignored in
-                groove-half mode.
-
-        Returns:
-            Embedding tensor (1, d_model)
-        """
-        mhc_class = normalize_mhc_class(mhc_class) or self._infer_mhc_class(allele)
-        mhc_a_seq, mhc_b_seq = self._resolve_mhc_pair_sequences(
-            allele=allele,
-            mhc_sequence=mhc_sequence,
-            mhc_b_sequence=mhc_b_sequence,
-            mhc_class=mhc_class,
-            species=species or immune_species or mhc_species,
-            require_species_for_class_i_b2m=require_species_for_class_i_b2m,
-        )
-
-        pep_tok = self._tokenize(peptide, max_len=max(50, len(peptide), 1))
-        mhc_a_tok = self._tokenize(mhc_a_seq, max_len=self._MAX_MHC_INPUT_LEN)
-        mhc_b_tok = self._tokenize(mhc_b_seq, max_len=self._MAX_MHC_INPUT_LEN)
-
-        outputs = self.model(
-            pep_tok=pep_tok,
-            mhc_a_tok=mhc_a_tok,
-            mhc_b_tok=mhc_b_tok,
-            mhc_class=mhc_class,
-            species=species,
-            mhc_species=mhc_species,
-            immune_species=immune_species,
-            species_of_origin=species_of_origin,
-        )
-        return outputs["pmhc_vec"]
+__all__ = [
+    "Answer",
+    "CellState",
+    "Measurement",
+    "PrestoPredictor",
+    "PrestoV9Unified",
+    "Question",
+    "Sample",
+    "V9_ENDPOINT_ALIASES",
+    "V9_OUTPUT_UNITS",
+    "resolve_v9_endpoint",
+]

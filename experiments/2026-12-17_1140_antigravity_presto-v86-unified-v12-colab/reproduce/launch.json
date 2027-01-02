@@ -1,0 +1,12 @@
+{
+  "experiment_id": "2026-12-17_1140_antigravity_presto-v86-unified-v12-colab",
+  "agent": "antigravity",
+  "git_branch": "feat/unified-hitlist-v12-corpus",
+  "git_commit": "b1aa81d2",
+  "architecture_frozen": "Presto V8.6 (ff0e064a): distinct (z_bind, z_mhc)-coupled binding & stability heads + antiparallel core_groove_contact + zero-sidecar BLOSUM62/entropy/ridge structural init + dedicated_ms_encoder + detach_q5_upstream + Protected-Core FAMO",
+  "unified_corpus_dir": "presto-checkpoints:/2026-12-17_presto-v12-unified",
+  "hitlist_bundle": "2026-12-17T00-22-52Z (hitlist v12 / 2.155.0)",
+  "test_accessed": false,
+  "use_thymic_tolerance": false,
+  "command": "PRESTO_GPU=A100 bash experiments/2026-12-17_1140_antigravity_presto-v86-unified-v12-colab/reproduce/launch.sh 42 3000"
+}

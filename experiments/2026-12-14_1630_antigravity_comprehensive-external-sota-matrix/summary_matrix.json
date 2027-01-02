@@ -1,0 +1,659 @@
+{
+  "test_accessed": false,
+  "cohorts": {
+    "ic50_I_exact": {
+      "n": 169,
+      "MHCflurry25_Pres": {
+        "spearman": 0.6987,
+        "cov": 1.0,
+        "auroc_500nm": 0.9228
+      },
+      "MHCflurry25_BA_neglog10": {
+        "spearman": 0.7794,
+        "cov": 1.0,
+        "auroc_500nm": 0.9142
+      },
+      "MHCflurry25_Proc": {
+        "spearman": 0.2581,
+        "cov": 1.0,
+        "auroc_500nm": 0.7797
+      },
+      "NetMHCpan42_EL": {
+        "spearman": 0.5833,
+        "cov": 1.0,
+        "auroc_500nm": 0.9336
+      },
+      "NetMHCpan42_EL_rank": {
+        "spearman": 0.5714,
+        "cov": 1.0,
+        "auroc_500nm": 0.9361
+      },
+      "NetMHCpan42_BA": {
+        "spearman": 0.7584,
+        "cov": 1.0,
+        "auroc_500nm": 0.8607
+      },
+      "NetMHCstabpan_10": {
+        "spearman": 0.5201,
+        "cov": 1.0,
+        "auroc_500nm": 0.7476
+      },
+      "MixMHCpred": {
+        "spearman": 0.4552,
+        "cov": 1.0,
+        "auroc_500nm": 0.8566
+      },
+      "BigMHC_EL": {
+        "spearman": 0.3829,
+        "cov": 1.0,
+        "auroc_500nm": 0.7281
+      },
+      "BigMHC_IM": {
+        "spearman": 0.3534,
+        "cov": 1.0,
+        "auroc_500nm": 0.6759
+      }
+    },
+    "ic50_I_all": {
+      "n": 344,
+      "MHCflurry25_Pres": {
+        "spearman": 0.8634,
+        "cov": 1.0,
+        "auroc_500nm": 0.9894
+      },
+      "MHCflurry25_BA_neglog10": {
+        "spearman": 0.8776,
+        "cov": 1.0,
+        "auroc_500nm": 0.987
+      },
+      "MHCflurry25_Proc": {
+        "spearman": 0.4715,
+        "cov": 1.0,
+        "auroc_500nm": 0.7935
+      },
+      "NetMHCpan42_EL": {
+        "spearman": 0.8529,
+        "cov": 1.0,
+        "auroc_500nm": 0.9908
+      },
+      "NetMHCpan42_EL_rank": {
+        "spearman": 0.8515,
+        "cov": 1.0,
+        "auroc_500nm": 0.9912
+      },
+      "NetMHCpan42_BA": {
+        "spearman": 0.8864,
+        "cov": 1.0,
+        "auroc_500nm": 0.9782
+      },
+      "NetMHCstabpan_10": {
+        "spearman": 0.8414,
+        "cov": 1.0,
+        "auroc_500nm": 0.9558
+      },
+      "MixMHCpred": {
+        "spearman": 0.8088,
+        "cov": 1.0,
+        "auroc_500nm": 0.967
+      },
+      "BigMHC_EL": {
+        "spearman": 0.7566,
+        "cov": 1.0,
+        "auroc_500nm": 0.9124
+      },
+      "BigMHC_IM": {
+        "spearman": 0.5963,
+        "cov": 1.0,
+        "auroc_500nm": 0.7918
+      }
+    },
+    "ic50_II_exact": {
+      "n": 1170,
+      "NetMHCIIpan43_EL": {
+        "spearman": 0.4059,
+        "cov": 1.0,
+        "auroc_500nm": 0.7074
+      },
+      "NetMHCIIpan43_EL_rank": {
+        "spearman": 0.4437,
+        "cov": 1.0,
+        "auroc_500nm": 0.7233
+      },
+      "NetMHCIIpan43_BA": {
+        "spearman": 0.7779,
+        "cov": 1.0,
+        "auroc_500nm": 0.9015
+      },
+      "MixMHC2pred": {
+        "spearman": 0.3926,
+        "cov": 0.658,
+        "auroc_500nm": 0.6861
+      }
+    },
+    "stability_HL74_I": {
+      "n": 74,
+      "MHCflurry25_Pres": {
+        "spearman": 0.4192,
+        "cov": 1.0
+      },
+      "MHCflurry25_BA_neglog10": {
+        "spearman": 0.3682,
+        "cov": 1.0
+      },
+      "MHCflurry25_Proc": {
+        "spearman": 0.2891,
+        "cov": 1.0
+      },
+      "NetMHCpan42_EL": {
+        "spearman": 0.3648,
+        "cov": 1.0
+      },
+      "NetMHCpan42_EL_rank": {
+        "spearman": 0.3402,
+        "cov": 1.0
+      },
+      "NetMHCpan42_BA": {
+        "spearman": 0.398,
+        "cov": 1.0
+      },
+      "NetMHCstabpan_10": {
+        "spearman": 0.3423,
+        "cov": 1.0
+      },
+      "MixMHCpred": {
+        "spearman": 0.3588,
+        "cov": 0.973
+      },
+      "BigMHC_EL": {
+        "spearman": 0.4967,
+        "cov": 1.0
+      },
+      "BigMHC_IM": {
+        "spearman": 0.4304,
+        "cov": 1.0
+      }
+    },
+    "stability_I_fluor": {
+      "n": 39,
+      "MHCflurry25_Pres": {
+        "spearman": 0.5871,
+        "cov": 1.0
+      },
+      "MHCflurry25_BA_neglog10": {
+        "spearman": 0.5836,
+        "cov": 1.0
+      },
+      "MHCflurry25_Proc": {
+        "spearman": 0.247,
+        "cov": 1.0
+      },
+      "NetMHCpan42_EL": {
+        "spearman": 0.5507,
+        "cov": 1.0
+      },
+      "NetMHCpan42_EL_rank": {
+        "spearman": 0.5265,
+        "cov": 1.0
+      },
+      "NetMHCpan42_BA": {
+        "spearman": 0.6649,
+        "cov": 1.0
+      },
+      "NetMHCstabpan_10": {
+        "spearman": 0.5677,
+        "cov": 1.0
+      },
+      "MixMHCpred": {
+        "spearman": 0.5633,
+        "cov": 1.0
+      },
+      "BigMHC_EL": {
+        "spearman": 0.6707,
+        "cov": 1.0
+      },
+      "BigMHC_IM": {
+        "spearman": 0.4867,
+        "cov": 1.0
+      }
+    },
+    "stability_I_radio": {
+      "n": 35,
+      "MHCflurry25_Pres": {
+        "spearman": 0.0673,
+        "cov": 1.0
+      },
+      "MHCflurry25_BA_neglog10": {
+        "spearman": 0.0537,
+        "cov": 1.0
+      },
+      "MHCflurry25_Proc": {
+        "spearman": 0.0036,
+        "cov": 1.0
+      },
+      "NetMHCpan42_EL": {
+        "spearman": 0.0579,
+        "cov": 1.0
+      },
+      "NetMHCpan42_EL_rank": {
+        "spearman": 0.0464,
+        "cov": 1.0
+      },
+      "NetMHCpan42_BA": {
+        "spearman": 0.0603,
+        "cov": 1.0
+      },
+      "NetMHCstabpan_10": {
+        "spearman": -0.0189,
+        "cov": 1.0
+      },
+      "MixMHCpred": {
+        "spearman": 0.1098,
+        "cov": 0.943
+      },
+      "BigMHC_EL": {
+        "spearman": 0.1195,
+        "cov": 1.0
+      },
+      "BigMHC_IM": {
+        "spearman": 0.2779,
+        "cov": 1.0
+      }
+    },
+    "stability_HL74_canonical_within_det": {
+      "n": 74,
+      "MHCflurry25_Pres": {
+        "within_det_spearman": 0.3412,
+        "I_fluor_sp": 0.5871,
+        "I_radio_sp": 0.0673,
+        "cov": 1.0
+      },
+      "MHCflurry25_BA_neglog10": {
+        "within_det_spearman": 0.333,
+        "I_fluor_sp": 0.5836,
+        "I_radio_sp": 0.0537,
+        "cov": 1.0
+      },
+      "MHCflurry25_Proc": {
+        "within_det_spearman": 0.1319,
+        "I_fluor_sp": 0.247,
+        "I_radio_sp": 0.0036,
+        "cov": 1.0
+      },
+      "NetMHCpan42_EL": {
+        "within_det_spearman": 0.3176,
+        "I_fluor_sp": 0.5507,
+        "I_radio_sp": 0.0579,
+        "cov": 1.0
+      },
+      "NetMHCpan42_EL_rank": {
+        "within_det_spearman": 0.2994,
+        "I_fluor_sp": 0.5265,
+        "I_radio_sp": 0.0464,
+        "cov": 1.0
+      },
+      "NetMHCpan42_BA": {
+        "within_det_spearman": 0.3789,
+        "I_fluor_sp": 0.6649,
+        "I_radio_sp": 0.0603,
+        "cov": 1.0
+      },
+      "NetMHCstabpan_10": {
+        "within_det_spearman": 0.2903,
+        "I_fluor_sp": 0.5677,
+        "I_radio_sp": -0.0189,
+        "cov": 1.0
+      },
+      "MixMHCpred": {
+        "within_det_spearman": 0.3554,
+        "I_fluor_sp": 0.5633,
+        "I_radio_sp": 0.1098,
+        "cov": 0.973
+      },
+      "BigMHC_EL": {
+        "within_det_spearman": 0.41,
+        "I_fluor_sp": 0.6707,
+        "I_radio_sp": 0.1195,
+        "cov": 1.0
+      },
+      "BigMHC_IM": {
+        "within_det_spearman": 0.3879,
+        "I_fluor_sp": 0.4867,
+        "I_radio_sp": 0.2779,
+        "cov": 1.0
+      }
+    },
+    "stability_II_clean": {
+      "n": 28,
+      "NetMHCIIpan43_EL": {
+        "spearman": 0.4023,
+        "cov": 1.0
+      },
+      "NetMHCIIpan43_EL_rank": {
+        "spearman": 0.3837,
+        "cov": 1.0
+      },
+      "NetMHCIIpan43_BA": {
+        "spearman": 0.5413,
+        "cov": 1.0
+      }
+    },
+    "part_b_I_1_99": {
+      "n_alleles": 10,
+      "MHCflurry25_Pres": {
+        "macro_ppv_1_99": 0.4692,
+        "n_alleles_scored": 10,
+        "pos_cov": 1.0
+      },
+      "MHCflurry25_BA_neglog10": {
+        "macro_ppv_1_99": 0.4659,
+        "n_alleles_scored": 10,
+        "pos_cov": 1.0
+      },
+      "MHCflurry25_Proc": {
+        "macro_ppv_1_99": 0.0978,
+        "n_alleles_scored": 10,
+        "pos_cov": 1.0
+      },
+      "NetMHCpan42_EL": {
+        "macro_ppv_1_99": 0.5162,
+        "n_alleles_scored": 10,
+        "pos_cov": 1.0
+      },
+      "NetMHCpan42_EL_rank": {
+        "macro_ppv_1_99": 0.5162,
+        "n_alleles_scored": 10,
+        "pos_cov": 1.0
+      },
+      "NetMHCpan42_BA": {
+        "macro_ppv_1_99": 0.4088,
+        "n_alleles_scored": 10,
+        "pos_cov": 1.0
+      },
+      "NetMHCstabpan_10": {
+        "macro_ppv_1_99": 0.3031,
+        "n_alleles_scored": 10,
+        "pos_cov": 1.0
+      },
+      "MixMHCpred": {
+        "macro_ppv_1_99": 0.3745,
+        "n_alleles_scored": 10,
+        "pos_cov": 1.0
+      },
+      "BigMHC_EL": {
+        "macro_ppv_1_99": 0.555,
+        "n_alleles_scored": 10,
+        "pos_cov": 1.0
+      },
+      "BigMHC_IM": {
+        "macro_ppv_1_99": 0.4081,
+        "n_alleles_scored": 10,
+        "pos_cov": 1.0
+      }
+    },
+    "part_b_II_1_99": {
+      "n_alleles": 8
+    },
+    "tcell_CD8": {
+      "n": 6005,
+      "MHCflurry25_Pres": {
+        "pooled_auroc": 0.6518,
+        "within_study_auroc": 0.6517,
+        "cov": 1.0
+      },
+      "MHCflurry25_BA_neglog10": {
+        "pooled_auroc": 0.6406,
+        "within_study_auroc": 0.6549,
+        "cov": 1.0
+      },
+      "MHCflurry25_Proc": {
+        "pooled_auroc": 0.5973,
+        "within_study_auroc": 0.5539,
+        "cov": 1.0
+      },
+      "NetMHCpan42_EL": {
+        "pooled_auroc": 0.6502,
+        "within_study_auroc": 0.6379,
+        "cov": 0.983
+      },
+      "NetMHCpan42_EL_rank": {
+        "pooled_auroc": 0.6428,
+        "within_study_auroc": 0.6328,
+        "cov": 0.983
+      },
+      "NetMHCpan42_BA": {
+        "pooled_auroc": 0.6409,
+        "within_study_auroc": 0.6505,
+        "cov": 0.983
+      },
+      "NetMHCstabpan_10": {
+        "pooled_auroc": 0.6202,
+        "within_study_auroc": 0.6481,
+        "cov": 0.98
+      },
+      "MixMHCpred": {
+        "pooled_auroc": 0.6411,
+        "within_study_auroc": 0.6273,
+        "cov": 0.956
+      },
+      "BigMHC_EL": {
+        "pooled_auroc": 0.6318,
+        "within_study_auroc": 0.6091,
+        "cov": 1.0
+      },
+      "BigMHC_IM": {
+        "pooled_auroc": 0.7013,
+        "within_study_auroc": 0.6886,
+        "cov": 1.0
+      }
+    },
+    "tcell_CD4": {
+      "n": 1432,
+      "NetMHCIIpan43_EL": {
+        "pooled_auroc": 0.6524,
+        "within_study_auroc": 0.6135,
+        "cov": 1.0
+      },
+      "NetMHCIIpan43_EL_rank": {
+        "pooled_auroc": 0.643,
+        "within_study_auroc": 0.6187,
+        "cov": 1.0
+      },
+      "NetMHCIIpan43_BA": {
+        "pooled_auroc": 0.6077,
+        "within_study_auroc": 0.6502,
+        "cov": 1.0
+      },
+      "MixMHC2pred": {
+        "pooled_auroc": 0.5042,
+        "within_study_auroc": 0.5348,
+        "cov": 0.47
+      }
+    },
+    "q1_direct_processing": {
+      "deeptap_2023_tap_classification__none": {
+        "n": 185,
+        "MHCflurry25_Proc": {
+          "auroc": 0.6242,
+          "auprc": 0.7579,
+          "cov": 1.0
+        },
+        "Pepsickle": {
+          "auroc": 0.5,
+          "auprc": 0.6973,
+          "cov": 1.0
+        },
+        "DeepTAP": {
+          "auroc": 0.9343,
+          "auprc": 0.9744,
+          "cov": 0.989
+        }
+      },
+      "invitrospi_2023_proteasome__immunoproteasome_20s": {
+        "n": 82,
+        "MHCflurry25_Proc": {
+          "auroc": 0.6669,
+          "auprc": 0.6789,
+          "cov": 0.854
+        },
+        "Pepsickle": {
+          "auroc": 0.655,
+          "auprc": 0.6586,
+          "cov": 1.0
+        },
+        "NetCleave_I": {
+          "auroc": 0.6512,
+          "auprc": 0.6708,
+          "cov": 0.841
+        },
+        "NetCleave_II": {
+          "auroc": 0.4468,
+          "auprc": 0.512,
+          "cov": 0.841
+        },
+        "DeepTAP": {
+          "auroc": 0.407,
+          "auprc": 0.5365,
+          "cov": 0.537
+        },
+        "ITCellCleavage_CatS": {
+          "auroc": 0.2844,
+          "auprc": 0.4189,
+          "cov": 1.0
+        }
+      },
+      "invitrospi_2023_proteasome__proteasome_20s": {
+        "n": 3378,
+        "MHCflurry25_Proc": {
+          "auroc": 0.617,
+          "auprc": 0.5799,
+          "cov": 0.812
+        },
+        "Pepsickle": {
+          "auroc": 0.6,
+          "auprc": 0.5936,
+          "cov": 1.0
+        },
+        "NetCleave_I": {
+          "auroc": 0.5933,
+          "auprc": 0.6141,
+          "cov": 0.782
+        },
+        "NetCleave_II": {
+          "auroc": 0.5094,
+          "auprc": 0.5092,
+          "cov": 0.782
+        },
+        "DeepTAP": {
+          "auroc": 0.5319,
+          "auprc": 0.5174,
+          "cov": 0.543
+        },
+        "ITCellCleavage_CatS": {
+          "auroc": 0.5065,
+          "auprc": 0.5033,
+          "cov": 1.0
+        }
+      },
+      "merops_2022_endolysosomal_proteases__cathepsin_l": {
+        "n": 4200,
+        "MHCflurry25_Proc": {
+          "auroc": 0.4873,
+          "auprc": 0.4894,
+          "cov": 0.572
+        },
+        "Pepsickle": {
+          "auroc": 0.4855,
+          "auprc": 0.4807,
+          "cov": 1.0
+        },
+        "NetCleave_I": {
+          "auroc": 0.3902,
+          "auprc": 0.4287,
+          "cov": 0.996
+        },
+        "NetCleave_II": {
+          "auroc": 0.5916,
+          "auprc": 0.5673,
+          "cov": 0.996
+        },
+        "DeepTAP": {
+          "auroc": 0.5139,
+          "auprc": 0.5092,
+          "cov": 0.572
+        },
+        "ITCellCleavage_CatS": {
+          "auroc": 0.6123,
+          "auprc": 0.5895,
+          "cov": 1.0
+        }
+      },
+      "merops_2022_endolysosomal_proteases__cathepsin_s": {
+        "n": 1426,
+        "MHCflurry25_Proc": {
+          "auroc": 0.5117,
+          "auprc": 0.5113,
+          "cov": 0.574
+        },
+        "Pepsickle": {
+          "auroc": 0.5076,
+          "auprc": 0.4867,
+          "cov": 1.0
+        },
+        "NetCleave_I": {
+          "auroc": 0.3104,
+          "auprc": 0.386,
+          "cov": 0.999
+        },
+        "NetCleave_II": {
+          "auroc": 0.5852,
+          "auprc": 0.5636,
+          "cov": 0.999
+        },
+        "DeepTAP": {
+          "auroc": 0.5368,
+          "auprc": 0.521,
+          "cov": 0.574
+        },
+        "ITCellCleavage_CatS": {
+          "auroc": 0.7147,
+          "auprc": 0.6991,
+          "cov": 1.0
+        }
+      },
+      "soh2024_digestion__proteasome_20s": {
+        "n": 3000,
+        "MHCflurry25_Proc": {
+          "auroc": 0.7135,
+          "auprc": 0.665,
+          "cov": 0.647
+        },
+        "Pepsickle": {
+          "auroc": 0.5102,
+          "auprc": 0.5389,
+          "cov": 1.0
+        },
+        "NetCleave_I": {
+          "auroc": 0.5308,
+          "auprc": 0.5418,
+          "cov": 0.974
+        },
+        "NetCleave_II": {
+          "auroc": 0.4818,
+          "auprc": 0.4801,
+          "cov": 0.974
+        },
+        "DeepTAP": {
+          "auroc": 0.5408,
+          "auprc": 0.5266,
+          "cov": 0.567
+        },
+        "ITCellCleavage_CatS": {
+          "auroc": 0.5209,
+          "auprc": 0.5049,
+          "cov": 1.0
+        }
+      }
+    }
+  },
+  "elapsed_sec": 250.5
+}

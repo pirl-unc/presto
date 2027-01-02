@@ -1,0 +1,14 @@
+{
+  "namespace": "2026-12-28_0907_codex_longer-register-comparison/2adcba4d8464",
+  "calls": {
+    "G1": "fc-01MAYKJXMFK9E5VRREAZ9D56GC",
+    "G3": "fc-01MAYKJY4RDJNX4ZP44B98JSMK"
+  },
+  "timeout": 27000,
+  "startup_timeout": 900,
+  "rate": 0.0015099199999999999,
+  "gpu": "H100!",
+  "max_containers": 1,
+  "estimated_compute_usd": 84.253536,
+  "app_id": "ap-OgHMYnwV10zaRbDzwIV0IO"
+}

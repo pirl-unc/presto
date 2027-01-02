@@ -1,91 +1,61 @@
 # CLI
 
-The Presto CLI uses subcommands for data, training, prediction, evaluation, and weight management.
+The installed `presto` CLI exposes one authoritative training command backed directly
+by `presto.training.train_config.TrainConfig`.
 
-## Data
-
-```bash
-python -m presto data list
-python -m presto data download --dataset iedb_mhc_ligand --agree-iedb-terms
-python -m presto data process --datadir ./data --outdir ./data/processed
-python -m presto data merge --datadir ./data
-python -m presto data mhc-index mouse-overlay --datadir ./data
-python -m presto data mhc-index refresh --datadir ./data --download-missing
-```
-
-`data merge` defaults:
-- writes `./data/merged_deduped.tsv`,
-- does not write per-assay CSVs unless requested.
-- prints per-file/per-source/per-assay load counts and dedup retention stats (with `tqdm` progress bars).
-
-Useful flags:
-- `--per-assay-csv`: enable per-assay CSV exports,
-- `--assay-outdir <dir>`: choose per-assay CSV output directory (used with `--per-assay-csv`),
-- `--types binding tcell tcr`: restrict merged record types,
-- `--quiet`: suppress verbose merge progress/stats,
-- `--json`: emit machine-readable merge statistics.
-
-`data mhc-index mouse-overlay`:
-- builds `./data/ipd_mhc/mouse_uniprot_overlay.csv` and `.fasta`,
-- uses IMGT mouse MHC nomenclature for gene targets and UniProt for protein sequences,
-- records explicit provenance (`imgt_source_url`, `uniprot_gene_query`, `uniprot_accession`, `uniprot_record_url`, `allele_derivation_rule`),
-- then run `data mhc-index refresh` to include overlay sequences in `mhc_index.csv`.
-
-## Training
-
-Canonical production path:
+## Supported commands
 
 ```bash
-python -m presto train unified --data-dir ./data --epochs 5 --checkpoint presto.pt
+presto --version
+presto --help
+presto train --help
 ```
 
-Unified training defaults:
-- reads merged input from `./data/merged_deduped.tsv` (required by default),
-- uses balanced mini-batches (`--balanced-batches`) across assay/source/label/allele/synthetic strata,
-- uses `tqdm` with running loss + samples/sec.
+### Local preflight (zero compute launched)
 
-Optional synthetic path:
+Verify a Hitlist v20+ release (`manifest.json` checksums & declared files), split
+protection, and resolved model/training configuration locally:
 
 ```bash
-python -m presto train synthetic --epochs 5 --batch_size 16 --checkpoint presto.pt
+presto train \
+  --hitlist-export-dir /path/to/hitlist/v20 \
+  --size-preset M \
+  --steps 1000 \
+  --comparison-panels none \
+  --preflight
 ```
 
-## Prediction
+### Training
 
 ```bash
-python -m presto predict presentation \
-  --checkpoint presto.pt \
-  --peptide SIINFEKL \
-  --allele HLA-A*02:01
-
-python -m presto predict tile \
-  --checkpoint presto.pt \
-  --protein-sequence MPEPSLLQHLIGLQWERTY \
-  --allele HLA-A*02:01 \
-  --min-length 8 \
-  --max-length 11
+presto train \
+  --hitlist-export-dir /path/to/hitlist/v20 \
+  --run-name my_v20_run \
+  --size-preset M \
+  --steps 1000 \
+  --seed 42 \
+  --comparison-panels none \
+  --backend local
 ```
 
-`predict recognition` reports repertoire-level recognition and immunogenicity.
-It does not accept a TCR sequence or perform receptor-specific matching.
+Key options:
+- `--size-preset {XS,S,M,L,XL}`: resolves through the single `PrestoConfig.preset()` factory.
+- `--comparison-panels {none,auto,historical}` (or comma-separated subset such as
+  `part_b,affinity`): separates standalone Hitlist v20 inputs from optional external
+  historical comparison bundles.
+- `--protected-embargo-file PATH`: optional label-free class-separated embargo sidecar
+  (always enforced even when `--comparison-panels none`).
+- `--backend {auto,local,remote}`: chooses in-process training (`local`) vs `runplz`/Modal
+  dispatch (`remote`).
+- `--resume-from PATH` / `--warm-start-from PATH`: verified full continuation vs explicit
+  weights-only warm start.
 
-`predict presentation` accepts `--flank-n-is-terminus` and
-`--flank-c-is-terminus` for observed protein boundaries, including short flanks
-that reach a protein end. Omit these for genuinely unknown context. Protein
-tiling derives the flags from its supplied complete sequence and coordinates.
-The full role-specific biological context API remains pending; see the
-[model I/O contract](model_io_contract.md) for actual inputs, output units and
-the difference between implemented and desired behavior.
+Retired flags (such as `--q0-arch`, `--use-wave10-shards`, `--use-wave11-shards`,
+`--balanced-wave11-phys`, `--manifest`, `--run-dir`) are rejected with an error before
+any backend dispatch.
 
-## Evaluation
+## Python-only operations
 
-```bash
-python -m presto evaluate synthetic --checkpoint presto.pt
-```
-
-## Weights
-
-```bash
-python -m presto weights list --registry ./weights.json
-python -m presto weights download --name foundation-v1 --registry ./weights.json
-```
+Model inference (`PrestoPredictor.from_checkpoint`) and custom offline benchmark
+scoring are Python-only APIs; there are no `presto data`, `presto evaluate`, or
+`presto predict` CLI subcommands. See [the current workflow](current_workflow.md).

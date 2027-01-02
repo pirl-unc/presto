@@ -1,0 +1,33 @@
+{
+  "binding_sha256": "b58a9cdbc808b2c1c5339172ae9189cc405de9f3aa91fd8560a7f060d701eb4d",
+  "I": {
+    "counts": {
+      "total": 150,
+      "any_ptm": 0,
+      "mixed": 123,
+      "same_reference": 27,
+      "also_same_method": 27,
+      "also_same_metadata": 27
+    },
+    "references": {
+      "http://www.iedb.org/reference/1000994": 18,
+      "http://www.iedb.org/reference/1022551": 6,
+      "http://www.iedb.org/reference/1000425": 3
+    }
+  },
+  "II": {
+    "counts": {
+      "total": 254,
+      "any_ptm": 0,
+      "same_reference": 112,
+      "also_same_method": 112,
+      "also_same_metadata": 112,
+      "mixed": 142
+    },
+    "references": {
+      "http://www.iedb.org/reference/1019527": 75,
+      "http://www.iedb.org/reference/1013511": 36,
+      "http://www.iedb.org/reference/1022590": 1
+    }
+  }
+}

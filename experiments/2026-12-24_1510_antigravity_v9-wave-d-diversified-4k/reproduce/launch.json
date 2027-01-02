@@ -1,0 +1,60 @@
+{
+  "experiment_id": "2026-12-24_1510_antigravity_v9-wave-d-diversified-4k",
+  "tracking_issue": "https://github.com/pirl-unc/presto/issues/223",
+  "agent": "antigravity",
+  "git_commit": "f12f685c",
+  "hardware": {
+    "provider": "modal",
+    "requested_gpu": "H100!",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+    "env": {
+      "MODAL_IMAGE_BUILDER_VERSION": "2025.06",
+      "PRESTO_MODAL_GPU": "H100!",
+      "PRESTO_GPU": "H100!"
+    }
+  },
+  "dataset": {
+    "unified_corpus_dir": "2026-12-20_presto-v13-unified",
+    "hitlist_version": "2.172.0",
+    "mhcseqs_version": "2.63.0",
+    "test_accessed": false
+  },
+  "tier": "tier2_detailed_4000",
+  "arms": {
+    "D1": {
+      "run_name": "D1_mean6_c1_enzyme_4k_s42",
+      "modal_app_id": "ap-IgVqIxbctvcvwdYLjzQKwe",
+      "call_id": "fc-01MAMZHDJVE0VM7GAF82Z8KDF3",
+      "remote_path": "/runplz/d7b7ccdb19034881bed4170a1000c278",
+      "volume_dir": "/runplz/d7b7ccdb19034881bed4170a1000c278/D1_mean6_c1_enzyme_4k_s42__M_5.3M__s42__cd93587e"
+    },
+    "D2": {
+      "run_name": "D2_ic50i_c3_unified_famo_4k_s42",
+      "modal_app_id": "ap-3nf30tpJS6mb7E1fN3Ahpg",
+      "call_id": "fc-01MAMZRA83MFQRJQ78ZRCWR04Z",
+      "remote_path": "/runplz/31687b0ec349484a878d09c26f85de0e",
+      "volume_dir": "/runplz/31687b0ec349484a878d09c26f85de0e/D2_ic50i_c3_unified_famo_4k_s42__M_5.3M__s42__8552285b"
+    },
+    "D3": {
+      "run_name": "D3_ic50ii_c1_qdiff_fluor_4k_s42",
+      "modal_app_id": "ap-utcks6fWCYBtT0npznpO7S",
+      "call_id": "fc-01MAMZYGPKGM6SYCRJW8A86A6G",
+      "remote_path": "/runplz/716ebef28b974eb8aabf29fff7ed1a01",
+      "volume_dir": "/runplz/716ebef28b974eb8aabf29fff7ed1a01/D3_ic50ii_c1_qdiff_fluor_4k_s42__M_5.3M__s42__2620e714"
+    },
+    "D4": {
+      "run_name": "D4_stab_c2_thermo_hl_4k_s42",
+      "modal_app_id": "ap-m2cotQ2dviBL2rambM9a9W",
+      "call_id": "fc-01MAN04Z9TTP5ZSMHNV0X6BEGC",
+      "remote_path": "/runplz/765fa23b7d4c488f8366a8c84b56584b",
+      "volume_dir": "/runplz/765fa23b7d4c488f8366a8c84b56584b/D4_stab_c2_thermo_hl_4k_s42__M_5.3M__s42__89298ed0"
+    },
+    "D5": {
+      "run_name": "D5_cd8_c4_recog_anchor_4k_s42",
+      "modal_app_id": "ap-v3GoojgYcURHCvEW5MdGje",
+      "call_id": "fc-01MAN0B6WJAANRDRAN9YPGZQTP",
+      "remote_path": "/runplz/ea7eb7a8ac0b46b9aa33d91da7788974",
+      "volume_dir": "/runplz/ea7eb7a8ac0b46b9aa33d91da7788974/D5_cd8_c4_recog_anchor_4k_s42__M_5.3M__s42__26bcb81e"
+    }
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "r4_counts": {
+    "primary_positive": 24576,
+    "primary_other": 0,
+    "whole_protein_disjoint": 46572,
+    "parent_length_proteome": 87033,
+    "unified_length_proteome": 63003,
+    "other_elution_rows": 3472,
+    "hard_mined_proteome": 49152,
+    "same_protein_fallback": 2580
+  },
+  "first_step_seconds": 289.947079196,
+  "steps_2_24": {
+    "steps": [
+      2,
+      24
+    ],
+    "mean_seconds": 54.24057738834786,
+    "median_seconds": 49.14030220100017,
+    "total_seconds": 1247.5332799320008,
+    "extrapolated_trainer_hours": 44.77860999949162
+  },
+  "native_profile": {
+    "samples": 220,
+    "compiling": 192,
+    "cudnn_attention_forward": 84,
+    "cudnn_attention_backward": 108
+  },
+  "r5_backend": "ScaledDotProductFlashAttentionBackward0",
+  "r5_fp32_reference_relative_l2": {
+    "output": 0.0019796350970864296,
+    "dq": 0.0029186904430389404,
+    "dk": 0.002840507309883833,
+    "dv": 0.002665087813511491
+  },
+  "test_accessed": false
+}

@@ -1,0 +1,49 @@
+{
+  "experiment_id": "2026-12-17_2230_antigravity_presto-v87-class2-dense-scan-and-io-fixes",
+  "date": "2026-12-17",
+  "agent": "antigravity",
+  "status": "ready_to_launch",
+  "git_branch": "feat/unified-hitlist-v12-corpus",
+  "runner": "scripts/runplz_presto_v6.py",
+  "unified_corpus_dir": "2026-12-17_presto-v12-unified",
+  "test_accessed": false,
+  "use_thymic_tolerance": false,
+  "defaults": {
+    "backend": "colab",
+    "gpu": "L4",
+    "size_preset": "M_5.3M",
+    "steps": 3000,
+    "eval_every_steps": 250,
+    "batch_size_l4": 256,
+    "lr_l4": 0.00035,
+    "batch_size_a100_h100": 512,
+    "lr_a100_h100": 0.00045
+  },
+  "v87_upgrades": {
+    "tier1_general_io": [
+      "hydrate_grooves_on_same_chain_in_ensure_4domain_mhc",
+      "parse_prefixed_interventions_with_signed_overexpression_plus_6_ensembl110_proteins",
+      "pres_wt_delta_bound=2.0_and_pres_residual_l2_weight=0.02",
+      "exogenous_delivery_preserve_q1_intrinsic_zero_endog_gate",
+      "fix_tcr_infonce_on_tcell_response_plus_tcr_paired_batch_size=48",
+      "enrich_tcell_observation_context_and_align_protocol_vocab",
+      "hydrate_nk_coreceptor_on_pmhc_quantity_nk_rows",
+      "anchor_sparse_tm_to_td50_C_and_koff_to_ln2_over_60_half_life"
+    ],
+    "tier2_class2_and_stability": [
+      "use_dense_shift_scan=true_w0_in_6_to_10",
+      "groove_conditioned_contact=true",
+      "class_balanced_50_50_groove_slot_entropy",
+      "same_locus_class2_allele_swap_min_chain_id_lt_0.94",
+      "k_hard_cls2_max=2_and_class2_parent_length_fraction=1.0",
+      "monoallelic_cls2_warmup_frac=0.35",
+      "enzyme_contrast_weight=0.15_pure_q1",
+      "sqrt_stratified_stability_sampling_fixes_2row_bucket_takeover"
+    ]
+  },
+  "upstream_hitlist_issues": [
+    "pirl-unc/hitlist#1615",
+    "pirl-unc/hitlist#1616",
+    "pirl-unc/hitlist#1617"
+  ]
+}

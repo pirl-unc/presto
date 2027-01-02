@@ -1,0 +1,61 @@
+{
+  "experiment_id": "2026-12-23_2000_antigravity_v9-pure-em-register-and-lean-encoder",
+  "date": "2026-12-23",
+  "agent": "antigravity",
+  "git_branch": "feat/v9-generalizing-v13",
+  "git_commit": "ded5a595",
+  "hardware": {
+    "provider": "modal",
+    "requested_gpu": "H100!",
+    "observed_gpu": "NVIDIA H100 80GB HBM3 (79.19 GB)",
+    "image": "pytorch/pytorch:2.9.1-cuda12.8-cudnn9-runtime"
+  },
+  "dataset_contract": {
+    "unified_corpus_dir": "2026-12-20_presto-v13-unified",
+    "hitlist_version": "2.172.0",
+    "mhcseqs_version": "2.63.0",
+    "track": "100% pure wet-lab (zero external teachers)",
+    "groove_grid_modes": [
+      "groove_core (72aa, P1-P2)",
+      "binding_groove (87aa) + q5_tcr_kir_rim (13aa) (P3-P4)"
+    ],
+    "test_accessed": false
+  },
+  "arms": {
+    "P1": {
+      "run_name": "P1_em_boltz_core72_s42",
+      "app_id": "ap-GudqYO6lusEyNLPh0hlh5h",
+      "remote_path": "/runplz/b49d90f4886748229579ef320811dd66",
+      "presto_run_id": "P1_em_boltz_core72_s42__M_5.3M__s42__e7a95498",
+      "params": 11725249,
+      "delta": "R5 + boltzmann_em_energy=True"
+    },
+    "P2": {
+      "run_name": "P2_em_boltz_pinned_ent_s42",
+      "app_id": "ap-8aLiQS19naroFT5oaounZn",
+      "remote_path": "/runplz/ce53e3cc28f4444184f17ddb628eb5e5",
+      "presto_run_id": "P2_em_boltz_pinned_ent_s42__M_5.3M__s42__f4113f7a",
+      "params": 11725249,
+      "delta": "P1 + binder_reg_entropy_weight=0.025 (start_frac=0.35)"
+    },
+    "P3": {
+      "run_name": "P3_em_boltz_bg87_rim13_s42",
+      "app_id": "ap-NonApplZAbP0E9ych6LPQy",
+      "remote_path": "/runplz/a3f664aa37e34d33bbeab281955c15be",
+      "presto_run_id": "P3_em_boltz_bg87_rim13_s42__M_5.3M__s42__ed9bd494",
+      "params": 12309749,
+      "delta": "P1 + binding_groove (87aa) + q5_tcr_kir_rim (13aa)"
+    },
+    "P4": {
+      "run_name": "P4_lean_encoder_bg87_s42",
+      "app_id": "ap-CsArjHHYqv9YY5CYTdV8Cx",
+      "remote_path": "/runplz/7f6a484c5bd44eb28afd62c2dfc9e4b9",
+      "presto_run_id": "P4_lean_encoder_bg87_s42__M_5.3M__s42__16f30812",
+      "params": 10340885,
+      "delta": "P3 + use_lean_aligned_encoder=True (-1,968,864 params)"
+    }
+  },
+  "steps": 1500,
+  "batch_size": 512,
+  "seed": 42
+}

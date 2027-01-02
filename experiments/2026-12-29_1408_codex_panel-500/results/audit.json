@@ -1,0 +1,68 @@
+{
+  "block": 50,
+  "dispersed": {
+    "multiset": "7d8ab08c81761ac53091d32bfc11bc6aeac0c4684ac9c2e4aaf745432a367013",
+    "sequence": "b34a35a344e5e14f2157820da919d2c92e620aa882a5ebbd20e921e53ac110d8",
+    "unique_call": 3495,
+    "unique_exact": 5241
+  },
+  "draws": {
+    "I": {
+      "draws": 6000,
+      "draws_by_detector": {
+        "fluorescence": 14,
+        "radioactivity": 5986
+      },
+      "max_reuse": 50,
+      "unique_peptides": 1724,
+      "unique_rows": 2881
+    },
+    "II": {
+      "draws": 6000,
+      "draws_by_detector": {
+        "fluorescence": 2271,
+        "radioactivity": 3729
+      },
+      "max_reuse": 18,
+      "unique_peptides": 937,
+      "unique_rows": 2360
+    },
+    "array": {
+      "draws": 4000,
+      "draws_by_detector": {
+        "unknown": 4000
+      },
+      "max_reuse": 4,
+      "unique_peptides": 1609,
+      "unique_rows": 3495
+    }
+  },
+  "grouped": {
+    "multiset": "7d8ab08c81761ac53091d32bfc11bc6aeac0c4684ac9c2e4aaf745432a367013",
+    "sequence": "bacf34a09d4fd5c5514e39c4df0288fedf565d68aef7c35a9ac0cdbc1e0954ee",
+    "unique_call": 3495,
+    "unique_exact": 5241
+  },
+  "inputs": "9487eff4495f9b5027dad0706b83d20dc1fd92a85d2e3681fa337502b0e79a9a",
+  "shared_validation_8mers": 0,
+  "validation": {
+    "filtered_II": {
+      "families": 98,
+      "largest_family": 37,
+      "studies": 12,
+      "unique_cells": 674
+    },
+    "historical_I": {
+      "families": 56,
+      "largest_family": 13,
+      "studies": 2,
+      "unique_cells": 169
+    },
+    "historical_II": {
+      "families": 21,
+      "largest_family": 520,
+      "studies": 2,
+      "unique_cells": 1158
+    }
+  }
+}

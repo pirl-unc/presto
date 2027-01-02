@@ -1,0 +1,198 @@
+{
+  "deposit": {
+    "array_mentions": {
+      "19864486": 459,
+      "32903714": 418890,
+      "36979478": 345
+    },
+    "iedb": [
+      "http://www.iedb.org/reference/1039679"
+    ],
+    "matched_rows": 418890,
+    "pmids_scanned": 2062,
+    "quantitative_values": 0
+  },
+  "g1_mask_check": {
+    "any_shared8": 97,
+    "exact": 0,
+    "positive": 8162,
+    "retained": 418308
+  },
+  "osterbye": {
+    "0101": {
+      "multiplicity": {
+        "3": 63794,
+        "6": 4
+      },
+      "negative_one": 22,
+      "spots": 191406,
+      "unique": 63798,
+      "zero": 0
+    },
+    "0301": {
+      "multiplicity": {
+        "3": 63794,
+        "6": 4
+      },
+      "negative_one": 6,
+      "spots": 191406,
+      "unique": 63798,
+      "zero": 3
+    },
+    "exact_shared": 9010,
+    "osterbye_with_shared_IL_13mer": 9011,
+    "osterbye_with_shared_IL_8mer": 10553,
+    "osterbye_with_shared_IL_9mer": 9988
+  },
+  "panels": {
+    "pmhc:iedb:19864486:purified MHC/direct/fluorescence:II:Homo sapiens::resolved": {
+      "assay_detector": "fluorescence_or_luminescence",
+      "assay_mechanism": "direct_biophysical_binding",
+      "assay_preparation": "purified",
+      "peptides": 153,
+      "pmid": 19864486,
+      "positive": 70,
+      "rows": 459,
+      "rows_and_positive": {
+        "HLA-DRA*01:01/HLA-DRB1*01:01": [
+          153,
+          20
+        ],
+        "HLA-DRA*01:01/HLA-DRB1*04:01": [
+          153,
+          35
+        ],
+        "HLA-DRA*01:01/HLA-DRB1*15:01": [
+          153,
+          15
+        ]
+      },
+      "sample_id": 6754,
+      "sample_key": "pmhc:iedb:19864486:purified MHC/direct/fluorescence:II:Homo sapiens::resolved"
+    },
+    "pmhc:iedb:32903714:High throughput multiplexed assay:II:Homo sapiens::resolved": {
+      "assay_detector": "unknown",
+      "assay_mechanism": "unknown",
+      "assay_preparation": "unknown",
+      "peptides": 69815,
+      "pmid": 32903714,
+      "positive": 8167,
+      "rows": 418890,
+      "rows_and_positive": {
+        "HLA-DRA*01:01/HLA-DRB1*01:03": [
+          69815,
+          1390
+        ],
+        "HLA-DRA*01:01/HLA-DRB1*03:01": [
+          69815,
+          1384
+        ],
+        "HLA-DRA*01:01/HLA-DRB1*13:01": [
+          69815,
+          1387
+        ],
+        "HLA-DRA*01:01/HLA-DRB1*13:02": [
+          69815,
+          1242
+        ],
+        "HLA-DRA*01:01/HLA-DRB1*15:01": [
+          69815,
+          1375
+        ],
+        "HLA-DRA*01:01/HLA-DRB1*15:02": [
+          69815,
+          1389
+        ]
+      },
+      "sample_id": 6991,
+      "sample_key": "pmhc:iedb:32903714:High throughput multiplexed assay:II:Homo sapiens::resolved"
+    },
+    "pmhc:iedb:33705522:High throughput multiplexed assay:II:Homo sapiens::resolved": {
+      "assay_detector": "unknown",
+      "assay_mechanism": "unknown",
+      "assay_preparation": "unknown",
+      "peptides": 8212,
+      "pmid": 33705522,
+      "positive": 12154,
+      "rows": 12154,
+      "rows_and_positive": {
+        "HLA-DRA*01:01/HLA-DRB1*04:01": [
+          7419,
+          7419
+        ],
+        "HLA-DRA*01:01/HLA-DRB1*04:02": [
+          4735,
+          4735
+        ]
+      },
+      "sample_id": 6727,
+      "sample_key": "pmhc:iedb:33705522:High throughput multiplexed assay:II:Homo sapiens::resolved"
+    },
+    "pmhc:iedb:35486722:High throughput multiplexed assay:II:Homo sapiens::resolved": {
+      "assay_detector": "unknown",
+      "assay_mechanism": "unknown",
+      "assay_preparation": "unknown",
+      "peptides": 9798,
+      "pmid": 35486722,
+      "positive": 5703,
+      "rows": 37159,
+      "rows_and_positive": {
+        "HLA-DPA1*02:02/HLA-DPB1*05:01": [
+          1563,
+          259
+        ],
+        "HLA-DQA1*03:01/HLA-DQB1*03:02": [
+          1258,
+          189
+        ],
+        "HLA-DRA*01:01/HLA-DRB1*04:01": [
+          425,
+          65
+        ],
+        "HLA-DRA*01:01/HLA-DRB1*04:04": [
+          9788,
+          1471
+        ],
+        "HLA-DRA*01:01/HLA-DRB1*07:01": [
+          9797,
+          1485
+        ],
+        "HLA-DRA*01:01/HLA-DRB1*08:03": [
+          1949,
+          320
+        ],
+        "HLA-DRA*01:01/HLA-DRB1*11:01": [
+          633,
+          96
+        ],
+        "HLA-DRA*01:01/HLA-DRB1*14:05": [
+          1949,
+          333
+        ],
+        "HLA-DRA*01:01/HLA-DRB1*15:01": [
+          9797,
+          1485
+        ]
+      },
+      "sample_id": 6553,
+      "sample_key": "pmhc:iedb:35486722:High throughput multiplexed assay:II:Homo sapiens::resolved"
+    },
+    "pmhc:iedb:36979478:High throughput multiplexed assay:I:Homo sapiens::resolved": {
+      "assay_detector": "unknown",
+      "assay_mechanism": "unknown",
+      "assay_preparation": "unknown",
+      "peptides": 345,
+      "pmid": 36979478,
+      "positive": 198,
+      "rows": 345,
+      "rows_and_positive": {
+        "HLA-A*02:01": [
+          345,
+          198
+        ]
+      },
+      "sample_id": 4868,
+      "sample_key": "pmhc:iedb:36979478:High throughput multiplexed assay:I:Homo sapiens::resolved"
+    }
+  }
+}

@@ -1,0 +1,55 @@
+{
+  "experiment_id": "2026-12-15_1615_antigravity_presto-v84-poly-grid-h100",
+  "date": "2026-12-15",
+  "agent": "antigravity",
+  "branch": "feat/v6-unified-causal-presto",
+  "parent_commit": "3100df2d",
+  "test_accessed": false,
+  "use_thymic_tolerance": false,
+  "requested_modal_gpu": "H100!",
+  "env": {
+    "PRESTO_BACKEND": "modal",
+    "PRESTO_GPU": "H100!",
+    "PRESTO_MODAL_GPU": "H100!",
+    "PRESTO_MOUNT_VOLUME": "1",
+    "MODAL_IMAGE_BUILDER_VERSION": "2025.06"
+  },
+  "architecture": {
+    "model": "PrestoV8",
+    "q0_arch": "poly_grid",
+    "interaction_mode": "add_proj",
+    "readout_mode": "split_linear",
+    "core_kernels": [3, 5, 7],
+    "n_grid_per_chain": 32,
+    "n_q0_layers": 2,
+    "groove_term_gate_mlp": true,
+    "calibrated_prior_bias": {
+      "dissociation_constant": 2.7,
+      "half_life": 1.5,
+      "koff": -3.5,
+      "kon": 5.0
+    },
+    "pres_phys_anchor": "unsaturated_boltzmann_linear_kd_plus_logsigmoid_q1",
+    "param_groups": "build_v8_param_groups(q0_lr_mult=1.5, scalar_lr_mult=4.0, wd_zero_norms_biases_scalars_embs)"
+  },
+  "arms": {
+    "v84_poly_grid_M": {
+      "size_preset": "M_5.3M",
+      "pool_cap_mode": "uniform_450k",
+      "steps": 4000,
+      "batch_size": 256,
+      "lr": 0.00035,
+      "warmup_steps": 200,
+      "outputs_dir": "modal_runs/2026-12-15_presto-v84_poly_grid_M_4k_h100"
+    },
+    "v84_poly_grid_L": {
+      "size_preset": "L_15M",
+      "pool_cap_mode": "full_corpus",
+      "steps": 6000,
+      "batch_size": 256,
+      "lr": 0.00025,
+      "warmup_steps": 300,
+      "outputs_dir": "modal_runs/2026-12-15_presto-v84_poly_grid_L_6k_h100"
+    }
+  }
+}

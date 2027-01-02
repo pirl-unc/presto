@@ -1,0 +1,816 @@
+{
+  "hardware": {
+    "requested_gpu": "H100!",
+    "observed_gpu": "NVIDIA H100 80GB HBM3",
+    "vram_gb": 79.19
+  },
+  "dataset": {
+    "elut_ii_rows": 200000,
+    "elut_ii_11_14mer": 53419,
+    "nested_masked_rows": 10109,
+    "nested_sister_pairs": 4589,
+    "pdb_crystal_rows": 151
+  },
+  "arms": {
+    "G_geom_attn_base": {
+      "params": 6332274,
+      "ms_per_step": 2495.9,
+      "evals": {
+        "step_250": {
+          "ic50_ii_sp": 0.2074,
+          "ic50_ii_pct": 26.7,
+          "part_b_ii": {
+            "phys": 0.0083,
+            "pres": 0.05,
+            "ms": 0.05
+          },
+          "part_b_ii_pres_pct": 11.5,
+          "part_b_ii_phys_pct": 1.9,
+          "ic50_i_sp": 0.3084,
+          "ic50_i_canon_sp": 0.1458,
+          "ic50_i_rad_sp": 0.3515,
+          "ic50_i_rad_pct": 45.1,
+          "part_b_i": {
+            "phys": 0.0156,
+            "pres": 0.0433,
+            "ms": 0.0686
+          },
+          "part_b_i_pres_pct": 7.8,
+          "part_b_i_phys_pct": 2.8,
+          "hl74_sp": 0.1082,
+          "hl74_pct_bigmhc": 26.4,
+          "hl74_pct_nmpstab": 37.3,
+          "geom_audit": {
+            "clsI_mean_kappa_n": 0.629,
+            "clsI_mean_kappa_c": 0.577,
+            "clsI_mean_w0": 8.55,
+            "clsI_mean_gamma_short": 0.272,
+            "clsI_mean_gamma_long": 0.19,
+            "clsI_mean_bulge_flex": 0.456,
+            "clsII_mean_kappa_n": 0.667,
+            "clsII_mean_kappa_c": 0.527,
+            "clsII_mean_w0": 8.585,
+            "clsII_mean_gamma_short": 0.248,
+            "clsII_mean_gamma_long": 0.177,
+            "clsII_mean_bulge_flex": 0.436,
+            "by_probe_tag": {
+              "I_9mer": {
+                "span": 8.0,
+                "n_pfr": 0.0,
+                "c_pfr": 0.0,
+                "bulge_excess": 0.0
+              },
+              "I_12mer": {
+                "span": 9.818,
+                "n_pfr": 0.38,
+                "c_pfr": 0.801,
+                "bulge_excess": 1.268
+              },
+              "II_15mer": {
+                "span": 11.178,
+                "n_pfr": 1.16,
+                "c_pfr": 1.662,
+                "bulge_excess": 2.593
+              },
+              "II_20mer": {
+                "span": 13.388,
+                "n_pfr": 2.086,
+                "c_pfr": 3.527,
+                "bulge_excess": 4.803
+              }
+            },
+            "per_allele": {
+              "HLA-A*02:01": {
+                "kappa_n": 0.652,
+                "kappa_c": 0.547,
+                "w0": 8.504,
+                "gamma_long": 0.186,
+                "bulge_center": 0.5
+              },
+              "HLA-B*51:01": {
+                "kappa_n": 0.628,
+                "kappa_c": 0.577,
+                "w0": 8.569,
+                "gamma_long": 0.189,
+                "bulge_center": 0.499
+              },
+              "HLA-B*40:02": {
+                "kappa_n": 0.624,
+                "kappa_c": 0.578,
+                "w0": 8.557,
+                "gamma_long": 0.189,
+                "bulge_center": 0.5
+              },
+              "HLA-A*11:01": {
+                "kappa_n": 0.629,
+                "kappa_c": 0.577,
+                "w0": 8.521,
+                "gamma_long": 0.19,
+                "bulge_center": 0.498
+              },
+              "HLA-B*27:05": {
+                "kappa_n": 0.616,
+                "kappa_c": 0.588,
+                "w0": 8.581,
+                "gamma_long": 0.196,
+                "bulge_center": 0.502
+              },
+              "HLA-B*13:01": {
+                "kappa_n": 0.626,
+                "kappa_c": 0.583,
+                "w0": 8.562,
+                "gamma_long": 0.19,
+                "bulge_center": 0.5
+              },
+              "HLA-B*57:01": {
+                "kappa_n": 0.633,
+                "kappa_c": 0.585,
+                "w0": 8.59,
+                "gamma_long": 0.189,
+                "bulge_center": 0.5
+              },
+              "HLA-A*33:01": {
+                "kappa_n": 0.634,
+                "kappa_c": 0.569,
+                "w0": 8.523,
+                "gamma_long": 0.188,
+                "bulge_center": 0.499
+              },
+              "HLA-C*08:02": {
+                "kappa_n": 0.603,
+                "kappa_c": 0.604,
+                "w0": 8.535,
+                "gamma_long": 0.2,
+                "bulge_center": 0.498
+              },
+              "HLA-A*01:01": {
+                "kappa_n": 0.644,
+                "kappa_c": 0.562,
+                "w0": 8.562,
+                "gamma_long": 0.185,
+                "bulge_center": 0.501
+              },
+              "HLA-DRB1*01:02": {
+                "kappa_n": 0.669,
+                "kappa_c": 0.527,
+                "w0": 8.59,
+                "gamma_long": 0.176,
+                "bulge_center": 0.504
+              },
+              "HLA-DPA1*02:01/DPB1*11:01": {
+                "kappa_n": 0.646,
+                "kappa_c": 0.538,
+                "w0": 8.598,
+                "gamma_long": 0.178,
+                "bulge_center": 0.506
+              },
+              "HLA-DRB1*12:01": {
+                "kappa_n": 0.675,
+                "kappa_c": 0.522,
+                "w0": 8.583,
+                "gamma_long": 0.175,
+                "bulge_center": 0.502
+              },
+              "HLA-DQA1*02:01/DQB1*02:02": {
+                "kappa_n": 0.661,
+                "kappa_c": 0.527,
+                "w0": 8.583,
+                "gamma_long": 0.177,
+                "bulge_center": 0.503
+              },
+              "HLA-DRB4*01:03": {
+                "kappa_n": 0.659,
+                "kappa_c": 0.53,
+                "w0": 8.605,
+                "gamma_long": 0.178,
+                "bulge_center": 0.506
+              },
+              "HLA-DRB1*04:01": {
+                "kappa_n": 0.69,
+                "kappa_c": 0.519,
+                "w0": 8.55,
+                "gamma_long": 0.175,
+                "bulge_center": 0.5
+              },
+              "HLA-DRB3*02:02": {
+                "kappa_n": 0.684,
+                "kappa_c": 0.52,
+                "w0": 8.571,
+                "gamma_long": 0.177,
+                "bulge_center": 0.5
+              },
+              "HLA-DPA1*02:01/DPB1*01:01": {
+                "kappa_n": 0.653,
+                "kappa_c": 0.534,
+                "w0": 8.598,
+                "gamma_long": 0.178,
+                "bulge_center": 0.505
+              }
+            }
+          },
+          "asI_tail20": 1.4515,
+          "asII_tail20": 1.3731,
+          "loss_elut": 0.5862,
+          "elapsed_s": 628.2
+        },
+        "step_500": {
+          "ic50_ii_sp": 0.3395,
+          "ic50_ii_pct": 43.6,
+          "part_b_ii": {
+            "phys": 0.0167,
+            "pres": 0.1083,
+            "ms": 0.0917
+          },
+          "part_b_ii_pres_pct": 25.0,
+          "part_b_ii_phys_pct": 3.9,
+          "ic50_i_sp": 0.4996,
+          "ic50_i_canon_sp": 0.3385,
+          "ic50_i_rad_sp": 0.4298,
+          "ic50_i_rad_pct": 55.1,
+          "part_b_i": {
+            "phys": 0.1138,
+            "pres": 0.1749,
+            "ms": 0.1546
+          },
+          "part_b_i_pres_pct": 31.5,
+          "part_b_i_phys_pct": 20.5,
+          "hl74_sp": 0.2132,
+          "hl74_pct_bigmhc": 52.0,
+          "hl74_pct_nmpstab": 73.4,
+          "geom_audit": {
+            "clsI_mean_kappa_n": 0.625,
+            "clsI_mean_kappa_c": 0.503,
+            "clsI_mean_w0": 9.688,
+            "clsI_mean_gamma_short": 0.259,
+            "clsI_mean_gamma_long": 0.106,
+            "clsI_mean_bulge_flex": 0.441,
+            "clsII_mean_kappa_n": 0.637,
+            "clsII_mean_kappa_c": 0.402,
+            "clsII_mean_w0": 9.863,
+            "clsII_mean_gamma_short": 0.168,
+            "clsII_mean_gamma_long": 0.092,
+            "clsII_mean_bulge_flex": 0.354,
+            "by_probe_tag": {
+              "I_9mer": {
+                "span": 8.0,
+                "n_pfr": 0.0,
+                "c_pfr": 0.0,
+                "bulge_excess": 0.0
+              },
+              "I_12mer": {
+                "span": 10.593,
+                "n_pfr": 0.222,
+                "c_pfr": 0.185,
+                "bulge_excess": 0.906
+              },
+              "II_15mer": {
+                "span": 11.811,
+                "n_pfr": 1.707,
+                "c_pfr": 0.482,
+                "bulge_excess": 1.948
+              },
+              "II_20mer": {
+                "span": 13.828,
+                "n_pfr": 2.767,
+                "c_pfr": 2.404,
+                "bulge_excess": 3.965
+              }
+            },
+            "per_allele": {
+              "HLA-A*02:01": {
+                "kappa_n": 0.652,
+                "kappa_c": 0.442,
+                "w0": 9.817,
+                "gamma_long": 0.096,
+                "bulge_center": 0.401
+              },
+              "HLA-B*51:01": {
+                "kappa_n": 0.63,
+                "kappa_c": 0.497,
+                "w0": 9.697,
+                "gamma_long": 0.103,
+                "bulge_center": 0.417
+              },
+              "HLA-B*40:02": {
+                "kappa_n": 0.63,
+                "kappa_c": 0.487,
+                "w0": 9.723,
+                "gamma_long": 0.103,
+                "bulge_center": 0.414
+              },
+              "HLA-A*11:01": {
+                "kappa_n": 0.632,
+                "kappa_c": 0.503,
+                "w0": 9.654,
+                "gamma_long": 0.106,
+                "bulge_center": 0.415
+              },
+              "HLA-B*27:05": {
+                "kappa_n": 0.582,
+                "kappa_c": 0.567,
+                "w0": 9.567,
+                "gamma_long": 0.121,
+                "bulge_center": 0.435
+              },
+              "HLA-B*13:01": {
+                "kappa_n": 0.625,
+                "kappa_c": 0.506,
+                "w0": 9.697,
+                "gamma_long": 0.106,
+                "bulge_center": 0.419
+              },
+              "HLA-B*57:01": {
+                "kappa_n": 0.631,
+                "kappa_c": 0.5,
+                "w0": 9.783,
+                "gamma_long": 0.1,
+                "bulge_center": 0.415
+              },
+              "HLA-A*33:01": {
+                "kappa_n": 0.636,
+                "kappa_c": 0.489,
+                "w0": 9.689,
+                "gamma_long": 0.103,
+                "bulge_center": 0.414
+              },
+              "HLA-C*08:02": {
+                "kappa_n": 0.586,
+                "kappa_c": 0.585,
+                "w0": 9.379,
+                "gamma_long": 0.131,
+                "bulge_center": 0.437
+              },
+              "HLA-A*01:01": {
+                "kappa_n": 0.646,
+                "kappa_c": 0.455,
+                "w0": 9.868,
+                "gamma_long": 0.094,
+                "bulge_center": 0.404
+              },
+              "HLA-DRB1*01:02": {
+                "kappa_n": 0.62,
+                "kappa_c": 0.405,
+                "w0": 9.943,
+                "gamma_long": 0.09,
+                "bulge_center": 0.398
+              },
+              "HLA-DPA1*02:01/DPB1*11:01": {
+                "kappa_n": 0.634,
+                "kappa_c": 0.415,
+                "w0": 9.783,
+                "gamma_long": 0.096,
+                "bulge_center": 0.403
+              },
+              "HLA-DRB1*12:01": {
+                "kappa_n": 0.634,
+                "kappa_c": 0.393,
+                "w0": 9.91,
+                "gamma_long": 0.09,
+                "bulge_center": 0.392
+              },
+              "HLA-DQA1*02:01/DQB1*02:02": {
+                "kappa_n": 0.64,
+                "kappa_c": 0.41,
+                "w0": 9.758,
+                "gamma_long": 0.096,
+                "bulge_center": 0.401
+              },
+              "HLA-DRB4*01:03": {
+                "kappa_n": 0.637,
+                "kappa_c": 0.406,
+                "w0": 9.851,
+                "gamma_long": 0.092,
+                "bulge_center": 0.398
+              },
+              "HLA-DRB1*04:01": {
+                "kappa_n": 0.649,
+                "kappa_c": 0.387,
+                "w0": 9.918,
+                "gamma_long": 0.088,
+                "bulge_center": 0.386
+              },
+              "HLA-DRB3*02:02": {
+                "kappa_n": 0.643,
+                "kappa_c": 0.392,
+                "w0": 9.918,
+                "gamma_long": 0.089,
+                "bulge_center": 0.388
+              },
+              "HLA-DPA1*02:01/DPB1*01:01": {
+                "kappa_n": 0.639,
+                "kappa_c": 0.409,
+                "w0": 9.826,
+                "gamma_long": 0.093,
+                "bulge_center": 0.399
+              }
+            }
+          },
+          "asI_tail20": 0.913,
+          "asII_tail20": 0.9301,
+          "loss_elut": 0.5683,
+          "elapsed_s": 1247.9
+        }
+      }
+    },
+    "H_geom_attn_bootstrap": {
+      "params": 6332274,
+      "ms_per_step": 2825.2,
+      "evals": {
+        "step_250": {
+          "ic50_ii_sp": 0.1658,
+          "ic50_ii_pct": 21.3,
+          "part_b_ii": {
+            "phys": 0.0083,
+            "pres": 0.075,
+            "ms": 0.0333
+          },
+          "part_b_ii_pres_pct": 17.3,
+          "part_b_ii_phys_pct": 1.9,
+          "ic50_i_sp": 0.4659,
+          "ic50_i_canon_sp": -0.0562,
+          "ic50_i_rad_sp": 0.1135,
+          "ic50_i_rad_pct": 14.6,
+          "part_b_i": {
+            "phys": 0.0167,
+            "pres": 0.0766,
+            "ms": 0.09
+          },
+          "part_b_i_pres_pct": 13.8,
+          "part_b_i_phys_pct": 3.0,
+          "hl74_sp": 0.0833,
+          "hl74_pct_bigmhc": 20.3,
+          "hl74_pct_nmpstab": 28.7,
+          "geom_audit": {
+            "clsI_mean_kappa_n": 0.522,
+            "clsI_mean_kappa_c": 0.307,
+            "clsI_mean_w0": 6.633,
+            "clsI_mean_gamma_short": 0.116,
+            "clsI_mean_gamma_long": 0.314,
+            "clsI_mean_bulge_flex": 0.432,
+            "clsII_mean_kappa_n": 0.53,
+            "clsII_mean_kappa_c": 0.233,
+            "clsII_mean_w0": 5.229,
+            "clsII_mean_gamma_short": 0.072,
+            "clsII_mean_gamma_long": 0.444,
+            "clsII_mean_bulge_flex": 0.347,
+            "by_probe_tag": {
+              "I_9mer": {
+                "span": 6.762,
+                "n_pfr": 1.027,
+                "c_pfr": 0.211,
+                "bulge_excess": 0.164
+              },
+              "I_12mer": {
+                "span": 7.546,
+                "n_pfr": 1.741,
+                "c_pfr": 1.714,
+                "bulge_excess": 0.913
+              },
+              "II_15mer": {
+                "span": 7.739,
+                "n_pfr": 4.012,
+                "c_pfr": 2.249,
+                "bulge_excess": 2.51
+              },
+              "II_20mer": {
+                "span": 8.976,
+                "n_pfr": 5.178,
+                "c_pfr": 4.846,
+                "bulge_excess": 3.748
+              }
+            },
+            "per_allele": {
+              "HLA-A*02:01": {
+                "kappa_n": 0.537,
+                "kappa_c": 0.291,
+                "w0": 6.191,
+                "gamma_long": 0.342,
+                "bulge_center": 0.477
+              },
+              "HLA-B*51:01": {
+                "kappa_n": 0.519,
+                "kappa_c": 0.319,
+                "w0": 6.789,
+                "gamma_long": 0.297,
+                "bulge_center": 0.48
+              },
+              "HLA-B*40:02": {
+                "kappa_n": 0.524,
+                "kappa_c": 0.322,
+                "w0": 6.702,
+                "gamma_long": 0.299,
+                "bulge_center": 0.481
+              },
+              "HLA-A*11:01": {
+                "kappa_n": 0.526,
+                "kappa_c": 0.311,
+                "w0": 6.63,
+                "gamma_long": 0.311,
+                "bulge_center": 0.479
+              },
+              "HLA-B*27:05": {
+                "kappa_n": 0.515,
+                "kappa_c": 0.283,
+                "w0": 6.522,
+                "gamma_long": 0.339,
+                "bulge_center": 0.478
+              },
+              "HLA-B*13:01": {
+                "kappa_n": 0.521,
+                "kappa_c": 0.323,
+                "w0": 6.858,
+                "gamma_long": 0.297,
+                "bulge_center": 0.481
+              },
+              "HLA-B*57:01": {
+                "kappa_n": 0.521,
+                "kappa_c": 0.319,
+                "w0": 6.808,
+                "gamma_long": 0.299,
+                "bulge_center": 0.479
+              },
+              "HLA-A*33:01": {
+                "kappa_n": 0.526,
+                "kappa_c": 0.307,
+                "w0": 6.513,
+                "gamma_long": 0.319,
+                "bulge_center": 0.478
+              },
+              "HLA-C*08:02": {
+                "kappa_n": 0.507,
+                "kappa_c": 0.297,
+                "w0": 6.909,
+                "gamma_long": 0.313,
+                "bulge_center": 0.479
+              },
+              "HLA-A*01:01": {
+                "kappa_n": 0.53,
+                "kappa_c": 0.303,
+                "w0": 6.407,
+                "gamma_long": 0.325,
+                "bulge_center": 0.478
+              },
+              "HLA-DRB1*01:02": {
+                "kappa_n": 0.527,
+                "kappa_c": 0.233,
+                "w0": 5.173,
+                "gamma_long": 0.445,
+                "bulge_center": 0.476
+              },
+              "HLA-DPA1*02:01/DPB1*11:01": {
+                "kappa_n": 0.528,
+                "kappa_c": 0.243,
+                "w0": 5.351,
+                "gamma_long": 0.423,
+                "bulge_center": 0.479
+              },
+              "HLA-DRB1*12:01": {
+                "kappa_n": 0.53,
+                "kappa_c": 0.227,
+                "w0": 5.121,
+                "gamma_long": 0.457,
+                "bulge_center": 0.475
+              },
+              "HLA-DQA1*02:01/DQB1*02:02": {
+                "kappa_n": 0.542,
+                "kappa_c": 0.235,
+                "w0": 5.337,
+                "gamma_long": 0.434,
+                "bulge_center": 0.477
+              },
+              "HLA-DRB4*01:03": {
+                "kappa_n": 0.527,
+                "kappa_c": 0.238,
+                "w0": 5.295,
+                "gamma_long": 0.436,
+                "bulge_center": 0.477
+              },
+              "HLA-DRB1*04:01": {
+                "kappa_n": 0.532,
+                "kappa_c": 0.222,
+                "w0": 5.095,
+                "gamma_long": 0.465,
+                "bulge_center": 0.474
+              },
+              "HLA-DRB3*02:02": {
+                "kappa_n": 0.526,
+                "kappa_c": 0.224,
+                "w0": 5.134,
+                "gamma_long": 0.461,
+                "bulge_center": 0.474
+              },
+              "HLA-DPA1*02:01/DPB1*01:01": {
+                "kappa_n": 0.53,
+                "kappa_c": 0.238,
+                "w0": 5.323,
+                "gamma_long": 0.43,
+                "bulge_center": 0.477
+              }
+            }
+          },
+          "asI_tail20": 1.5177,
+          "asII_tail20": 1.5164,
+          "loss_elut": 0.6287,
+          "elapsed_s": 704.9
+        },
+        "step_500": {
+          "ic50_ii_sp": 0.2116,
+          "ic50_ii_pct": 27.2,
+          "part_b_ii": {
+            "phys": 0.0083,
+            "pres": 0.0583,
+            "ms": 0.0583
+          },
+          "part_b_ii_pres_pct": 13.5,
+          "part_b_ii_phys_pct": 1.9,
+          "ic50_i_sp": 0.3843,
+          "ic50_i_canon_sp": 0.12,
+          "ic50_i_rad_sp": 0.2535,
+          "ic50_i_rad_pct": 32.5,
+          "part_b_i": {
+            "phys": 0.0269,
+            "pres": 0.1539,
+            "ms": 0.1316
+          },
+          "part_b_i_pres_pct": 27.7,
+          "part_b_i_phys_pct": 4.8,
+          "hl74_sp": 0.1948,
+          "hl74_pct_bigmhc": 47.5,
+          "hl74_pct_nmpstab": 67.1,
+          "geom_audit": {
+            "clsI_mean_kappa_n": 0.488,
+            "clsI_mean_kappa_c": 0.338,
+            "clsI_mean_w0": 6.671,
+            "clsI_mean_gamma_short": 0.113,
+            "clsI_mean_gamma_long": 0.598,
+            "clsI_mean_bulge_flex": 0.396,
+            "clsII_mean_kappa_n": 0.438,
+            "clsII_mean_kappa_c": 0.379,
+            "clsII_mean_w0": 4.468,
+            "clsII_mean_gamma_short": 0.056,
+            "clsII_mean_gamma_long": 1.025,
+            "clsII_mean_bulge_flex": 0.2,
+            "by_probe_tag": {
+              "I_9mer": {
+                "span": 7.037,
+                "n_pfr": 0.817,
+                "c_pfr": 0.146,
+                "bulge_excess": 0.517
+              },
+              "I_12mer": {
+                "span": 8.077,
+                "n_pfr": 1.408,
+                "c_pfr": 1.516,
+                "bulge_excess": 1.405
+              },
+              "II_15mer": {
+                "span": 7.509,
+                "n_pfr": 3.906,
+                "c_pfr": 2.585,
+                "bulge_excess": 3.04
+              },
+              "II_20mer": {
+                "span": 9.109,
+                "n_pfr": 6.068,
+                "c_pfr": 3.823,
+                "bulge_excess": 4.641
+              }
+            },
+            "per_allele": {
+              "HLA-A*02:01": {
+                "kappa_n": 0.484,
+                "kappa_c": 0.371,
+                "w0": 4.711,
+                "gamma_long": 0.967,
+                "bulge_center": 0.444
+              },
+              "HLA-B*51:01": {
+                "kappa_n": 0.493,
+                "kappa_c": 0.337,
+                "w0": 7.901,
+                "gamma_long": 0.301,
+                "bulge_center": 0.518
+              },
+              "HLA-B*40:02": {
+                "kappa_n": 0.505,
+                "kappa_c": 0.35,
+                "w0": 7.829,
+                "gamma_long": 0.301,
+                "bulge_center": 0.518
+              },
+              "HLA-A*11:01": {
+                "kappa_n": 0.504,
+                "kappa_c": 0.317,
+                "w0": 4.689,
+                "gamma_long": 1.069,
+                "bulge_center": 0.443
+              },
+              "HLA-B*27:05": {
+                "kappa_n": 0.436,
+                "kappa_c": 0.287,
+                "w0": 9.469,
+                "gamma_long": 0.203,
+                "bulge_center": 0.545
+              },
+              "HLA-B*13:01": {
+                "kappa_n": 0.487,
+                "kappa_c": 0.389,
+                "w0": 7.967,
+                "gamma_long": 0.264,
+                "bulge_center": 0.52
+              },
+              "HLA-B*57:01": {
+                "kappa_n": 0.494,
+                "kappa_c": 0.393,
+                "w0": 7.528,
+                "gamma_long": 0.303,
+                "bulge_center": 0.511
+              },
+              "HLA-A*33:01": {
+                "kappa_n": 0.497,
+                "kappa_c": 0.333,
+                "w0": 4.678,
+                "gamma_long": 1.051,
+                "bulge_center": 0.442
+              },
+              "HLA-C*08:02": {
+                "kappa_n": 0.492,
+                "kappa_c": 0.254,
+                "w0": 7.254,
+                "gamma_long": 0.505,
+                "bulge_center": 0.492
+              },
+              "HLA-A*01:01": {
+                "kappa_n": 0.487,
+                "kappa_c": 0.346,
+                "w0": 4.689,
+                "gamma_long": 1.013,
+                "bulge_center": 0.441
+              },
+              "HLA-DRB1*01:02": {
+                "kappa_n": 0.418,
+                "kappa_c": 0.397,
+                "w0": 4.432,
+                "gamma_long": 0.991,
+                "bulge_center": 0.44
+              },
+              "HLA-DPA1*02:01/DPB1*11:01": {
+                "kappa_n": 0.451,
+                "kappa_c": 0.368,
+                "w0": 4.432,
+                "gamma_long": 1.072,
+                "bulge_center": 0.444
+              },
+              "HLA-DRB1*12:01": {
+                "kappa_n": 0.421,
+                "kappa_c": 0.394,
+                "w0": 4.461,
+                "gamma_long": 0.989,
+                "bulge_center": 0.441
+              },
+              "HLA-DQA1*02:01/DQB1*02:02": {
+                "kappa_n": 0.491,
+                "kappa_c": 0.316,
+                "w0": 4.432,
+                "gamma_long": 1.196,
+                "bulge_center": 0.449
+              },
+              "HLA-DRB4*01:03": {
+                "kappa_n": 0.434,
+                "kappa_c": 0.397,
+                "w0": 4.52,
+                "gamma_long": 0.969,
+                "bulge_center": 0.443
+              },
+              "HLA-DRB1*04:01": {
+                "kappa_n": 0.421,
+                "kappa_c": 0.394,
+                "w0": 4.49,
+                "gamma_long": 0.972,
+                "bulge_center": 0.442
+              },
+              "HLA-DRB3*02:02": {
+                "kappa_n": 0.417,
+                "kappa_c": 0.392,
+                "w0": 4.48,
+                "gamma_long": 0.981,
+                "bulge_center": 0.441
+              },
+              "HLA-DPA1*02:01/DPB1*01:01": {
+                "kappa_n": 0.454,
+                "kappa_c": 0.37,
+                "w0": 4.5,
+                "gamma_long": 1.033,
+                "bulge_center": 0.445
+              }
+            }
+          },
+          "asI_tail20": 1.3965,
+          "asII_tail20": 1.5269,
+          "loss_elut": 0.512,
+          "elapsed_s": 1412.6
+        }
+      }
+    }
+  }
+}

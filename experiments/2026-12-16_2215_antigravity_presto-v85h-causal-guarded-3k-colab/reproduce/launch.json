@@ -1,0 +1,43 @@
+{
+  "experiment_id": "2026-12-16_2215_antigravity_presto-v85h-causal-guarded-3k-colab",
+  "date": "2026-12-16",
+  "agent": "antigravity",
+  "branch": "feat/v6-unified-causal-presto",
+  "test_accessed": false,
+  "use_thymic_tolerance": false,
+  "backend": "colab",
+  "requested_gpu": "A100 (L4 fallback)",
+  "size_preset": "M_5.3M",
+  "steps": 3000,
+  "batch_size": 256,
+  "lr": 0.00035,
+  "warmup_steps": 200,
+  "eval_every_steps": 500,
+  "seed": 42,
+  "pool_cap_mode": "full_corpus",
+  "causal_guards": {
+    "dedicated_ms_encoder": true,
+    "detach_q5_upstream": true,
+    "stage_anchor_weight": 0.0,
+    "ms_dedicated_lr_scale_s2_to_s5": 0.5,
+    "q14_anchor_lr_scale_s3_to_s5": 0.2
+  },
+  "arms": {
+    "compact_prog": {
+      "run_name": "V85h_compact_prog_causal_s42",
+      "progressive_curriculum": true,
+      "stage_fracs": [0.05, 0.10, 0.55, 0.15, 0.15],
+      "stage_boundaries_3k": {
+        "stage1_identifiability": "1..150",
+        "stage2_q0_binding": "151..450",
+        "stage3_q3_elution_ms": "451..2100",
+        "stage4_q5a_immunogenicity": "2101..2550",
+        "stage5_q5b_tcr_polish": "2551..3000"
+      }
+    },
+    "joint_causal": {
+      "run_name": "V85h_joint_causal_s42",
+      "progressive_curriculum": false
+    }
+  }
+}

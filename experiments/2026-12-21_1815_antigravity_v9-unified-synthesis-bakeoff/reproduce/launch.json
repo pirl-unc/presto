@@ -1,0 +1,77 @@
+{
+  "experiment_id": "2026-12-21_1815_antigravity_v9-unified-synthesis-bakeoff",
+  "date": "2026-12-21",
+  "agent": "antigravity_claude",
+  "branch": "feat/v9-generalizing-v13",
+  "base_commit": "856c913d",
+  "dataset": "2026-12-20_presto-v13-unified",
+  "hitlist_version": "2.172.0",
+  "mhcseqs_version": "2.61.0",
+  "test_accessed": false,
+  "compute_platform": "gcp_spot",
+  "machine_type": "a2-highgpu-1g",
+  "gpu": "NVIDIA A100-SXM4-40GB",
+  "zones": ["us-central1-b", "us-central1-c", "us-central1-f"],
+  "modal_gpu_used": false,
+  "modal_volume_storage": "presto-checkpoints",
+  "shared_hyperparams": {
+    "size_preset": "L_15M",
+    "d_model": 320,
+    "n_layers": 5,
+    "n_heads": 8,
+    "d_ff": 1280,
+    "steps": 3500,
+    "batch_size": 512,
+    "lr": 0.00035,
+    "warmup_steps": 200,
+    "eval_every_steps": 250,
+    "seed": 42,
+    "allele_swap_weight": 0.12,
+    "tcell_mod_l2_weight": 0.02,
+    "k_hard_final": 8,
+    "k_hard_cls2_max": 2,
+    "max_run_duration": "16h"
+  },
+  "arms": {
+    "V9_A_surface98_L18M": {
+      "params_m": 18.87,
+      "arch_variant": "v8_sliding_softpocket__add_proj",
+      "groove_grid_mode": "imgt_surface98",
+      "n_grid_slots": 98,
+      "direct_pocket_bilinear": false,
+      "boost_cls2_ba": false,
+      "quant_pairwise_weight": 0.35
+    },
+    "V9_B_core61_L18M": {
+      "params_m": 18.79,
+      "arch_variant": "v8_sliding_softpocket__add_proj",
+      "groove_grid_mode": "imgt_core61",
+      "n_grid_slots": 61,
+      "direct_pocket_bilinear": false,
+      "boost_cls2_ba": false,
+      "quant_pairwise_weight": 0.35
+    },
+    "V9_C_surface98_L18M_direct_bilinear": {
+      "params_m": 19.17,
+      "arch_variant": "v8_sliding_softpocket__add_proj",
+      "groove_grid_mode": "imgt_surface98",
+      "n_grid_slots": 98,
+      "direct_pocket_bilinear": true,
+      "boost_cls2_ba": true,
+      "quant_pairwise_weight": 0.45
+    },
+    "V9_D_surface98_L18M_dense_scan": {
+      "params_m": 23.78,
+      "arch_variant": "v8_poly_grid_geom_attn__add_proj",
+      "groove_grid_mode": "imgt_surface98",
+      "n_grid_slots": 98,
+      "direct_pocket_bilinear": true,
+      "boost_cls2_ba": true,
+      "quant_pairwise_weight": 0.45,
+      "use_core_groove_contact": true,
+      "use_dense_shift_scan": true,
+      "groove_conditioned_contact": true,
+      "max_scan_shifts": 24
+    }
+  }
+}

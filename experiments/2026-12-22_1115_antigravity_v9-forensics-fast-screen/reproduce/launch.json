@@ -1,0 +1,65 @@
+{
+  "experiment_id": "2026-12-22_1115_antigravity_v9-forensics-fast-screen",
+  "date": "2026-12-22",
+  "tier": "Tier 1 - Fast Screen",
+  "agent": "antigravity_claude",
+  "branch": "feat/v9-generalizing-v13",
+  "dataset": "2026-12-20_presto-v13-unified",
+  "hitlist_version": "2.172.0",
+  "mhcseqs_version": "2.63.0",
+  "test_accessed": false,
+  "compute_platform": "gcp_spot",
+  "machine_type": "a2-highgpu-1g",
+  "gpu": "NVIDIA A100-SXM4-40GB",
+  "modal_gpu_used": false,
+  "modal_volume_storage": "presto-checkpoints",
+  "auto_resume": true,
+  "max_run_duration": "7h",
+  "instance_termination_action": "DELETE",
+  "shared_hyperparams": {
+    "size_preset": "M_5.3M",
+    "d_model": 256,
+    "n_layers": 4,
+    "n_heads": 8,
+    "d_ff": 1024,
+    "steps": 1500,
+    "batch_size": 512,
+    "lr": 0.00035,
+    "warmup_steps": 150,
+    "eval_every_steps": 250,
+    "seed": 42,
+    "arch_variant": "v8_sliding_softpocket__add_proj",
+    "direct_pocket_bilinear": true,
+    "tcell_mod_l2_weight": 0.02,
+    "allele_swap_weight": 0.05,
+    "boost_cls2_ba": false,
+    "quant_pairwise_weight": 0.35,
+    "pres_wt_delta_bound": 2.0,
+    "pres_residual_l2_weight": 0.02,
+    "k_hard_final": 8,
+    "k_hard_cls2_max": 2
+  },
+  "arms": {
+    "F0_anchor_surface100": {
+      "groove_grid_mode": "imgt_surface100",
+      "single_factor_delta": "Frozen anchor (mhcseqs==2.63.0 surface100, fixed tcell_proto_emb L2, swap=0.05, boost_cls2_ba=False)"
+    },
+    "F1_core72": {
+      "groove_grid_mode": "imgt_core72",
+      "single_factor_delta": "Groove tier 100 -> 72 only"
+    },
+    "F2_topopres": {
+      "groove_grid_mode": "imgt_surface100",
+      "topology_split_presentation": true,
+      "pres_wt_delta_bound_open": 0.35,
+      "single_factor_delta": "Topology-split (pres_kd_slope, pres_kd_center, pres_proc_scale) + open wt_delta_bound=0.35 only"
+    },
+    "F3_cleanfluor": {
+      "groove_grid_mode": "imgt_surface100",
+      "topology_gated_aff_offset": true,
+      "aff_fluor_open_bound": 0.5,
+      "aff_offset_l2_weight": 0.02,
+      "single_factor_delta": "Topology-gated aff_assay_offset (0.5 open fluor cap) + aff_offset_l2=0.02 only"
+    }
+  }
+}

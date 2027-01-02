@@ -1,0 +1,39 @@
+{
+  "experiment_id": "2026-12-22_2325_antigravity_v9-exogenous-diversity-screen",
+  "tier": "Tier 1 - Fast Screen (Exogenous-Only Diversity Sampling)",
+  "agent": "antigravity",
+  "anchors": {
+    "D1_exo_div_p070": "F5_muon_opt (2026-12-22_1315_antigravity_v9-diversity-optimizer-2x2)",
+    "D2_exo_div_p050": "D1_exo_div_p070 (power) and F6_diverse_muon (exogenous vs legacy mode)",
+    "D3_exo_p070_cleanfluor": "D1_exo_div_p070 (+ F3 cleanfluor open-groove fluorescence bound)"
+  },
+  "arms": ["D1_exo_div_p070", "D2_exo_div_p050", "D3_exo_p070_cleanfluor"],
+  "dataset_corpus": "2026-12-20_presto-v13-unified",
+  "hitlist_version": "2.172.0",
+  "mhcseqs_version": "2.63.0",
+  "test_accessed": false,
+  "hardware": "GCP Spot a2-highgpu-1g (NVIDIA A100-SXM4-40GB, pytorch-2-9-cu129-ubuntu-2404-nvidia-580)",
+  "spot_safeguards": {
+    "auto_resume": true,
+    "max_run_duration": "7h",
+    "instance_termination_action": "DELETE",
+    "poweroff_when_done": true
+  },
+  "training": {
+    "size_preset": "M_5.3M",
+    "d_model": 256,
+    "n_layers": 4,
+    "n_heads": 8,
+    "d_ff": 1024,
+    "steps": 1500,
+    "batch_size": 512,
+    "lr": 0.00035,
+    "warmup_steps": 150,
+    "eval_every_steps": 250,
+    "seed": 42,
+    "groove_grid_mode": "imgt_surface100",
+    "optimizer_type": "muon_adamw",
+    "lr_schedule": "wsd",
+    "primary_stratify_mode": "exogenous"
+  }
+}

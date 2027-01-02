@@ -1,0 +1,17 @@
+{
+  "namespace": "2026-12-28_0907_codex_longer-register-comparison/3334cb370413",
+  "calls": {},
+  "timeout": 27000,
+  "startup_timeout": 900,
+  "rate": 0.0015099199999999999,
+  "gpu": "H100!",
+  "max_containers": 1,
+  "estimated_compute_usd": 84.253536,
+  "app_id": "ap-ngoHjZqeH2O2jvn17k8yqq",
+  "state": "stopped",
+  "submitted_calls": 0,
+  "started_at": "2026-12-28T10:15:06-05:00",
+  "stopped_at": "2026-12-28T10:15:37-05:00",
+  "error": "Local Python 3.12 and image Python 3.11 could not use a serialized function",
+  "launcher": "799d9764"
+}

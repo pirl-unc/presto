@@ -1,0 +1,9 @@
+{
+  "gcs_uri": "gs://pirl-presto/shared/inputs/2026-12-30_v17-schema10/inputs.tar",
+  "release_dir": "2026-12-30_hitlist-v17-schema10",
+  "hitlist_schema_version": 10,
+  "hitlist_version": "",
+  "sha256": "f4f242e87f307ff33e60aee18a8b25b7affa6074c6b436fec79be5fa61eba4d8",
+  "size_bytes": 1726796288,
+  "num_files": 23
+}

@@ -1,0 +1,400 @@
+{
+  "test_accessed": false,
+  "tasks": [
+    {
+      "id": "ic50_I",
+      "stage": "Q0 Binding",
+      "label": "Class I Exact IC50 (n=169, Sp)",
+      "ext": {
+        "MHCflurry 2.5 (w2.3) BA": 0.7794,
+        "MHCflurry 2.5 (w2.3) Pres": 0.6987,
+        "NetMHCpan 4.2 BA": 0.7584,
+        "NetMHCpan 4.2 EL": 0.5833,
+        "NetMHCstabpan 1.0": 0.5201,
+        "MixMHCpred": 0.4552,
+        "BigMHC_EL": 0.3829
+      },
+      "presto_legacy": [
+        "v4.10 C2 / v5.0 W5A",
+        0.8111
+      ],
+      "presto_v6_m": 0.7478,
+      "presto_v65_l": 0.6903,
+      "best_ext_name": "MHCflurry 2.5 (w2.3) BA",
+      "best_ext_val": 0.7794,
+      "legacy_name": "v4.10 C2 / v5.0 W5A",
+      "legacy_val": 0.8111,
+      "legacy_pct": 104.1,
+      "v6_m_pct": 95.9,
+      "v65_l_pct": 88.6
+    },
+    {
+      "id": "ic50_I_all",
+      "stage": "Q0 Binding",
+      "label": "Class I IC50 All (n=344, Sp)",
+      "ext": {
+        "NetMHCpan 4.2 BA": 0.8864,
+        "MHCflurry 2.5 (w2.3) BA": 0.8776,
+        "MHCflurry 2.5 (w2.3) Pres": 0.8634,
+        "NetMHCpan 4.2 EL": 0.8529,
+        "NetMHCstabpan 1.0": 0.8414,
+        "MixMHCpred": 0.8088,
+        "BigMHC_EL": 0.7566
+      },
+      "presto_legacy": [
+        "v4.10-Ens4",
+        0.9136
+      ],
+      "presto_v6_m": null,
+      "presto_v65_l": null,
+      "best_ext_name": "NetMHCpan 4.2 BA",
+      "best_ext_val": 0.8864,
+      "legacy_name": "v4.10-Ens4",
+      "legacy_val": 0.9136,
+      "legacy_pct": 103.1,
+      "v6_m_pct": null,
+      "v65_l_pct": null
+    },
+    {
+      "id": "ic50_II",
+      "stage": "Q0 Binding",
+      "label": "Class II Exact IC50 (n=1,170, Sp)",
+      "ext": {
+        "NetMHCIIpan 4.3 BA": 0.7779,
+        "NetMHCIIpan 4.3 EL": 0.4059,
+        "MixMHC2pred": 0.3926
+      },
+      "presto_legacy": [
+        "v5.2 W8B2",
+        0.5916
+      ],
+      "presto_v6_m": 0.4284,
+      "presto_v65_l": 0.4737,
+      "best_ext_name": "NetMHCIIpan 4.3 BA",
+      "best_ext_val": 0.7779,
+      "legacy_name": "v5.2 W8B2",
+      "legacy_val": 0.5916,
+      "legacy_pct": 76.1,
+      "v6_m_pct": 55.1,
+      "v65_l_pct": 60.9
+    },
+    {
+      "id": "hl74_I",
+      "stage": "Q0 Stability",
+      "label": "Clean HL74 Class I (within-det Sp)",
+      "ext": {
+        "NetMHCstabpan 1.0": 0.2903,
+        "MHCflurry 2.5 (w2.3) BA": 0.333,
+        "MHCflurry 2.5 (w2.3) Pres": 0.3412,
+        "NetMHCpan 4.2 BA": 0.3789,
+        "NetMHCpan 4.2 EL": 0.3176,
+        "MixMHCpred": 0.3554,
+        "BigMHC_EL": 0.41
+      },
+      "presto_legacy": [
+        "v5.0 W5C",
+        0.3768
+      ],
+      "presto_v6_m": 0.2376,
+      "presto_v65_l": 0.1737,
+      "best_ext_name": "BigMHC_EL",
+      "best_ext_val": 0.41,
+      "legacy_name": "v5.0 W5C",
+      "legacy_val": 0.3768,
+      "legacy_pct": 91.9,
+      "v6_m_pct": 58.0,
+      "v65_l_pct": 42.4
+    },
+    {
+      "id": "q1_c20s",
+      "stage": "Q1 Processing",
+      "label": "Q1 Proteasome c20S (invitroSPI, AUROC)",
+      "ext": {
+        "Pepsickle": 0.6,
+        "NetChop 3.1": null,
+        "NetCleave_I": 0.5933,
+        "MHCflurry 2.5 (w2.3) Proc": 0.617
+      },
+      "presto_legacy": [
+        "\u2014",
+        null
+      ],
+      "presto_v6_m": null,
+      "presto_v65_l": 0.6304,
+      "best_ext_name": "MHCflurry 2.5 (w2.3) Proc",
+      "best_ext_val": 0.617,
+      "legacy_name": "\u2014",
+      "legacy_val": null,
+      "legacy_pct": null,
+      "v6_m_pct": null,
+      "v65_l_pct": 102.2
+    },
+    {
+      "id": "q1_i20s",
+      "stage": "Q1 Processing",
+      "label": "Q1 Immunoproteasome i20S (AUROC)",
+      "ext": {
+        "Pepsickle": 0.655,
+        "NetChop 3.1": null,
+        "NetCleave_I": 0.6512,
+        "MHCflurry 2.5 (w2.3) Proc": 0.6669
+      },
+      "presto_legacy": [
+        "\u2014",
+        null
+      ],
+      "presto_v6_m": null,
+      "presto_v65_l": 0.7299,
+      "best_ext_name": "MHCflurry 2.5 (w2.3) Proc",
+      "best_ext_val": 0.6669,
+      "legacy_name": "\u2014",
+      "legacy_val": null,
+      "legacy_pct": null,
+      "v6_m_pct": null,
+      "v65_l_pct": 109.4
+    },
+    {
+      "id": "q1_tap",
+      "stage": "Q1 Processing",
+      "label": "Q1 TAP Transport (DeepTAP val, AUROC)",
+      "ext": {
+        "DeepTAP (specialist)": 0.9343,
+        "MHCflurry 2.5 (w2.3) Proc": 0.6242,
+        "Pepsickle": 0.5
+      },
+      "presto_legacy": [
+        "\u2014",
+        null
+      ],
+      "presto_v6_m": null,
+      "presto_v65_l": 0.8502,
+      "best_ext_name": "DeepTAP (specialist)",
+      "best_ext_val": 0.9343,
+      "legacy_name": "\u2014",
+      "legacy_val": null,
+      "legacy_pct": null,
+      "v6_m_pct": null,
+      "v65_l_pct": 91.0
+    },
+    {
+      "id": "q1_cats",
+      "stage": "Q1 Processing II",
+      "label": "Q1 Class II Cathepsin S (MEROPS, AUROC)",
+      "ext": {
+        "ITCellCleavage (CatS)": 0.7147,
+        "NetCleave_II": 0.5852,
+        "Pepsickle": 0.5076
+      },
+      "presto_legacy": [
+        "\u2014",
+        null
+      ],
+      "presto_v6_m": null,
+      "presto_v65_l": 0.9057,
+      "best_ext_name": "ITCellCleavage (CatS)",
+      "best_ext_val": 0.7147,
+      "legacy_name": "\u2014",
+      "legacy_val": null,
+      "legacy_pct": null,
+      "v6_m_pct": null,
+      "v65_l_pct": 126.7
+    },
+    {
+      "id": "q1_catl",
+      "stage": "Q1 Processing II",
+      "label": "Q1 Class II Cathepsin L (MEROPS, AUROC)",
+      "ext": {
+        "ITCellCleavage (CatS)": 0.6123,
+        "NetCleave_II": 0.5916,
+        "Pepsickle": 0.4855
+      },
+      "presto_legacy": [
+        "\u2014",
+        null
+      ],
+      "presto_v6_m": null,
+      "presto_v65_l": 0.8195,
+      "best_ext_name": "ITCellCleavage (CatS)",
+      "best_ext_val": 0.6123,
+      "legacy_name": "\u2014",
+      "legacy_val": null,
+      "legacy_pct": null,
+      "v6_m_pct": null,
+      "v65_l_pct": 133.8
+    },
+    {
+      "id": "pres_I_99",
+      "stage": "Q3 Presentation",
+      "label": "Class I Part B 1:99 (Macro PPV)",
+      "ext": {
+        "NetMHCpan 4.2 EL (%Rank)": 0.5162,
+        "NetMHCpan 4.2 EL (raw)": 0.5162,
+        "NetMHCpan 4.2 BA": 0.4088,
+        "MHCflurry 2.5 (w2.3) Pres": 0.5051,
+        "MHCflurry 2.5 (w2.3) BA": 0.4659,
+        "MHCflurry 2.5 (w2.3) Proc": 0.0978,
+        "NetMHCstabpan 1.0": 0.3031,
+        "MixMHCpred": 0.3745,
+        "BigMHC_EL": 0.555
+      },
+      "presto_legacy": [
+        "v5.0 W5C (MS/Pres)",
+        0.5192
+      ],
+      "presto_v6_m": 0.4728,
+      "presto_v65_l": 0.4958,
+      "best_ext_name": "BigMHC_EL",
+      "best_ext_val": 0.555,
+      "legacy_name": "v5.0 W5C (MS/Pres)",
+      "legacy_val": 0.5192,
+      "legacy_pct": 93.5,
+      "v6_m_pct": 85.2,
+      "v65_l_pct": 89.3
+    },
+    {
+      "id": "pres_I_999",
+      "stage": "Q3 Presentation",
+      "label": "Class I Part B 1:999 (Macro PPV)",
+      "ext": {
+        "MHCflurry 2.5 (w2.3) Pres": 0.2321,
+        "NetMHCpan 4.2 EL": 0.2288,
+        "NetMHCpan 4.2 BA": 0.1586,
+        "MHCflurry 2.5 (w2.3) BA": 0.1502,
+        "MHCflurry 2.5 (w2.3) Proc": 0.0067
+      },
+      "presto_legacy": [
+        "v5.0 W5C (MS/Pres)",
+        0.2499
+      ],
+      "presto_v6_m": 0.2407,
+      "presto_v65_l": 0.2349,
+      "best_ext_name": "MHCflurry 2.5 (w2.3) Pres",
+      "best_ext_val": 0.2321,
+      "legacy_name": "v5.0 W5C (MS/Pres)",
+      "legacy_val": 0.2499,
+      "legacy_pct": 107.7,
+      "v6_m_pct": 103.7,
+      "v65_l_pct": 101.2
+    },
+    {
+      "id": "pres_II_99",
+      "stage": "Q3 Presentation",
+      "label": "Class II Part B 1:99 (Macro PPV)",
+      "ext": {
+        "NetMHCIIpan 4.3 EL": 0.4333,
+        "NetMHCIIpan 4.3 BA": 0.25,
+        "MixMHC2pred": null
+      },
+      "presto_legacy": [
+        "v5.2 W8B2 (MS/Pres)",
+        0.4083
+      ],
+      "presto_v6_m": 0.4167,
+      "presto_v65_l": 0.35,
+      "best_ext_name": "NetMHCIIpan 4.3 EL",
+      "best_ext_val": 0.4333,
+      "legacy_name": "v5.2 W8B2 (MS/Pres)",
+      "legacy_val": 0.4083,
+      "legacy_pct": 94.2,
+      "v6_m_pct": 96.2,
+      "v65_l_pct": 80.8
+    },
+    {
+      "id": "pres_II_999",
+      "stage": "Q3 Presentation",
+      "label": "Class II Part B 1:999 (Macro PPV)",
+      "ext": {
+        "NetMHCIIpan 4.3 EL": 0.2417,
+        "NetMHCIIpan 4.3 BA": 0.0938
+      },
+      "presto_legacy": [
+        "v5.0 W5C / v4.4-Ens3",
+        0.2417
+      ],
+      "presto_v6_m": 0.2083,
+      "presto_v65_l": 0.1583,
+      "best_ext_name": "NetMHCIIpan 4.3 EL",
+      "best_ext_val": 0.2417,
+      "legacy_name": "v5.0 W5C / v4.4-Ens3",
+      "legacy_val": 0.2417,
+      "legacy_pct": 100.0,
+      "v6_m_pct": 86.2,
+      "v65_l_pct": 65.5
+    },
+    {
+      "id": "rank_matched_II",
+      "stage": "Q3 Proc-Isolate",
+      "label": "Class II Rank-Matched (BA=0.50, AUROC)",
+      "ext": {
+        "CapHLA_EL": 0.6292,
+        "NetMHCIIpan 4.3 EL": 0.5814,
+        "NetCleave_II": 0.5798,
+        "NetMHCIIpan 4.3 BA": 0.5016
+      },
+      "presto_legacy": [
+        "v4.4-Ens3 Proc",
+        0.6703
+      ],
+      "presto_v6_m": null,
+      "presto_v65_l": null,
+      "best_ext_name": "CapHLA_EL",
+      "best_ext_val": 0.6292,
+      "legacy_name": "v4.4-Ens3 Proc",
+      "legacy_val": 0.6703,
+      "legacy_pct": 106.5,
+      "v6_m_pct": null,
+      "v65_l_pct": null
+    },
+    {
+      "id": "tcell_cd8",
+      "stage": "Q5 T-Cell",
+      "label": "CD8+ T-Cell Val (n=6,005, AUROC)",
+      "ext": {
+        "BigMHC_IM": 0.7013,
+        "BigMHC_EL": 0.6318,
+        "MHCflurry 2.5 (w2.3) Pres": 0.6518,
+        "MHCflurry 2.5 (w2.3) BA": 0.6406,
+        "NetMHCpan 4.2 EL": 0.6502,
+        "NetMHCpan 4.2 BA": 0.6409,
+        "NetMHCstabpan 1.0": 0.6202,
+        "MixMHCpred": 0.6411
+      },
+      "presto_legacy": [
+        "v5.0 W5C",
+        0.6466
+      ],
+      "presto_v6_m": 0.6233,
+      "presto_v65_l": 0.6485,
+      "best_ext_name": "BigMHC_IM",
+      "best_ext_val": 0.7013,
+      "legacy_name": "v5.0 W5C",
+      "legacy_val": 0.6466,
+      "legacy_pct": 92.2,
+      "v6_m_pct": 88.9,
+      "v65_l_pct": 92.5
+    },
+    {
+      "id": "tcell_cd4",
+      "stage": "Q5 T-Cell",
+      "label": "CD4+ T-Cell Val (n=1,432, AUROC)",
+      "ext": {
+        "NetMHCIIpan 4.3 EL": 0.6524,
+        "NetMHCIIpan 4.3 BA": 0.6077,
+        "MixMHC2pred": 0.5042
+      },
+      "presto_legacy": [
+        "v5.0 W5C",
+        0.5881
+      ],
+      "presto_v6_m": 0.6195,
+      "presto_v65_l": 0.5895,
+      "best_ext_name": "NetMHCIIpan 4.3 EL",
+      "best_ext_val": 0.6524,
+      "legacy_name": "v5.0 W5C",
+      "legacy_val": 0.5881,
+      "legacy_pct": 90.1,
+      "v6_m_pct": 95.0,
+      "v65_l_pct": 90.4
+    }
+  ]
+}

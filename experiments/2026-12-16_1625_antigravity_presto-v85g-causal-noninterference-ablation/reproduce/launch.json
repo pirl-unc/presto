@@ -1,0 +1,30 @@
+{
+  "experiment_id": "2026-12-16_1625_antigravity_presto-v85g-causal-noninterference-ablation",
+  "date": "2026-12-16",
+  "agent": "antigravity",
+  "branch": "feat/v6-unified-causal-presto",
+  "backend": "colab",
+  "requested_gpu": "T4",
+  "test_accessed": false,
+  "use_thymic_tolerance": false,
+  "command": "PRESTO_GPU=T4 bash experiments/2026-12-16_1625_antigravity_presto-v85g-causal-noninterference-ablation/reproduce/launch.sh 300 42",
+  "arms": [
+    "joint_control",
+    "progressive_soft",
+    "progressive_causal_guarded",
+    "progressive_causal_ewc"
+  ],
+  "config": {
+    "steps": 300,
+    "d_model": 192,
+    "n_layers": 3,
+    "n_heads": 6,
+    "d_ff": 768,
+    "batch_size": 96,
+    "lr": 0.00045,
+    "ewc_weight": 5.0,
+    "seed": 42,
+    "stage_fracs": [0.15, 0.25, 0.35, 0.15, 0.10],
+    "eval_steps": [45, 120, 225, 300]
+  }
+}

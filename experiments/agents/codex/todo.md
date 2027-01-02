@@ -4,6 +4,8 @@ Use this file for coarse-grained, agent-specific experimental backlog items.
 
 ## Active
 
+- [x] [Measured T-cell coreceptor calibration](plans/2026-11-30_coreceptor-assay-calibration.md) completed on 2026-11-30.
+
 - [ ] H100! batch-size sweep on broad 7-allele class-I contract
   - Fixed model/data contract, vary only batch size on `H100!`
   - Candidate designs:

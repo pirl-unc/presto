@@ -1,0 +1,22 @@
+{
+  "experiment_id": "2026-12-30_1100_antigravity_netmhc-patch-and-flank-sota",
+  "agent": "Antigravity",
+  "project": "lccc-rubinsteyn-vincent-labs",
+  "bucket_uri": "gs://pirl-presto",
+  "run_prefix_uri": "gs://pirl-presto/runs/2026-12-30_1100_antigravity_netmhc-patch-and-flank-sota",
+  "git_commit": "22c378bdec48b50b9368b51a1b89dfa84892e4ec",
+  "mhctools_commit": "45f76fbade165000acf90e5caf25b72a70c293d2",
+  "hitlist_release": "2026-12-30_hitlist-v17-schema10",
+  "hitlist_schema_version": 10,
+  "machine_type": "c2-standard-60",
+  "provisioning_model": "SPOT",
+  "max_run_seconds": 3600,
+  "inputs_gcs_uri": "gs://pirl-presto/shared/inputs/2026-12-30_v17-schema10/inputs.tar",
+  "inputs_tar_sha256": "f4f242e87f307ff33e60aee18a8b25b7affa6074c6b436fec79be5fa61eba4d8",
+  "eval_assets_gcs_uri": "gs://pirl-presto/shared/eval_assets/2026-12-30_disjoint-eval-assets.tar.gz",
+  "eval_assets_sha256": "eb316a4b2769ad64cec61ba07e62125892cbf16504997a69dd31a4ad4a256d84",
+  "netmhc_gcs_uri": "gs://pirl-presto/shared/netmhc-bundle/2026-12-30_netmhc-4.2cef-4.3bhk-linux-x86_64.tar.gz",
+  "netmhc_sha256": "9697f83e1384735d02fc97462a33413b3a9012ceaa82450eeb0cc7db67efe0d9",
+  "test_accessed": false,
+  "package_sha256": "acaf58ffa587477a9705382713ab9481a2cccd993a874c05034d1da3b9dd4543"
+}

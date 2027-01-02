@@ -1,0 +1,20 @@
+[
+  {
+    "creationTimestamp": "2026-12-29T20:36:21.552-08:00",
+    "machineType": "https://www.googleapis.com/compute/v1/projects/lccc-rubinsteyn-vincent-labs/zones/us-central1-a/machineTypes/a3-highgpu-1g",
+    "name": "presto-wm1-m1a-20261229",
+    "scheduling": {
+      "automaticRestart": false,
+      "instanceTerminationAction": "DELETE",
+      "maxRunDuration": {
+        "nanos": 0,
+        "seconds": "21600"
+      },
+      "onHostMaintenance": "TERMINATE",
+      "preemptible": false,
+      "provisioningModel": "FLEX_START"
+    },
+    "status": "RUNNING",
+    "zone": "https://www.googleapis.com/compute/v1/projects/lccc-rubinsteyn-vincent-labs/zones/us-central1-a"
+  }
+]
