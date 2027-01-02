@@ -786,7 +786,6 @@ def run_presto(
         flush=True,
     )
     from presto.training.preflight import (
-        format_stream_supervision_status,
         resolve_embargo_sidecar,
         resolve_external_comparison_panels,
         resolve_release_dir,
@@ -3632,95 +3631,16 @@ def run_presto(
             "cross_allele_affinity_pairs_ii": qad_sampler_ii,
         }
     )
-    # The two MS sources and the two cross-allele samplers count disjoint row pools.
-    for target, parts in (
-        (
-            "quantitative_ms_abundance",
-            [
-                stream_cov.get("quantitative_ms_abundance", {}),
-                w11_run_deck_pool.coverage_telemetry(),
-            ],
-        ),
-        (
-            "cross_allele_affinity_pairs",
-            [stream_cov.get(f"cross_allele_affinity_pairs_{suffix}", {}) for suffix in ("i", "ii")],
-        ),
-    ):
-        combined = {
-            k: sum(int(part.get(k, 0)) for part in parts)
-            for k in ("total_rows", "total_draws", "unique_rows_seen")
-        }
-        total = combined["total_rows"]
-        stream_cov[target] = {
-            **combined,
-            "overall_epochs": round(combined["total_draws"] / total, 4) if total else 0.0,
-            "unique_coverage_pct": round(100 * combined["unique_rows_seen"] / total, 2)
-            if total
-            else 0.0,
-        }
-    distinct_row_coverage: dict[str, dict[str, float | int]] = {}
-    if elut_i_mono_div is not None and elut_i_multi_div is not None:
-        m_cov = stream_cov.get("class1_elution_ms_mono") or {}
-        p_cov = stream_cov.get("class1_elution_ms_multi") or {}
-        tot_r = int(m_cov.get("total_rows", 0)) + int(p_cov.get("total_rows", 0))
-        tot_d = int(m_cov.get("total_draws", 0)) + int(p_cov.get("total_draws", 0))
-        uniq_r = int(m_cov.get("unique_rows_seen", 0)) + int(p_cov.get("unique_rows_seen", 0))
-        distinct_row_coverage["class1_elution_ms"] = {
-            "pool_rows": tot_r,
-            "total_draws": tot_d,
-            "unique_rows_seen": uniq_r,
-            "overall_epochs": round(float(tot_d) / float(tot_r), 4) if tot_r > 0 else 0.0,
-            "unique_coverage_pct": (
-                round(100.0 * float(uniq_r) / float(tot_r), 2) if tot_r > 0 else 0.0
-            ),
-        }
-    if elut_ii_div is not None:
-        e2_tot = len(elut_ii_div["all_any"])
-        e2_draws = sum(
-            int((stream_cov.get(k) or {}).get("total_draws", 0))
-            for k in (
-                "class2_elution_ms",
-                "class2_elution_ms_mono_short",
-                "class2_elution_ms_mono_long",
-                "class2_elution_ms_all_short",
-                "class2_elution_ms_all_long",
-            )
-        )
-        e2_uniq = elut_ii_div["all_any"].shared_unique_rows_seen()
-        if e2_uniq is None:
-            e2_uniq = min(
-                e2_tot,
-                sum(
-                    int((stream_cov.get(k) or {}).get("unique_rows_seen", 0))
-                    for k in ("class2_elution_ms_all_short", "class2_elution_ms_all_long")
-                ),
-            )
-        distinct_row_coverage["class2_elution_ms"] = {
-            "pool_rows": int(e2_tot),
-            "total_draws": int(e2_draws),
-            "unique_rows_seen": int(e2_uniq),
-            "overall_epochs": round(float(e2_draws) / float(e2_tot), 4) if e2_tot > 0 else 0.0,
-            "unique_coverage_pct": (
-                round(100.0 * float(e2_uniq) / float(e2_tot), 2) if e2_tot > 0 else 0.0
-            ),
-        }
-    for _sk, _sv in stream_cov.items():
-        if _sk.startswith(("class1_elution_ms_", "class2_elution_ms")):
-            continue
-        _tr = int(_sv.get("total_rows", 0))
-        _td = int(_sv.get("total_draws", 0))
-        if _tr <= 0 and _td <= 0:
-            continue
-        _ur = int(_sv.get("unique_rows_seen", 0))
-        distinct_row_coverage[_sk] = {
-            "pool_rows": _tr,
-            "total_draws": _td,
-            "unique_rows_seen": _ur,
-            "overall_epochs": float(_sv.get("overall_epochs", 0.0)),
-            "unique_coverage_pct": float(_sv.get("unique_coverage_pct", 0.0)),
-        }
-    if ligand_epoch:
-        distinct_row_coverage.update(ligand_epoch.stream_coverage())
+    from presto.training.stream_coverage import reconcile_streams, summarize_coverage
+
+    stream_cov, distinct_row_coverage = summarize_coverage(
+        stream_cov,
+        run_decks=w11_run_deck_pool.coverage_telemetry(),
+        shared_unique=elut_ii_div["all_any"].shared_unique_rows_seen()
+        if elut_ii_div is not None
+        else None,
+        committed=ligand_epoch.stream_coverage() if ligand_epoch else None,
+    )
     if distinct_row_coverage:
         _cov_brief = " | ".join(
             (
@@ -3728,7 +3648,8 @@ def run_presto(
                 f"({v['unique_coverage_pct']:.1f}%, {v['total_draws']:,}d)"
             )
             for k, v in distinct_row_coverage.items()
-            if k
+            if v["unique_rows_seen"] is not None
+            and k
             in (
                 "class1_elution_ms",
                 "class2_elution_ms",
@@ -3740,16 +3661,9 @@ def run_presto(
         )
         print(f"[v6] Distinct-row coverage: {_cov_brief}", flush=True)
 
-    # Derive honest per-stream staged/drawn/supervised reconciliation (#311)
-    _stream_rec: dict[str, Any] = {}
-    for _sname, _staged_n in _pool_sizes_for_proj.items():
-        _drawn_n = int((distinct_row_coverage.get(_sname) or {}).get("total_draws", 0))
-        _stream_rec[_sname] = format_stream_supervision_status(
-            staged_rows=_staged_n,
-            drawn_rows=_drawn_n,
-            supervised_rows=None if _drawn_n else 0,
-        )
-    corpus_manifest["stream_supervision_reconciliation"] = _stream_rec
+    corpus_manifest["stream_supervision_reconciliation"] = reconcile_streams(
+        _pool_sizes_for_proj, distinct_row_coverage
+    )
     corpus_manifest["supervised_step_counts"] = supervised_step_counts
     if not val_hist:
         for _hk, _hv in list(corpus_manifest["holdout_coverage"].items()):

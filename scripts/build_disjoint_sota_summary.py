@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Generate the living strictly-0%-overlap % SoTA summary & Step-1500 comparison report.
+"""Generate the validation % SoTA summary & Step-1500 comparison report.
 
 Outputs:
   - ``experiments/reports/disjoint_sota_summary.md``
   - ``experiments/reports/disjoint_sota_summary.json``
 
 Scientific hygiene:
-  - Headline leaderboard keeps ONLY strictly 0%-overlap panels (0% overlap with BOTH
-    Presto training/embargo AND the compared external predictors' training sets,
-    ``test_accessed = False``).
+  - Preserve recorded panel scores and TEST provenance separately. These aggregates
+    cannot certify peptide-level separation from a particular training release.
   - Retires legacy/overlapping in-loop panels (Dec-10 IC50-I/II, Dec-2 Part B 1:99/1:999,
     tiny clean74 HL-I / n=28 HL-II, legacy CD8/CD4, Cattle/Pig, unverified RT/IM) from the
     canonical leaderboard.
@@ -40,10 +39,10 @@ EXPERIMENTS_DIR = REPO_ROOT / "experiments"
 DEFAULT_MD_OUT = EXPERIMENTS_DIR / "reports" / "disjoint_sota_summary.md"
 DEFAULT_JSON_OUT = EXPERIMENTS_DIR / "reports" / "disjoint_sota_summary.json"
 
-# Strictly 0%-overlap External SoTA denominators (2026-12-29 verified disjoint benchmark)
+# Pinned external reference values (2026-12-29)
 DISJOINT_SOTA: dict[str, float] = {
     **{panel.key: panel.baseline for panel in CORE},
-    # Supplemental 0%-overlap diagnostics (excluded from Mean-12 to avoid double-counting)
+    # Supplemental validation diagnostics (excluded from Mean-12 to avoid double-counting)
     "ii_fam": 0.2743,  # Class II Peptide-Family-Balanced BA (#289) Spearman (NetMHCIIpan 4.3 BA)
     "ii_wa": 0.3817,  # Class II Codex-676 Within-Allele BA Spearman (NetMHCIIpan 4.3e BA)
     "ii_chk": 0.6029,  # Zero-Shot Chicken MHC-II BLB*02:01 Zero-Flank AUROC (NetMHCIIpan 4.3 BA)
@@ -77,13 +76,13 @@ M6_KEYS: tuple[str, ...] = (
 GLOSSARY_ROWS: tuple[tuple[str, str, str, str], ...] = (
     (
         "**`Data`**",
-        "Hitlist training corpus version (`v16`, `v17`, `v19`, `v20`, `v21`)",
+        "Hitlist training release for each checkpoint",
         "Release",
         "Distinct from model architecture",
     ),
     (
         "**`Mean` / `Med`**",
-        "Unweighted **mean** / **median** across the 12 core disjoint panels (`I-SA`..`CD4Mu`)",
+        "Unweighted **mean** / **median** across the 12 core validation panels (`I-SA`..`CD4Mu`)",
         "`% SoTA`",
         "`100.0%`",
     ),
@@ -182,7 +181,7 @@ GLOSSARY_ROWS: tuple[tuple[str, str, str, str], ...] = (
 
 @dataclass(frozen=True)
 class DisjointRow:
-    """One evaluated checkpoint in the canonical 0%-overlap leaderboard."""
+    """One evaluated checkpoint in the validation leaderboard."""
 
     data: str
     wave: str
@@ -360,7 +359,7 @@ def collect_disjoint_rows(
     *,
     provenance: dict[str, list[str]] | None = None,
 ) -> list[DisjointRow]:
-    """Collect all strictly 0%-overlap evaluated checkpoints across v16/v17/v19/v20+."""
+    """Collect validation checkpoints across v16/v17/v19/v20+."""
     rows: list[DisjointRow] = []
 
     def add_final(
@@ -661,7 +660,7 @@ def _infer_v9_experiment_meta(rel_path: str) -> tuple[str, str, str]:
 
 
 def _extract_inloop_record(rec: dict[str, Any]) -> dict[str, float | None]:
-    """Extract 0%-overlap Step-1500 metrics (Td50, Chicken-zf) + legacy in-loop bridge metrics."""
+    """Extract Step-1500 metrics (Td50, Chicken-zf) + legacy in-loop bridge metrics."""
     inner = _as_dict(rec.get("metrics")) or rec
     sb = _as_dict(inner.get("sota_scoreboard"))
     ext = _as_dict(sb.get("extended_pct_sota"))
@@ -829,10 +828,14 @@ def render_markdown(
         )
     hygiene_bullets = [
         (
-            "- **Canonical leaderboard (`Section 1`) uses ONLY strictly 0%-overlap panels** — "
-            "zero peptide overlap with Presto training/embargo **and** zero overlap with the "
-            "compared external predictors' training sets (NetMHCpan 4.2, MHCflurry 1/2.0/2.3, "
-            "HLApollo, NetMHCIIpan 4.3, NetMHCstabpan 1.0, TLImm)."
+            "- **Training overlap is unverified here.** The evaluator filters known external "
+            "training matches by panel. This report reads aggregate scores. A validation split "
+            "and a sealed TEST set do not establish peptide-level separation from Presto training."
+        ),
+        (
+            "- **Mean-12** gives each core score equal weight. Mean-14 adds family-balanced "
+            "versions of the two Class II affinity assays. Those views can share examples with "
+            "the core panels, so use them as diagnostics."
         ),
         (
             "- **Retired from headline ranking:** legacy Dec-2 Part B (`1:99`/`1:999`), legacy "
@@ -844,10 +847,7 @@ def render_markdown(
             "- **Training corpus (`Data`) is tracked independently of `Wave` and `Model`** "
             "across releases. Each score refers to its recorded validation cohort."
         ),
-        (
-            "- **Known suite gap:** We do not yet have a 0%-overlap Class I IC50 panel in this "
-            "disjoint suite."
-        ),
+        ("- **Known suite gap:** The leaderboard excludes Class I IC50 from this suite."),
     ]
 
     disjoint_hdr = (
@@ -861,7 +861,7 @@ def render_markdown(
     )
 
     lines: list[str] = [
-        "# Presto Strictly 0%-Overlap `% SoTA` Summary & Step-1,500 Comparison",
+        "# Presto Validation `% SoTA` Summary & Step-1,500 Comparison",
         "",
         f"*Auto-generated `{now_utc}` by `scripts/build_disjoint_sota_summary.py` "
         f"(`generator_test_accessed = False`, `inputs_test_accessed = {ta_val!r}`, "
@@ -874,11 +874,11 @@ def render_markdown(
         "",
         "---",
         "",
-        "## Section 1: Strictly 0%-Overlap 12-Panel Disjoint Leaderboard (Sorted by `Mean % SoTA`)",
+        "## Twelve validation panels ranked by Mean-12",
         "",
         "### Column Definitions",
         "",
-        "| Column | Biological Task & Sample Size (0% Overlap) | Metric | "
+        "| Column | Biological task and reference sample size | Metric | "
         "`100%` External SoTA Reference |",
         "|---|---|---|---|",
         *[f"| {c} | {desc} | {met} | {ref} |" for c, desc, met, ref in GLOSSARY_ROWS],
@@ -905,14 +905,14 @@ def render_markdown(
 
     bridge_note = (
         "> **Why legacy columns appear ONLY in this historical bridge table:** The 12-panel "
-        "0%-overlap disjoint suite was introduced on Dec 29, so pre-Dec-29 Step-`1,500` runs "
-        "(`v13`/`v14`/`v16`) only recorded in-loop validation at Step `1,500` (plus 0%-overlap "
+        "validation suite was introduced on Dec 29, so pre-Dec-29 Step-`1,500` runs "
+        "(`v13`/`v14`/`v16`) only recorded in-loop validation at Step `1,500` (plus "
         "**`I-Td50`** and **`II-Chk`** on `v14`+ runs). Wave G2 (`G0`–`G3`, `v20`) evaluates "
         "in-loop every `800` steps (`@1600` shown below for completed arms; all four arms also "
         "saved `step-01500.tar` on GCS for full 12-panel disjoint scoring)."
     )
     s1500_hdr = (
-        "| Rk | Data | Wave | Model | Step | Max | Phase | 0%-Ovl `I-Td50` | 0%-Ovl `II-Chk` | "
+        "| Rk | Data | Wave | Model | Step | Max | Phase | `I-Td50` | `II-Chk` | "
         "Leg `M6` | Leg `E1:99` | Leg `E2:99` | Leg `IC50-I` | Leg `IC50-II` | "
         "Leg `HL-I` | Leg `CD8-M` | Leg `CD4-M` | `RT` | `IM` |"
     )
@@ -976,6 +976,7 @@ def build_summary(
         "unknown_provenance_sources": prov_summary["unknown_provenance_sources"],
         "disjoint_sota_denominators": DISJOINT_SOTA,
         "core12_keys": list(CORE12_KEYS),
+        "training_overlap_status": "unverified_by_aggregate_report",
         "disjoint_leaderboard": [
             {
                 "rank": i,

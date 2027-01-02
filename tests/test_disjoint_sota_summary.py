@@ -73,6 +73,8 @@ def test_build_summary_auto_discovers_wave_g2_final(tmp_path: Path) -> None:
     assert d_rows[0].metrics["ii_chk"] == 112.0
     payload = json.loads(json_out.read_text(encoding="utf-8"))
     assert payload["test_accessed"] is False
+    assert payload["training_overlap_status"] == "unverified_by_aggregate_report"
+    assert "Training overlap is unverified" in md_out.read_text()
     assert "G3 (L synth)@2400" in md_out.read_text(encoding="utf-8")
 
 

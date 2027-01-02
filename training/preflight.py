@@ -371,18 +371,20 @@ def preflight_hitlist_v2_run(
 def format_stream_supervision_status(
     *,
     staged_rows: int,
-    drawn_rows: int,
+    drawn_rows: int | None,
     supervised_rows: int | None,
     disabled_reason: str | None = None,
 ) -> dict[str, Any]:
     """Derive honest per-stream status from actual loader, sampler, and training counts (#311)."""
     staged = max(0, int(staged_rows))
-    drawn = max(0, int(drawn_rows))
+    drawn = None if drawn_rows is None else max(0, int(drawn_rows))
     sup = None if supervised_rows is None else max(0, int(supervised_rows))
     if disabled_reason:
         status = f"disabled:{disabled_reason}"
     elif staged == 0:
         status = "empty"
+    elif drawn is None:
+        status = "draws_unmeasured"
     elif drawn == 0:
         status = "staged_not_drawn"
     elif sup is None:
