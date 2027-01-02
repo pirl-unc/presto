@@ -6,7 +6,7 @@ physics, and TCR/NK recognition, trained directly on a verified Hitlist v2 relea
 
 ## Installation
 
-Presto 0.1.26 requires Python 3.11 or newer. Use the wheel and its SHA-256
+Presto 0.2.0 requires Python 3.11 or newer. Use the wheel and its SHA-256
 checksum from [GitHub Releases](https://github.com/pirl-unc/presto/releases).
 The PyPI name `presto` belongs to a different project. The wheel includes the
 software and packaged resources. Training data and checkpoint weights are separate.
@@ -24,6 +24,19 @@ presto --help
 presto train --help
 python -c 'import presto; print(presto.__file__, presto.__version__)'
 ```
+
+### Upgrading from 0.1.x
+
+Presto 0.2.0 raises the minimum Python version from 3.9 to 3.11.
+The model API version remains 9.0. The legacy `presto.models.pmhc`,
+`presto.models.heads` and `presto.models.affinity` modules have been removed.
+Review any direct imports before upgrading. The current public interface
+exposes `Presto` and `PrestoConfig` from `presto.models`.
+
+Historical validation summaries preserve the scores originally reported.
+A sealed test split alone cannot establish separation from training. Check
+the underlying observation identities and sample counts before interpreting
+a result as performance on unseen pairs.
 
 ### Publishing a release
 
